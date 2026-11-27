@@ -295,8 +295,13 @@ class DomainScrubber(Scrubber):
     def scrub(self, text: str) -> str:
         if self._re:
             def _replacer(match: Match) -> str:
-                found_domain = _norm(key(match.group(0)))
-                return self._scrub_lookup.get(found_domain, match.group(0))
+                found = match.group(0)
+                fake = self._scrub_lookup.get(_norm(key(found)))
+                if fake is None:
+                    return found
+                # a Kerberos realm is the domain in capitals and its case
+                # matters, so a name written in capitals stays in capitals
+                return fake.upper() if found.isupper() else fake
             text = gsub(self._re, _replacer, text, first=self._first)
 
         # The DC= passes only matter for LDAP/AD distinguished names. Skip all

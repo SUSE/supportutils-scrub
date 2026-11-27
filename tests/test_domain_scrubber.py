@@ -45,7 +45,16 @@ class TestDomainScrub:
         s = DomainScrubber({"example-corp.com": "domain_1.com"})
         out = s.scrub("ccache_EXAMPLE-CORP.COM")
         assert "example-corp" not in out.lower()
-        assert "domain_1.com" in out
+        assert "DOMAIN_1.COM" in out
+
+    def test_a_realm_in_capitals_keeps_its_capitals(self):
+        # Kerberos realms are case sensitive: default_realm = EXAMPLE.COM
+        # must not read back as example.com
+        s = DomainScrubber({"example-corp.com": "domain_1.com"})
+        out = s.scrub("default_realm = EXAMPLE-CORP.COM\nad_domain = example-corp.com\n"
+                      "user@EXAMPLE-CORP.COM Example-Corp.com")
+        assert out == ("default_realm = DOMAIN_1.COM\nad_domain = domain_1.com\n"
+                       "user@DOMAIN_1.COM domain_1.com")
 
     def test_timestamps_prefix_replaced(self):
         s = DomainScrubber({"example.com": "domain_0.aaa"})
