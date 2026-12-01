@@ -70,6 +70,20 @@ _BLANK_SECRET_RE = re.compile(
 
 _PLACEHOLDER_LEAD = ('*', '<', '$', '-')
 
+#: A PAM rule: the module type (a leading '-' tolerates a missing module),
+#: then its control. supportconfig's "grep pam_sss /etc/pam.d/*" prints the
+#: rule after the file name and a ':', so "common-password:password required"
+#: reads like a key and its value.
+_PAM_RULE_RE = re.compile(
+    r'(?i)-?(?:auth|account|password|session)[ \t]+'
+    r'(?:required|requisite|sufficient|optional|include|substack|\[)'
+)
+
+
+def is_pam_rule(text, pos):
+    """True when a PAM rule starts at text[pos]."""
+    return _PAM_RULE_RE.match(text, pos) is not None
+
 _VAR_RE = re.compile(r'\$\{?\w+\}?')
 _NOT_SECRET = frozenset({'none', 'null', 'nil', 'yes', 'no', 'true', 'false',
                          'bearer', 'basic'})
@@ -120,12 +134,15 @@ class PasswordScrubber(Scrubber):
             # corosync's "token: 3000" is a timeout in milliseconds.
             if m.group('name').lower() == 'token' and value.isdigit():
                 return m.group(0)
-            # "passwd: password changed" is the passwd program talking, and
+            # "passwd: password changed" is the passwd program talking,
             # "pam_unix(passwd:chauthtok)" or "(gdm-password:auth)" is a PAM
-            # service:type pair. Neither is a key.
+            # service:type pair, and "/etc/pam.d/common-password:password
+            # required pam_sss.so" is grep naming the file of a PAM rule.
+            # None of them is a key.
             if m.group('val') and m.group('sep') == ':' and (
                     m.group('name').lower() == 'passwd'
-                    or m.string.startswith(')', m.end())):
+                    or m.string.startswith(')', m.end())
+                    or is_pam_rule(m.string, m.start('val'))):
                 return m.group(0)
             quote = m.group('q') or ''
             return m.group('prefix') + quote + self._get_fake_password(value) + quote

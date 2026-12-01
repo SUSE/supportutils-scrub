@@ -59,9 +59,28 @@ def test_mount_options_survive():
     "token: 5000",
     '{"password": "", "user": "bob"}',
     "baseurl=https://updates.example.com/r?credentials=SUSE_x86_64",
+    # supportconfig's "grep pam_sss /etc/pam.d/*": the file name ends in a
+    # secret word and grep's ':' follows it, but what comes next is the PAM
+    # module type, its control and its module
+    "/etc/pam.d/common-password:password\trequired\tpam_sss.so\tuse_authtok",
+    "/etc/pam.d/common-password:-password optional pam_gnome_keyring.so",
+    "/etc/pam.d/gdm-password:auth requisite pam_nologin.so",
+    "/etc/pam.d/gdm-password:session\t[success=ok default=ignore]\tpam_sss.so",
+    "/etc/pam.d/gdm-password:account include common-account",
 ])
 def test_not_a_secret_is_untouched(line):
     assert PasswordScrubber().scrub(line) == line
+
+
+def test_pam_lines_keep_their_columns_and_secrets_next_to_them_still_go():
+    text = ("/etc/pam.d/common-password:password\trequired\tpam_sss.so\tuse_authtok\n"
+            "/etc/sssd/sssd.conf:ldap_default_authtok = %s\n"
+            "/etc/app/db.ini:password = %s\n"
+            "password: %s\n"
+            "bindpw %s\n" % ((_PW,) * 4))
+    out = PasswordScrubber().scrub(text)
+    assert _PW not in out
+    assert out.startswith("/etc/pam.d/common-password:password\trequired\tpam_sss.so\tuse_authtok\n")
 
 
 _KEY_BODY = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC" + "AbCdEfGhIjKl"

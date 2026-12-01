@@ -85,6 +85,8 @@ def test_clean_output_is_quiet(tmp_path):
     lines = [
         'pam_unix(passwd:chauthtok): password changed for user1',
         'passwd: password changed.',
+        '/etc/pam.d/common-password:-password optional pam_gnome_keyring.so',
+        '/etc/pam.d/common-password:password required pam_sss.so use_authtok',
         'PasswordAuthentication no',
         'PWD=/root',
         'password=$DB_PASS',

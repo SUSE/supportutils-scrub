@@ -14,6 +14,7 @@ from supportutils_scrub.processor import (
 from supportutils_scrub.domain_scrubber import is_preserved_domain, _VALID_TLDS
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.mac_scrubber import MACScrubber
+from supportutils_scrub.password_scrubber import is_pam_rule
 from supportutils_scrub.scrubber import is_pseudonym
 from supportutils_scrub.trie_re import build_trie_pattern
 from supportutils_scrub.username_scrubber import UsernameScrubber
@@ -263,6 +264,11 @@ def _find_secrets(line):
         for m in pat.finditer(line):
             val = _secret_value(m)
             if val is not None and not _is_real_secret(val, m.groupdict().get('sep')):
+                continue
+            # grep's "/etc/pam.d/common-password:-password optional ...": a
+            # file name, then a PAM rule
+            if (m.groupdict().get('u') and m.groupdict().get('sep') == ':'
+                    and is_pam_rule(line, m.start('u'))):
                 continue
             name = (m.groupdict().get('name') or '').lower()
             # corosync "token: 3000" is a timeout; zypper's ?credentials=NAME
