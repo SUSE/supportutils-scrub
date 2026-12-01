@@ -333,12 +333,14 @@ def extract_serials(report_files, mappings, config=None):
     return scrubber.serial_dict
 
 
-def extract_sids(report_files, mappings):
+def extract_sids(report_files, mappings, reclaim_agent=False):
     """Discover SAP System IDs from SAP/HA-relevant files. Discovery patterns are
     SAP-specific so scanning a broad set is safe; the scrub pass then substitutes the
-    SID across ALL files. Not gated on is_sc -- crm_reports leak rsc_SAP_<SID> too."""
+    SID across ALL files. Not gated on is_sc -- crm_reports leak rsc_SAP_<SID> too.
+    reclaim_agent: the Diagnostics Agent takes its SID back from a fake the
+    mapping holds (--preload, before anything is scrubbed)."""
     from supportutils_scrub.sid_scrubber import SIDScrubber
-    scrubber = SIDScrubber(mappings=mappings)
+    scrubber = SIDScrubber(mappings=mappings, reclaim_agent=reclaim_agent)
     named = {'basic-environment.txt', 'ha.txt', 'systemd.txt', 'ps.txt',
              'fs-diskio.txt', 'open-files.txt', 'cib.xml', 'pacemaker.log'}
 

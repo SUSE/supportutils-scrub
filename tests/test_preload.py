@@ -10,6 +10,7 @@ the complete name set.
 """
 
 import json
+import pytest
 import os
 import tarfile
 from types import SimpleNamespace
@@ -109,3 +110,53 @@ def test_preload_reads_loose_files(tmp_path):
     preload_mode.run_preload_mode(_args([loose], mapping, tmp_path), _Logger())
     m = json.load(open(mapping))
     assert "standalone-host" in m["hostname"]
+
+
+# A SAP Diagnostics Agent whose SMDA instance only one capture shows: a
+# sapsysinfo names its SID through its unit, its user and /usr/sap/<SID>/SYS,
+# the supportconfig's ps.txt shows /usr/sap/<SID>/SMDA98. Whatever the input
+# order, the SID gets one name in every capture of the case.
+_SAPSYSINFO = ("SAPSYSTEMNAME = PRD\n"
+               "/usr/sap/PRD/HDB00/exe/sapstartsrv pf=/usr/sap/PRD/SYS/profile/PRD_HDB00_host-a\n"
+               "/usr/sap/DAA/SYS/global/security\n"
+               "SAPDAA_98.service loaded active running\n"
+               "daaadm 4021 1 sapstartsrv\n"
+               "CPU and DNS checks passed\n")
+_AGENT_PS = ("daaadm 14123 1 /usr/sap/DAA/SMDA98/exe/jstart "
+             "pf=/usr/sap/DAA/SYS/profile/DAA_SMDA98_host-a\n"
+             "prdadm 4069 1 hdbindexserver\n")
+_SYSTEMD = "SAPDAA_98.service loaded active running\nSAPPRD_00.service loaded active running\n"
+
+
+@pytest.mark.parametrize("sap_first", [True, False])
+def test_a_sid_keeps_one_name_in_every_capture_of_the_case(tmp_path, sap_first):
+    from supportutils_scrub.pipeline import extract_sids
+    from supportutils_scrub.extractor import walk_supportconfig
+    from supportutils_scrub.sid_scrubber import SIDScrubber
+    sap = tmp_path / "sapsysinfo_host-a.txt"
+    sap.write_text(_SAPSYSINFO)
+    sc = _node(tmp_path, "host-a", ["host-a"],
+               {"ps.txt": _AGENT_PS, "systemd.txt": _SYSTEMD})
+    mapping = tmp_path / "shared.json"
+    inputs = [sap, sc] if sap_first else [sc, sap]
+    preload_mode.run_preload_mode(_args(inputs, mapping, tmp_path), _Logger())
+
+    # then each capture is scrubbed on its own with the shared mapping, and
+    # what its run learned is saved for the next one
+    m = json.load(open(mapping))
+    out = {}
+    for p in inputs:
+        files = [str(p)] if p == sap else walk_supportconfig(str(p))
+        m["sid"] = extract_sids(files, m)
+        s = SIDScrubber(mappings=m)
+        out[p] = "".join(s.scrub(open(f).read()) for f in sorted(files))
+
+    fake = m["sid"]["PRD"]
+    for text in out.values():
+        assert "PRD" not in text and "prdadm" not in text
+        assert f"SAP{fake}_00" in text or f"SAPSYSTEMNAME = {fake}" in text
+    # the agent is left alone in all of its forms, in both captures
+    assert "SAPDAA_98.service" in out[sap] and "daaadm" in out[sap]
+    assert "/usr/sap/DAA/SYS/global" in out[sap]
+    assert "/usr/sap/DAA/SMDA98/exe/jstart" in out[sc] and "SAPDAA_98.service" in out[sc]
+    assert "CPU and DNS checks passed" in out[sap]

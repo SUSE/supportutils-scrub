@@ -66,8 +66,12 @@ def _discovered(text):
 # The SAP Diagnostics Agent (DAA by default) runs as its own SID with an SMDA<nn>
 # instance. It is monitoring infrastructure, not the customer's system, and the
 # agent read as a workload once its SID was renamed, so its SID and its <sid>adm
-# user are never scrubbed: never learned, dropped from an older mapping when the
-# capture shows the agent, and left alone in a text that shows it.
+# user are not scrubbed: the mapping maps the agent's SID to itself, so every
+# later input of the run knows it, even one that never shows the SMDA instance.
+# A SID is one system, so it keeps one name in a run: a fake the run already
+# gave it (an earlier input was scrubbed with it) stays when a later input
+# shows the agent. --preload names a run's SIDs before anything is scrubbed,
+# so there the agent takes its SID back from any fake (reclaim_agent).
 _AGENT = [
     re.compile(r'/usr/sap/(' + _SID + r')/SMDA\d\d(?![A-Za-z0-9])'),
     re.compile(r'(?<![A-Za-z0-9])(' + _SID + r')_SMDA\d\d(?![A-Za-z0-9])'),
@@ -92,12 +96,13 @@ def _valid(sid: str) -> bool:
 class SIDScrubber(Scrubber):
     name = 'sid'
 
-    def __init__(self, mappings: dict = None):
+    def __init__(self, mappings: dict = None, reclaim_agent: bool = False):
         self.sid_dict: dict = {}
         if mappings:
             self.sid_dict = dict(mappings.get('sid', {}))
         self._counter = len(self.sid_dict)
-        self.agent_sids: set = set()
+        # names the run already holds: an input may be scrubbed with them
+        self._kept = set() if reclaim_agent else set(self.sid_dict)
         self._compiled = {}     # tuple of SIDs -> (pattern, start literals)
 
     @property
@@ -110,15 +115,13 @@ class SIDScrubber(Scrubber):
 
     def pre_scan(self, text: str) -> None:
         for sid in _agents(text):
-            self.agent_sids.add(sid)
-            self.sid_dict.pop(sid, None)
+            if sid not in self._kept:
+                self.sid_dict[sid] = sid
         found = [sid.upper() for sid in _discovered(text)]
-        found = [s for s in dict.fromkeys(found)
-                 if _valid(s) and s not in self.agent_sids]
+        found = [s for s in dict.fromkeys(found) if _valid(s)]
         # a fake is never a real SID nor one already handed out, or two
         # systems would read as one
-        taken = (set(self.sid_dict) | set(self.sid_dict.values())
-                 | self.agent_sids | set(found))
+        taken = set(self.sid_dict) | set(self.sid_dict.values()) | set(found)
         for sid in found:
             if sid in self.sid_dict:
                 continue
@@ -134,14 +137,11 @@ class SIDScrubber(Scrubber):
         self.pre_scan(text)
 
     def scrub(self, text: str) -> str:
-        if not self.sid_dict:
-            return text
         # One pass, so a fake that is also a real SID (PRD -> HA1 next to a
         # real HA1) is never rewritten a second time. Underscore counts as a
         # boundary, so the standalone branch catches SEP, SEP_D00,
-        # /usr/sap/SEP and rsc_SAP_SEP_D00.
-        agents = _agents(text)
-        sids = [s for s in self.sid_dict if s not in agents]
+        # /usr/sap/SEP and rsc_SAP_SEP_D00. An agent maps to itself.
+        sids = [s for s, fake in self.sid_dict.items() if fake != s]
         if not sids:
             return text
         key = tuple(sids)

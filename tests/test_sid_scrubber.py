@@ -84,7 +84,8 @@ AGENT_PS = ("daaadm 14123 13988 1.1 /usr/sap/DAA/SMDA98/exe/jstart -appTrc -node
 
 def test_the_diagnostics_agent_and_its_user_are_never_scrubbed():
     s, out = _scrub(AGENT_PS + "SAPDAA_98.service loaded active running\n")
-    assert s.sid_dict == {'PRD': 'HA1'}
+    # the agent maps to itself, so the next input of the run knows it too
+    assert s.sid_dict == {'DAA': 'DAA', 'PRD': 'HA1'}
     assert '/usr/sap/DAA/SMDA98/exe/jstart' in out and 'DAA_SMDA98_host1' in out
     assert 'daaadm' in out and 'SAPDAA_98' in out
     # the system's own SID is still scrubbed
@@ -97,14 +98,40 @@ def test_an_agent_seen_in_a_later_file_is_dropped_from_what_was_learned(tmp_path
     first.write_text("SAPDAA_98.service loaded active running\nSAPPRD_00.service\n")
     later = tmp_path / 'open-files.txt'
     later.write_text("jstart 14123 daaadm /usr/sap/DAA/SMDA98/exe/jstart\n")
-    assert extract_sids([str(first), str(later)], {}) == {'PRD': 'HA2'}
+    assert extract_sids([str(first), str(later)], {}) == {'DAA': 'DAA', 'PRD': 'HA2'}
 
 
-def test_an_older_mapping_cannot_rename_the_agent():
-    s = SIDScrubber(mappings={'sid': {'DAA': 'HA1', 'PRD': 'HA2'}})
+def test_the_preload_takes_the_agent_back_from_an_older_mapping():
+    # --preload names the run's SIDs before any capture is scrubbed
+    s = SIDScrubber(mappings={'sid': {'DAA': 'HA1', 'PRD': 'HA2'}}, reclaim_agent=True)
     s.pre_scan(AGENT_PS)
-    assert s.sid_dict == {'PRD': 'HA2'}
-    # and a text scrubbed with the old table alone leaves the agent it shows
-    old = SIDScrubber(mappings={'sid': {'DAA': 'HA1', 'PRD': 'HA2'}})
-    out = old.scrub(AGENT_PS)
-    assert 'daaadm' in out and '/usr/sap/DAA/SMDA98' in out and 'ha2adm' in out
+    assert s.sid_dict == {'DAA': 'DAA', 'PRD': 'HA2'}
+    assert 'daaadm' in s.scrub(AGENT_PS)
+
+
+def test_a_known_agent_is_never_learned_again():
+    s = SIDScrubber(mappings={'sid': {'DAA': 'DAA'}})
+    s.pre_scan("SAPDAA_98.service loaded active running\n/usr/sap/DAA/SYS/global\n")
+    assert s.sid_dict == {'DAA': 'DAA'}
+    assert s.scrub("daaadm SAPDAA_98 /usr/sap/DAA/SYS") == "daaadm SAPDAA_98 /usr/sap/DAA/SYS"
+
+
+def test_a_sid_named_earlier_in_the_run_keeps_its_name_where_the_agent_shows(tmp_path):
+    # chained inputs without --preload: the first is scrubbed before the
+    # second shows the SID is the agent's, so the second follows the first
+    from supportutils_scrub.pipeline import extract_sids
+    first = tmp_path / 'sapsysinfo_host-a.txt'
+    first.write_text("SAPDAA_98.service loaded active running\n/usr/sap/DAA/SYS/global\n"
+                     "daaadm 4021 1 sapstartsrv\n")
+    later = tmp_path / 'ps.txt'
+    later.write_text(AGENT_PS)
+    m = {}
+    m['sid'] = extract_sids([str(first)], m)
+    out1 = SIDScrubber(mappings=m).scrub(first.read_text())
+    m['sid'] = extract_sids([str(later)], m)
+    out2 = SIDScrubber(mappings=m).scrub(later.read_text())
+    fake = m['sid']['DAA']
+    assert fake != 'DAA'
+    assert f'SAP{fake}_98' in out1 and f'/usr/sap/{fake}/SYS' in out1 and f'{fake.lower()}adm' in out1
+    assert f'/usr/sap/{fake}/SMDA98' in out2 and f'{fake}_SMDA98_host1' in out2
+    assert 'DAA' not in out2 and 'daaadm' not in out2
