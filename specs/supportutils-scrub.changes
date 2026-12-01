@@ -1,4 +1,18 @@
 -------------------------------------------------------------------
+Wed Dec  2 00:30:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.12
+  + A domain written in capitals keeps its alias in capitals, so a
+    Kerberos realm keeps its case
+  + A PAM rule that grep prints after its file name, as in
+    /etc/pam.d/common-password:password required pam_sss.so, keeps
+    its module type; secrets next to it are still scrubbed
+  + A SAP system id keeps one name in every input of a run: the
+    Diagnostics Agent's id maps to itself in the mapping, so an input
+    that never shows its SMDA instance leaves the id as well, and a
+    preload takes the id back from an older mapping
+
+-------------------------------------------------------------------
 Sun Nov 22 21:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.11
