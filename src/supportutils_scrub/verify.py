@@ -531,16 +531,19 @@ _HEX8_PLACES = (
     # before its port (tcp, udp, ..., ip_vs) or a tab (route)
     r'(?<![0-9A-Za-z])(?=%s(?::%s(?![0-9A-Za-z])|\t))' % (_H8, _H4),
     # ip_vs_conn(_sync) "%-3s %08X %04X %08X %04X %08X %04X": client,
-    # virtual, real server after the protocol
-    ) + tuple(r'(?<=%s%s%s)(?=%s %s )' % (_LINE, proto, (_H8 + ' ' + _H4 + ' ') * k, _H8, _H4)
+    # virtual, real server after the protocol; an IPv4 real server of an
+    # IPv6 service comes after a %pI6 client and virtual
+    ) + tuple(r'(?<=%s%s%s)(?=%s %s )' % (_LINE, proto, lead, _H8, _H4)
               for proto in ('TCP ', 'UDP ', 'SCTP ', 'ICMP ', 'IP  ',
                             r'IP_\d ', r'IP_\d\d ', r'IP_\d\d\d ')
-              for k in range(3)) + (
+              for lead in ['', _H8 + ' ' + _H4 + ' ', (_H8 + ' ' + _H4 + ' ') * 2,
+                           (_H4 + '(?::%s){7} %s ' % (_H4, _H4)) * 2]) + (
     # ip_mr_cache "%08X %08X %-3hd %8lu %8lu %8lu": the origin after the group
     r'(?<=%s%s )(?=%s -?\d{1,5} +\d+ +\d+ +\d+)' % (_LINE, _H8, _H8),
-    # ip_mr_vif "... %05X %08X %08X": local, remote after the 000XX flags
-    r'(?<= 000[0-9A-Fa-f]{2} )(?=%s %s(?![^\n]))' % (_H8, _H8),
-    r'(?<= 000[0-9A-Fa-f]{2} %s )(?=%s(?![^\n]))' % (_H8, _H8),
+    # ip_mr_vif "... %05X %08X %08X": local, remote after the 000XX or
+    # 080XX (VIFF_STATIC) flags
+    r'(?<= 0[08]0[0-9A-Fa-f]{2} )(?=%s %s(?![^\n]))' % (_H8, _H8),
+    r'(?<= 0[08]0[0-9A-Fa-f]{2} %s )(?=%s(?![^\n]))' % (_H8, _H8),
     # mcfilter "%3d %6.6s 0x%08x 0x%08x %6lu %6lu": the source, for an
     # ifindex of 3 to 10 digits
     ) + tuple(r'(?<=%s%s [^\n]{6} 0x%s 0x)(?=%s +\d+ +\d+(?![^\n]))' % (_LINE, idx, _H8, _H8)
@@ -570,11 +573,12 @@ _MODES = {
 # pattern that starts with a literal `re` jumps to (0.6 s for all), then
 # the mode's pattern decides there: (pattern over the folded text, or None
 # for the text's start; offsets of the address from where it ended).
-_ROW_START = (4, 5, 6, 7, 9, 18, 19, 20, 21) + tuple(range(24, 36))
+# (94 to 97: an ip_vs_conn real server after two %pI6 columns)
+_ROW_START = (4, 5, 6, 7, 9, 18, 19, 20, 21) + tuple(range(24, 36)) + (94, 95, 96, 97)
 _HEX_AT = {
     'hex8': ((re.compile(r':[0-9a-f]{4}(?![0-9a-z])'), (-13,)),      # port
              (re.compile('\t'), (-9,)),                               # route
-             (re.compile(r' 000[0-9a-f]{2} '), (0, 9)),               # ip_mr_vif
+             (re.compile(r' 0[08]0[0-9a-f]{2} '), (0, 9)),            # ip_mr_vif
              # a line ip_vs_conn, ip_mr_cache or mcfilter can start, past a
              # log line (its date) in one step
              (re.compile(r'\n(?!\d{4}-)(?=tcp |udp |sctp |icmp |ip  |ip_\d|[0-9a-f]{8} '

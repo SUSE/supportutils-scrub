@@ -72,10 +72,12 @@ PROC_ROUTE_RE = re.compile(
 # ip_vs_conn.c). Every group of a pattern is a host address; a multicast
 # group column, a netmask or a firewall mark is never a group.
 # ip_mr_vif: "%2td %-10s %8ld %7ld  %8ld %7ld %05X %08X %08X", local and
-# remote, a __be32 printed as is (machine order, like tcp). The flags are a
-# vifc_flags byte, so that column is always 000XX.
+# remote, a __be32 printed as is (machine order, like tcp). The flags are
+# the vifc_flags byte, plus VIFF_STATIC (0x8000) for a vif added by another
+# socket than the routing daemon's (vif_add), so that column is 000XX or 080XX.
 _PROC_MR_VIF_RE = re.compile(
-    r'^ *\d+ \S+ +-?\d+ +-?\d+  +-?\d+ +-?\d+ 000[0-9A-F]{2} ([0-9A-F]{8}) ([0-9A-F]{8}) *$', re.M)
+    r'^ *\d+ \S+ +-?\d+ +-?\d+  +-?\d+ +-?\d+ 0[08]0[0-9A-F]{2} ([0-9A-F]{8}) ([0-9A-F]{8}) *$',
+    re.M)
 # ip_mr_cache: "%08X %08X %-3hd", " %8lu %8lu %8lu", then " %2d:%-3d" per
 # output interface: group, origin, both machine order.
 _PROC_MR_CACHE_RE = re.compile(
@@ -91,11 +93,14 @@ _PROC_IPVS_RE = re.compile(
     r'|  -> ([0-9A-F]{8}):[0-9A-F]{4} +(?:Local|Tunnel|Route|Masq) +-?\d+ +-?\d+ +-?\d+) *$',
     re.M)
 # ip_vs_conn "%-3s %08X %04X %08X %04X %s %04X %-11s %7u%s" and ip_vs_conn_sync
-# "... %-11s %-6s %7u": client, virtual, real server; the real server is
-# %pI6 when it is IPv6 (the colon form's), the row is still read.
+# "... %-11s %-6s %7u": client, virtual, real server. The real server's family
+# is its own (cp->daf): an IPv4 one of an IPv6 service is %08X after two
+# %pI6, an IPv6 one %pI6 after two %08X. A %pI6 column is the colon form's.
+_IPVS_V6 = r'[0-9a-f]{4}(?::[0-9a-f]{4}){7}'
 _PROC_IPVS_CONN_RE = re.compile(
-    r'^' + _IPVS_PROTO + r' +([0-9A-F]{8}) [0-9A-F]{4} ([0-9A-F]{8}) [0-9A-F]{4}'
-    r' (?:([0-9A-F]{8})|[0-9a-f]{4}(?::[0-9a-f]{4}){7}) [0-9A-F]{4} \S+ +(?:(?:LOCAL|SYNC) +)?\d+',
+    r'^' + _IPVS_PROTO + r' +(?:([0-9A-F]{8}) [0-9A-F]{4} ([0-9A-F]{8})|'
+    + _IPVS_V6 + r' [0-9A-F]{4} ' + _IPVS_V6 + r') [0-9A-F]{4}'
+    r' (?:([0-9A-F]{8})|' + _IPVS_V6 + r') [0-9A-F]{4} \S+ +(?:(?:LOCAL|SYNC) +)?\d+',
     re.M)
 # mcfilter: "%3d %6.6s 0x%08x 0x%08x %6lu %6lu", group and source, lowercase
 _PROC_MCFILTER_RE = re.compile(
@@ -116,7 +121,7 @@ _PROC_V4_HINTS = (re.compile(
     r'| +\S+ +(?:0x|-?\d+ +-?\d+  ))'                       # mcfilter, ip_mr_vif
     r'|-> [0-9A-F]{8}:)'                                      # ip_vs real server
     r'|[0-9A-F]{8} [0-9A-F]{8} '                              # ip_mr_cache
-    r'|(?:TCP|UDP|SCTP|ICMP|IP)\S* +[0-9A-F]{8}[: ])'),       # ip_vs service, ip_vs_conn
+    r'|(?:TCP|UDP|SCTP|ICMP|IP)\S* +(?:[0-9A-F]{8}[: ]|[0-9a-f]{4}:))'),  # ip_vs, ip_vs_conn
     re.compile(r'\t[0-9A-F]{8}\t'))
 # ::ffff:a.b.c.d in a tcp6 row, little- and big-endian: the IPv4 word follows
 _MAPPED = {True: '0000000000000000FFFF0000', False: '00000000000000000000FFFF'}

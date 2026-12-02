@@ -20,6 +20,8 @@ import os
 import pytest
 
 from supportutils_scrub import parallel
+from supportutils_scrub.ip_scrubber import _PROC_V4_HINTS, proc_spans
+from supportutils_scrub.ipv6_scrubber import _PROC_V6_HINTS
 from supportutils_scrub.modes import folder as folder_mode
 from supportutils_scrub.pipeline import build_chain, capture_byte_order
 from supportutils_scrub.processor import FileProcessor
@@ -505,6 +507,11 @@ SVC = "%s  %08X:%04X %s %s "                       # then "persistent %d %08X" o
 DEST = "  -> %08X:%04X      %-7s %-6d %-10d %-10d"
 CONN = "%-3s %08X %04X %08X %04X %s %04X %-11s %7u%s"
 CONN_SYNC = "%-3s %08X %04X %08X %04X %s %04X %-11s %-6s %7u"
+CONN6, CONN_SYNC6 = CONN.replace("%08X", "%s"), CONN_SYNC.replace("%08X", "%s")  # %pI6 rows
+# log text long enough that rows are found by the line hints (a short text
+# is matched whole)
+PAD = "".join(f"2026-01-01T12:00:{i % 60:02d}.000000+00:00 node1 app[{i}]: done\n"
+              for i in range(400))
 MCF = "%3d %6.6s 0x%08x 0x%08x %6u %6u"
 MCF6 = "%3d %6.6s %s %s %6u %6u"
 VIF = "%2d %-10s %8d %7d  %8d %7d %05X %08X %08X"
@@ -550,10 +557,13 @@ MORE = {
     "mcfilter6": (MCF6 % (2, "eth0", "ff020000000000000000000000000016",
                           "20010db8007700000000000000000010", 1, 0),
                   [("20010db8007700000000000000000010", "2001:db8:77::10", "net")]),
+    # flags 08000: VIFF_STATIC, a vif added by another socket than mrouted's
     "ip_mr_vif": ("\n".join([
         VIF % (0, "eth0", 1500, 10, 3000, 20, 0, 0x0A7100CB, 0),
-        VIF % (1, "tunl0", 0, 0, 0, 0, 1, 0x0A7100CB, 0x637100CB)]),
-        [("0A7100CB", "203.0.113.10", "v4"), ("637100CB", "203.0.113.99", "v4")]),
+        VIF % (1, "tunl0", 0, 0, 0, 0, 1, 0x0A7100CB, 0x637100CB),
+        VIF % (2, "eth1", 0, 0, 0, 0, 0x8000, 0x0B7100CB, 0)]),
+        [("0A7100CB", "203.0.113.10", "v4"), ("637100CB", "203.0.113.99", "v4"),
+         ("0B7100CB", "203.0.113.11", "v4")]),
     # the group column (233.252.0.1 little-endian) stays; (*,G) has origin 0
     "ip_mr_cache": ("\n".join([
         MFC % (0x0100FCE9, 0x0A7100CB, 0) + MFC_RES % (5, 500, 0) + OIF % (1, 1),
@@ -661,11 +671,21 @@ def test_ipvs_rows_of_ipv6_services_go_through_the_colon_form():
                 "  -> [%s]:%04X      %-7s %-6d %-10d %-10d" % (full % "20", 80, "Masq", 1, 0, 0)]))
             # an IPv4 client of an IPv6 real server: the server is %pI6
             + _section("ip_vs_conn", CONN % ("TCP", 0xC6336405, 0xD431, 0xCB00710A, 80,
-                                             full % "20", 80, "ESTABLISHED", 899, "")))
-    out, fp = _scrub(text)
-    assert "2001:0db8:0077" not in out
-    assert "C6336405" not in out and "CB00710A" not in out
-    assert _enc(_fake(fp, "198.51.100.5"), "be4") + " D431 " in out
+                                             full % "20", 80, "ESTABLISHED", 899, ""))
+            # an IPv4 real server of an IPv6 service: %08X after two %pI6
+            + _section("ip_vs_conn", CONN6 % ("TCP", full % "30", 0xD432, full % "10", 80,
+                                              "%08X" % 0xCB007117, 80, "ESTABLISHED", 899, ""))
+            + _section("ip_vs_conn_sync", CONN_SYNC6 % ("UDP", full % "30", 0xD433, full % "10",
+                                                        53, "%08X" % 0xCB007118, 53, "UDP",
+                                                        "SYNC", 299)))
+    for text in (text, PAD + text + PAD):           # matched whole, and by the hints
+        out, fp = _scrub(text)
+        assert "2001:0db8:0077" not in out
+        assert "C6336405" not in out and "CB00710A" not in out
+        assert _enc(_fake(fp, "198.51.100.5"), "be4") + " D431 " in out
+        assert " %s 0050 ESTABLISHED" % _enc(_fake(fp, "203.0.113.23"), "be4") in out
+        assert " %s 0035 UDP" % _enc(_fake(fp, "203.0.113.24"), "be4") in out
+    assert proc_spans(text, _PROC_V4_HINTS) is not None
 
 
 @pytest.mark.parametrize("line", [
@@ -693,7 +713,8 @@ def test_look_alikes_of_the_other_tables_are_left(line):
     ("ip_vs_conn", "C6336405"), ("ip_vs_conn", "CB00710B"), ("ip_vs_conn", "CB007116"),
     ("ip_vs_conn_sync", "CB007115"),
     ("mcfilter", "cb00710a"), ("mcfilter6", "20010db8007700000000000000000010"),
-    ("ip_mr_vif", "0A7100CB"), ("ip_mr_vif", "637100CB"), ("ip_mr_cache", "637100CB"),
+    ("ip_mr_vif", "0A7100CB"), ("ip_mr_vif", "637100CB"), ("ip_mr_vif", "0B7100CB"),
+    ("ip_mr_cache", "637100CB"),
 ])
 def test_verify_reports_a_real_address_left_in_another_table(tmp_path, table, token):
     rows, tokens = MORE[table]
@@ -703,6 +724,19 @@ def test_verify_reports_a_real_address_left_in_another_table(tmp_path, table, to
     kind = "IPv4" if "." in real else "IPv6"
     found = _verify(tmp_path, _section(table, rows), mapping)
     assert (f"{kind} address in hex", token.upper()) in found
+
+
+@pytest.mark.parametrize("table,row", [
+    ("ip_vs_conn", CONN6 % ("TCP", "2001:0db8:0077:0000:0000:0000:0000:0030", 0xD432,
+                            "2001:0db8:0077:0000:0000:0000:0000:0010", 80,
+                            "%08X" % 0xCB007117, 80, "ESTABLISHED", 899, "")),
+    ("ip_vs_conn_sync", CONN_SYNC6 % ("IP_50", "2001:0db8:0077:0000:0000:0000:0000:0030", 0,
+                                      "2001:0db8:0077:0000:0000:0000:0000:0010", 0,
+                                      "%08X" % 0xCB007117, 0, "NONE", "LOCAL", 59)),
+])
+def test_verify_reports_an_ipv4_real_server_of_an_ipv6_service(tmp_path, table, row):
+    found = _verify(tmp_path, _section(table, row), {"ip": {"203.0.113.23": "198.16.1.23"}})
+    assert ("IPv4 address in hex", "CB007117") in found
 
 
 def test_verify_leaves_hex_counters_and_groups_of_the_other_tables(tmp_path):
@@ -734,5 +768,17 @@ def test_rows_between_log_lines_of_either_date_style():
         parts.append(_section(table, rows))
         tokens += toks
     text = iso + "".join(p + (classic if i % 2 else iso) for i, p in enumerate(parts))
+    assert proc_spans(text, _PROC_V4_HINTS) is not None
+    assert proc_spans(text, _PROC_V6_HINTS) is not None
     out, fp = _scrub(text)
+    assert out == _expected(text, tokens, fp) != text
+
+
+@pytest.mark.parametrize("table", sorted(MORE))
+def test_a_file_that_starts_on_a_row_of_another_table_before_log_text(table):
+    # the hints start with the newline before a row: the first line has none
+    rows, tokens = MORE[table]
+    text = rows + "\n" + PAD
+    assert proc_spans(text, _PROC_V4_HINTS if table != "mcfilter6" else _PROC_V6_HINTS) is not None
+    out, fp = _scrub(text, name=table)
     assert out == _expected(text, tokens, fp) != text

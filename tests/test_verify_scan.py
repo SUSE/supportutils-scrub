@@ -70,6 +70,9 @@ LINES = [
     '  2   eth0 0xe9fc0001 0xcb00714d      1      0', 'val0xcb00714d 0xcb00714dz',
     '0100FCE9 4D7100CB 0          5      500        0  1:1',
     ' 1 tunl0            0       0         0       0 00001 4D7100CB CB00714D',
+    ' 2 eth1             0       0         0       0 08000 4D7100CB 00000000',
+    'TCP 2001:0db8:0000:0000:0000:0000:0000:0030 D432 2001:0db8:0000:0000:0000:0000:0000:0010'
+    ' 0050 CB00714D 0050 ESTABLISHED    899',
     '00000a1b cb00714d 00000003 00000000', 'CB00714D 637100CB        3              234',
 ]
 FILLER = 'Jan 01 12:00:00 node kernel: [  123.456] usb 1-1: nothing of note in this line at all\n'
