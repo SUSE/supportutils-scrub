@@ -22,7 +22,7 @@ from supportutils_scrub.pipeline import (
     extract_hostnames_from_adopted_paths, extract_usernames,
     extract_serials, extract_sids, rename_extraction_paths, dataset_paths, PhaseTimer,
     slowest_files_report, report_format_mismatches, split_names, chain_seed,
-    build_chain, chain_mappings, drop_unscrubbed,
+    build_chain, chain_mappings, drop_unscrubbed, capture_byte_order,
 )
 from supportutils_scrub.audit import (
     print_enc_note, audit_record, write_audit_log, write_report,
@@ -135,6 +135,7 @@ def run_folder_mode(args, logger):
                                               config=config, renames=renames)
                       for sp in scrubbed_paths]
     report_files = [f for sp in scrubbed_paths for f in walk_supportconfig(sp)]
+    config.proc_net_byte_order = capture_byte_order(report_files)
 
     # The serial pre-scan reads supportconfig files; the --mappings serials
     # apply to any tree.

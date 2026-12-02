@@ -4,7 +4,9 @@
 import re
 import ipaddress
 from typing import Dict, Tuple, List, Iterable, Match, Optional
-from supportutils_scrub.fastsub import gsub, hint_spans, sub_spans
+from supportutils_scrub.fastsub import _edited, gsub, hint_spans, sub_spans
+from supportutils_scrub.ip_scrubber import (
+    PROC_SOCK_RE, proc_net_little, proc_rows, proc_spans, swap_words)
 from supportutils_scrub.scrubber import Scrubber
 
 CANDIDATE_V6 = re.compile(r"(?<![A-Za-z0-9:_-])([0-9A-Fa-f:.]*(?:[0-9A-Fa-f]|::))(?:/(\d{1,3}))?(?![A-Za-z0-9_-])(?!:[0-9A-Fa-f])")
@@ -28,6 +30,26 @@ ULA         = ipaddress.IPv6Network("fc00::/7")
 FAKE_POOL_DB8 = ipaddress.IPv6Network("2001:db8::/32")
 FAKE_POOL_48  = ipaddress.IPv6Network("3fff::/20")
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
+
+# The /proc/net tables that print an address with %pi6: 32 lowercase hex
+# digits in network order, on every architecture (net/ipv6/ip6_fib.c,
+# addrconf.c, mcast.c, anycast.c). tcp6 and the other socket tables are
+# PROC_SOCK_RE, shared with the IPv4 scrubber.
+# ipv6_route: "%pi6 %02x %pi6 %02x %pi6 %08x %08x %08x %08x %8s"
+_PROC_V6_ROUTE_RE = re.compile(
+    r'^([0-9a-f]{32}) ([0-9a-f]{2}) ([0-9a-f]{32}) ([0-9a-f]{2}) ([0-9a-f]{32})'
+    r' [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8} [0-9a-f]{8} ', re.M)
+# if_inet6: "%pi6 %02x %02x %02x %02x %8s" (ifindex, prefix length, scope, flags)
+_PROC_IF_INET6_RE = re.compile(
+    r'^([0-9a-f]{32}) [0-9a-f]{2,8} ([0-9a-f]{2}) [0-9a-f]{2} [0-9a-f]{2} +\S+ *$', re.M)
+# igmp6: "%-4d %-15s %pi6 %5d %08X %ld", anycast6: "%-4d %-15s %pi6 %5d"
+_PROC_MCAST6_RE = re.compile(
+    r'^\d+ +\S+ +([0-9a-f]{32}) +\d+(?: [0-9A-F]{8} -?\d+)? *$', re.M)
+# Every row above starts a line; one hint for all of them, starting with
+# that newline so `re` jumps from line to line (proc_rows tries the first
+# line on its own).
+_PROC_V6_HINTS = (re.compile(
+    r'\n(?: *\d+: [0-9A-F]{32}|[0-9a-f]{32} |\d+ +\S+ +[0-9a-f]{32} )'),)
 
 
 class IPv6Scrubber(Scrubber):
@@ -162,10 +184,46 @@ class IPv6Scrubber(Scrubber):
         self._fakes.add(fake)
         return fake
 
+    def _scrub_proc(self, text):
+        """The addresses of the /proc/net rows in text, each given the fake
+        its colon form gets, in the field's width, case and byte order."""
+        spans = proc_spans(text, _PROC_V6_HINTS)
+        fields = []         # (start, prefix length or None, machine byte order)
+        for m in proc_rows(PROC_SOCK_RE, text, spans):
+            fields.extend((m.start(g), None, True) for g in (1, 2) if len(m.group(g)) == 32)
+        for m in proc_rows(_PROC_V6_ROUTE_RE, text, spans):
+            fields += [(m.start(1), int(m.group(2), 16), False),
+                       (m.start(3), int(m.group(4), 16), False), (m.start(5), None, False)]
+        for m in proc_rows(_PROC_IF_INET6_RE, text, spans):
+            fields.append((m.start(1), int(m.group(2), 16), False))
+        for m in proc_rows(_PROC_MCAST6_RE, text, spans):
+            fields.append((m.start(1), None, False))
+        little = None
+        edits = []
+        for start, pfx, machine in sorted(fields, key=lambda f: f[0]):
+            tok = text[start:start + 32]
+            if tok == '0' * 32:
+                continue
+            swap = False
+            if machine:
+                if little is None:
+                    little = proc_net_little(text, self.config)
+                swap = little
+            b = bytes.fromhex(tok)
+            ip = ipaddress.IPv6Address(swap_words(b) if swap else b)
+            # ::ffff:a.b.c.d is outside 2000::/3: the IPv4 scrubber's
+            if self._skip_scope(ip) or str(ip) in self._fakes:
+                continue
+            b = ipaddress.IPv6Address(self._fake_for(ip, pfx)).packed
+            new = (swap_words(b) if swap else b).hex()
+            edits.append((start, start + 32, new.upper() if machine else new))
+        return _edited(text, edits)
+
     def scrub_text(self, text: str):
         """Scrub all IPv6 addresses in text. Returns (new_text, ipv6_map, ipv6_subnet_map, state)."""
         if not self._should_obfuscate() or not text:
             return text, dict(self.ipv6_map), self.subnet_map, self.state
+        text = self._scrub_proc(text)
 
         def repl(m: Match) -> str:
             token = m.group(0)

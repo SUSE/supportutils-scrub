@@ -12,6 +12,7 @@ from supportutils_scrub.processor import (
     _ZstdPipe, _ZST_TAR_SUFFIXES,
 )
 from supportutils_scrub.domain_scrubber import is_preserved_domain, _VALID_TLDS
+from supportutils_scrub.ip_scrubber import swap_words
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.mac_scrubber import MACScrubber
 from supportutils_scrub.password_scrubber import is_pam_rule
@@ -531,7 +532,29 @@ _MODES = {
     'sid':         (_ALNUM_L, _ALNUM_R, False),
     'secret':      (_ALNUM_L, _ALNUM_R, False),
     'substring_i': ('', '', True),
+    # an address in a /proc/net table, written as hex digits: an IPv4 one is
+    # followed by its port (tcp, udp, ...) or a tab (route), so a counter or
+    # a pointer that happens to hold the same digits is not taken for it
+    'hex8':        (r'(?<![0-9A-Za-z])', r'(?=:[0-9A-Fa-f]{4}(?![0-9A-Za-z])|\t)', True),
+    'hex32':       (r'(?<![0-9A-Za-z])', r'(?![0-9A-Za-z])', True),
 }
+
+
+_PORT_AFTER = re.compile(r':[0-9a-f]{4}(?![0-9a-z])')
+_TAB = re.compile('\t')
+
+
+def _hex_forms(addr):
+    """How the /proc/net tables write addr: in the order of either kind of
+    machine, and an IPv4 one also as ::ffff:a.b.c.d in tcp6 (lowercase)."""
+    try:
+        b = ipaddress.ip_address(addr).packed
+    except ValueError:
+        return set()
+    forms = [b]
+    if len(b) == 4:
+        forms.append(bytes(10) + b'\xff\xff' + b)
+    return {f.hex() for f in forms} | {swap_words(f).hex() for f in forms}
 
 
 def _collect_terms(mappings: dict):
@@ -539,6 +562,11 @@ def _collect_terms(mappings: dict):
     fakes = set()
     for key, _, _, _ in _CATEGORIES:
         fakes.update(v for v in (mappings.get(key) or {}).values() if isinstance(v, str))
+    # a fake in one byte order can be a real address in the other
+    fake_hex = set()
+    for key in ('ip', 'ipv6'):
+        for v in (mappings.get(key) or {}).values():
+            fake_hex |= _hex_forms(v) if isinstance(v, str) else set()
 
     by_mode = {}
     labels = {}
@@ -568,6 +596,10 @@ def _collect_terms(mappings: dict):
                 t = t.lower() if ci else t
                 by_mode.setdefault(mode, set()).add(t)
                 labels.setdefault(t, label)
+            if mode in ('ip', 'ipv6'):
+                for t in _hex_forms(real_val) - fake_hex:
+                    by_mode.setdefault('hex8' if len(t) == 8 else 'hex32', set()).add(t)
+                    labels.setdefault(t, label + ' in hex')
     return by_mode, labels
 
 
@@ -698,9 +730,23 @@ class _Terms:
             i = m.end()
             spans.append((s, i))
 
+    def _before_port(self, low):
+        """find() for 'hex8'. Hex digits are everywhere, so the trie tried
+        at each one took 6.9 s over 200 MB of syslog; the ':port' and the
+        tab an address must stand before are each found by their literal
+        (0.3 s), and the 8 characters before them looked up."""
+        ends = [m.start() for m in _PORT_AFTER.finditer(low)]
+        ends.extend(m.start() for m in _TAB.finditer(low))
+        ends.sort()
+        left = self._left.match
+        return [(e - 8, e) for e in ends
+                if e >= 8 and low[e - 8:e] in self.terms and left(low, e - 8)]
+
     def find(self, text, low):
         """[(start, end)] of every match of rx in text, in order. low is
         fastsub.fold(text), or None."""
+        if self.mode == 'hex8' and low is not None:
+            return self._before_port(low)
         if self.by_line:
             spans = []
             start = 0

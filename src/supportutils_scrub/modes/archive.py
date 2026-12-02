@@ -28,7 +28,7 @@ from supportutils_scrub.pipeline import (
     extract_usernames, extract_serials, extract_sids, rename_extraction_paths,
     scrub_name, dataset_paths, PhaseTimer, slowest_files_report,
     report_format_mismatches, split_names, chain_seed, build_chain,
-    chain_mappings, drop_unscrubbed, is_pcap,
+    chain_mappings, drop_unscrubbed, is_pcap, capture_byte_order,
 )
 from supportutils_scrub.modes.file import scrub_loose_file
 from supportutils_scrub.audit import (
@@ -73,6 +73,8 @@ def _scrub_tree(clean_folder_path, current_mappings, args, config, keyword_scrub
             for old, new in renames:
                 print(f"        {old} -> {new}")
     report_files = walk_supportconfig(clean_folder_path)
+    # per tree, never from the mapping: the next input may be another machine
+    config.proc_net_byte_order = capture_byte_order(report_files)
 
     serial_dict = extract_serials(report_files, current_mappings, config=config)
     sid_dict = extract_sids(report_files, current_mappings)

@@ -2,7 +2,8 @@
 
 import re
 from ipaddress import IPv4Address, IPv4Network, ip_network
-from supportutils_scrub.fastsub import hint_spans, iter_spans, sub_spans
+from itertools import chain
+from supportutils_scrub.fastsub import _edited, hint_spans, iter_spans, line_spans, sub_spans
 from supportutils_scrub.scrubber import Scrubber
 
 OCTET = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
@@ -47,6 +48,98 @@ SPECIALS.update(str(IPv4Network((0, p)).netmask) for p in range(8, 33))
 # "...version: " context before a dotted number means it's a version, not an IP.
 _VERSION_CTX_RE = re.compile(r'(?:\b|_)(?:ver(?:sion)?|rev|build|release)[\s:="\']*$',
                              re.IGNORECASE)
+
+# --- the kernel's /proc/net tables -------------------------------------------
+# proc.txt carries them with every address written as hex digits, which the
+# dotted and colon patterns never see. Rows are found by their shape, never by
+# the "# /proc/net/tcp" line above them: a big file is scrubbed in line-aligned
+# pieces, and a header and its rows can land in different ones. The formats
+# are the kernel's seq_printf calls (net/ipv4/tcp_ipv4.c, udp.c, raw.c,
+# ping.c, fib_trie.c; net/ipv6/datagram.c, tcp_ipv6.c).
+#
+# tcp, udp, udplite, raw, icmp and their IPv6 twins:
+#   "%4d: %08X:%04X %08X:%04X %02X %08X:%08X ..."
+# An IPv4 address is one __be32 printed as a number, so its bytes come out in
+# the machine's order; an IPv6 address is four of them, each the same way.
+PROC_SOCK_RE = re.compile(
+    r'^ *\d+: ([0-9A-F]{32}|[0-9A-F]{8}):[0-9A-F]{4} ([0-9A-F]{32}|[0-9A-F]{8}):[0-9A-F]{4}'
+    r' [0-9A-F]{2} [0-9A-F]{8}:[0-9A-F]{8} ', re.M)
+# route: "%s\t%08X\t%08X\t%04X\t%d\t%u\t%d\t%08X\t..." Destination, Gateway, Mask
+PROC_ROUTE_RE = re.compile(
+    r'^\S+\t([0-9A-F]{8})\t([0-9A-F]{8})\t[0-9A-F]{4}\t-?\d+\t\d+\t-?\d+\t([0-9A-F]{8})\t',
+    re.M)
+# Each hint starts with a literal, so `re` jumps to it: measured 0.19 s over
+# 200 MB of syslog for both, where the row patterns walked at every
+# character cost 1.1 s each.
+_PROC_V4_HINTS = (re.compile(r'\n *\d+: [0-9A-F]{8}'), re.compile(r'\t[0-9A-F]{8}\t'))
+# ::ffff:a.b.c.d in a tcp6 row, little- and big-endian: the IPv4 word follows
+_MAPPED = {True: '0000000000000000FFFF0000', False: '00000000000000000000FFFF'}
+_LOOPBACK_HEX = {'0100007F': True, '00000000000000000000000001000000': True,
+                 '7F000001': False, '00000000000000000000000000000001': False}
+
+
+def proc_spans(text, hints):
+    """hint_spans for hints that may start with the newline before a row:
+    a hit counts where it ends, which is always on the row's own line."""
+    budget = len(text) >> 7
+    ends = []
+    for h in hints:
+        ends.extend(m.end() - 1 for m in h.finditer(text))
+        if len(ends) > budget:
+            return None
+    ends.sort()
+    return line_spans(text, ends)
+
+
+def proc_rows(rx, text, spans):
+    """rx matches on the line spans proc_spans found (None: all of text). A
+    hint that starts with the newline before a row misses the first line,
+    so a row is also tried at the very start."""
+    if spans is None:
+        return list(rx.finditer(text))
+    rows = []
+    if not spans or spans[0][0] != 0:
+        m = rx.match(text)
+        if m:
+            rows.append(m)
+    for start, end in spans:
+        rows.extend(rx.finditer(text, start, end))
+    return rows
+
+
+def swap_words(b):
+    """Bytes as the machine printed them, from network order or back: each
+    32-bit word reversed (one word for IPv4, four for IPv6)."""
+    return b''.join(b[i:i + 4][::-1] for i in range(0, len(b), 4))
+
+
+def _contiguous(mask):
+    inv = ~mask & 0xFFFFFFFF
+    return inv & (inv + 1) == 0
+
+
+def proc_net_little(text, config):
+    """Whether the /proc/net rows in text were written little-endian.
+
+    The capture says first (pipeline.capture_byte_order: the uname line of
+    basic-environment.txt, set on config per tree). Without it the rows say:
+    127.0.0.1 or ::1 as a socket address, or a route Mask that is a netmask in
+    one order only. Unknown is little-endian (x86_64, aarch64, ppc64le),
+    never "leave it": a public address read in the wrong order can look
+    private and be skipped."""
+    known = getattr(config, 'proc_net_byte_order', None)
+    if known in ('little', 'big'):
+        return known == 'little'
+    spans = proc_spans(text, _PROC_V4_HINTS)
+    votes = set()
+    for m in proc_rows(PROC_SOCK_RE, text, spans):
+        votes.update(_LOOPBACK_HEX[t] for t in m.group(1, 2) if t in _LOOPBACK_HEX)
+    for m in proc_rows(PROC_ROUTE_RE, text, spans):
+        mask = int(m.group(3), 16)
+        swapped = int.from_bytes(mask.to_bytes(4, 'little'), 'big')
+        if _contiguous(mask) != _contiguous(swapped):
+            votes.add(_contiguous(swapped))
+    return votes != {False}
 
 
 class IPScrubber(Scrubber):
@@ -218,10 +311,12 @@ class IPScrubber(Scrubber):
         self.subnet_dict[str(real_net)] = str(fake_net)
         self._index_dirty = True
 
-    def _discover_cidrs(self, text, spans=None):
+    def _discover_cidrs(self, text, spans=None, extra=()):
+        """'ip/pfx' of the subnets text writes, then of extra (ip, pfx)."""
         seen = set()
-        for m in iter_spans(CIDR_SUBNET_RE, text, spans):
-            ip, pfx = m.group('ip'), int(m.group('pfx'))
+        pairs = chain(((m.group('ip'), int(m.group('pfx')))
+                       for m in iter_spans(CIDR_SUBNET_RE, text, spans)), extra)
+        for ip, pfx in pairs:
             key = f"{ip}/{pfx}"
             if key in seen or pfx in (0, 32) or pfx > 32:
                 continue
@@ -350,12 +445,68 @@ class IPScrubber(Scrubber):
         return (self._scrub_token(m.group('ip'), None) + '-' +
                 self._scrub_token(m.group('ip2'), m.group('pfx')))
 
+    def _proc_fields(self, text):
+        """The IPv4 addresses of the /proc/net rows in text: ([(network,
+        prefixlen)] of the route table, [(start, end, address)] of every
+        field, in text order, and whether they are little-endian). Shared
+        by scrub and discover so both make identical decisions."""
+        spans = proc_spans(text, _PROC_V4_HINTS)
+        socks = proc_rows(PROC_SOCK_RE, text, spans)
+        routes = proc_rows(PROC_ROUTE_RE, text, spans)
+        if not socks and not routes:
+            return (), (), True
+        little = proc_net_little(text, self.config)
+        mapped = _MAPPED[little]
+
+        def addr(tok):
+            return str(IPv4Address(swap_words(bytes.fromhex(tok)) if little
+                                   else bytes.fromhex(tok)))
+        nets, fields = [], []
+        for m in socks:
+            for g in (1, 2):
+                start, tok = m.start(g), m.group(g)
+                if len(tok) == 32:
+                    # ::ffff:a.b.c.d follows the IPv4 policy and mapping
+                    if not tok.startswith(mapped):
+                        continue
+                    start, tok = start + 24, tok[24:]
+                if tok != '00000000':
+                    fields.append((start, start + 8, addr(tok)))
+        for m in routes:
+            # Destination and Mask are the network `ip route` writes as
+            # a.b.c.d/nn, learned first so its fake is the same; the Mask
+            # itself is never touched.
+            try:
+                pfx = IPv4Network('0.0.0.0/' + addr(m.group(3))).prefixlen
+                nets.append((addr(m.group(1)), pfx))
+            except ValueError:
+                pass
+            for g in (1, 2):
+                if m.group(g) != '00000000':
+                    fields.append((m.start(g), m.end(g), addr(m.group(g))))
+        fields.sort()
+        return nets, fields, little
+
+    def _replace_proc(self, text, fields, little):
+        """Each field's fake, in the field's width, case and byte order.
+        Same length, so line spans found before stay valid."""
+        edits = []
+        for start, end, ip in fields:
+            fake = self._scrub_token(ip, None)
+            if fake != ip:
+                b = IPv4Address(fake).packed
+                edits.append((start, end, (swap_words(b) if little else b).hex().upper()))
+        return _edited(text, edits)
+
     def scrub_text(self, text):
         """Two-pass scrub: learn subnets, then replace IPs subnet-aware."""
         spans = hint_spans(text, _QUAD_HINTS)
-        if spans is not None and not spans:
+        nets, fields, little = self._proc_fields(text)
+        if spans is not None and not spans and not fields:
             return text, self.ip_dict, self.subnet_dict, self.state
-        self._learn_cidrs(self._discover_cidrs(text, spans))
+        self._learn_cidrs(self._discover_cidrs(text, spans, nets))
+        if fields:
+            text = self._replace_proc(text, fields, little)
         if 'in-addr' in text or 'IN-ADDR' in text:
             if spans is None:
                 text = REV_RE.sub(self._replace_rev, text)
@@ -380,9 +531,10 @@ class IPScrubber(Scrubber):
         scrub_text; nothing touches allocation state, so this can run in
         parallel workers and be replayed in the parent."""
         spans = hint_spans(text, _QUAD_HINTS)
-        if spans is not None and not spans:
+        nets, fields, _little = self._proc_fields(text)
+        if spans is not None and not spans and not fields:
             return [], []
-        cidrs = list(self._discover_cidrs(text, spans))
+        cidrs = list(self._discover_cidrs(text, spans, nets))
         tokens = []
         seen = set()
 
@@ -391,6 +543,9 @@ class IPScrubber(Scrubber):
                 seen.add(tok)
                 tokens.append(tok)
 
+        # in the order scrub_text allocates: the hex fields before the rest
+        for _start, _end, ip in fields:
+            add((ip, None))
         if 'in-addr' in text or 'IN-ADDR' in text:
             for m in iter_spans(REV_RE, text, spans):
                 add((self._rev_forward(m), None))

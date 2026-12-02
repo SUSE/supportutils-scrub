@@ -61,6 +61,10 @@ LINES = [
     'key AKIAIOSFODNN7EXAMPLE', 'loginname77', 'Authorization: Basic dXNlcjpwYXNz',
     '-----BEGIN RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEA', 'SCRUBBED_KEY_0123456789ab',
     'bindpw topsecret1', 'nothing here', '', 'date 2026-01-29-11-50-20 x',
+    # /proc/net rows: 203.0.113.77 and 2a00:1450:4001:81b::200e as hex
+    '   0: 4D7100CB:0016 CB00714D:01BB 01', 'eth0\tcb00714d\t00000000\t0001',
+    '   1: 0000000000000000FFFF00004D7100CB:0050 5014002A1B080140000000000E200000:0016 0A',
+    '2a0014504001081b000000000000200e 02 40 00 80 eth0', 'counter 4D7100CB 0x4D7100CB:0016',
 ]
 FILLER = 'Jan 01 12:00:00 node kernel: [  123.456] usb 1-1: nothing of note in this line at all\n'
 
@@ -301,7 +305,8 @@ def test_a_long_term_list_is_found_as_its_one_pattern_finds_it():
             'ip': {ip: '198.16.0.%d' % (i % 250) for i, ip in enumerate(ips)},
             'hostname': {h: 'host-%d' % i for i, h in enumerate(hosts)}}
     ctx = _ctx(maps)
-    assert all(t._first is None for t in ctx['matchers'])
+    # (the hex forms of the addresses share their ::ffff: beginnings)
+    assert all(t._first is None for t in ctx['matchers'] if t.mode != 'hex32')
     pieces = users[:40] + ips[:40] + hosts[:40] + [h.upper() for h in hosts[:20]] + [
         'x', '9', '.', '-', '_', ' ', ' ', '\n', 'jdoe', 'xjdoe', 'bob2', '1.', '.1', 'a-', 'ver ',
         'xa-bob ', 'a-bob', ' bob ']

@@ -80,8 +80,27 @@ cat > "$C/ha.txt" <<'EOT'
 # /usr/sbin/crm configure show
 primitive rsc_SAPHana_CI9_HDB00 ocf:suse:SAPHana params SID=CI9 InstanceNumber=00
 EOT
+# the kernel's /proc/net tables write the same addresses as hex digits
+# (little-endian here, as on x86_64: 127.0.0.1 is 0100007F)
+cat > "$C/proc.txt" <<'EOT'
+#==[ Configuration File ]===========================#
+# /proc/net/tcp
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0A7100CB:0016 637100CB:D431 01 00000000:00000000 02:000A7F2B 00000000     0        0 10037 2 0000000000000000 20 4 30 10 -1
+   1: 0100007F:0019 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 10038 1 0000000000000000 100 0 0 10 0
+#==[ Configuration File ]===========================#
+# /proc/net/tcp6
+   0: B80D0120000077000000000010000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 50211 1 0000000000000000 100 0 0 10 0
+#==[ Configuration File ]===========================#
+# /proc/net/if_inet6
+20010db8007700000000000000000010 02 40 00 80     eth0
+#==[ Configuration File ]===========================#
+# /proc/net/route
+EOT
+printf 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t007100CB\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n' >> "$C/proc.txt"
 tar cJf "$WORK/scc_node1_260101_1200.txz" -C "$WORK" scc_node1_260101_1200
 SECRETS='node1|node2|example-ci|203\.0\.113\.|52:54:00:ab:cd:ef|2001:db8:77|ciuser|Secret123x|CI9'
+SECRETS="$SECRETS|0A7100CB|637100CB|007100CB|B80D0120000077|20010db80077"
 
 run_scrub() {   # <label> <args...>: scrub the archive in a fresh folder, then look for leftovers
     label=$1; shift

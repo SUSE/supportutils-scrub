@@ -278,6 +278,33 @@ def extract_hostnames_from_adopted_paths(root, config=None):
     return sorted(set(found), key=len, reverse=True)
 
 
+#: the machine field of `uname -a`. Measured on real captures: x86_64 and
+#: ppc64le write 127.0.0.1 into /proc/net/tcp as 0100007F, s390x as 7F000001.
+_ARCH_BYTE_ORDER = {'x86_64': 'little', 'aarch64': 'little', 'ppc64le': 'little',
+                    's390x': 'big'}
+
+
+def capture_byte_order(report_files):
+    """'little' or 'big': the byte order the /proc/net tables of these files
+    were written in, from the uname line of basic-environment.txt. None when
+    no file says, or two captures disagree: the rows themselves decide then
+    (ip_scrubber.proc_net_little)."""
+    found = set()
+    for f in report_files:
+        if os.path.basename(f) != 'basic-environment.txt':
+            continue
+        try:
+            with open(f, encoding='utf-8', errors='ignore') as fh:
+                text = fh.read(65536)
+        except OSError:
+            continue
+        m = _UNAME_LINE_RE.search(text)
+        if m:
+            words = text[m.start():].split('\n', 1)[0].split()[3:]
+            found.update(_ARCH_BYTE_ORDER[w] for w in words if w in _ARCH_BYTE_ORDER)
+    return found.pop() if len(found) == 1 else None
+
+
 def extract_usernames(report_files, additional_usernames, mappings):
     username_dict = mappings.get('user', {})
     for k in [k for k in username_dict if not k.strip()]:

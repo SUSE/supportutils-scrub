@@ -137,6 +137,9 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
     sid_dict = extract_sids([input_path], mappings)
     seed = chain_seed(mappings, hostname_dict, domain_dict, username_dict,
                       serial_dict, sid_dict, keyword_scrubber)
+    # a loose file has no uname line beside it: its own rows say (or an
+    # earlier input of this run would)
+    config.proc_net_byte_order = None
     file_processor = FileProcessor(config, build_chain(seed, config), decompress=unpacked)
 
     # The scrub runs in place on a copy carrying the output name, so
