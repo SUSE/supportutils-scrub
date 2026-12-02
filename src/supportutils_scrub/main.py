@@ -1,4 +1,4 @@
-SCRIPT_VERSION = "1.12"
+SCRIPT_VERSION = "1.13"
 SCRIPT_DATE = "2026-12-02"
 
 EXIT_OK           = 0   # success

@@ -1,4 +1,19 @@
 -------------------------------------------------------------------
+Wed Dec  2 12:10:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.13
+  + An IPv4 or IPv6 address the kernel writes as hexadecimal digits
+    in the /proc/net tables of proc.txt is obfuscated with the same
+    fake address its dotted or colon form gets: tcp, udp, udplite,
+    raw, icmp, route, tcp6, udp6, udplite6, raw6, icmp6, ipv6_route,
+    if_inet6, igmp6 and anycast6, and also ip_vs, ip_vs_conn,
+    ip_vs_conn_sync, mcfilter, mcfilter6, ip_mr_vif and ip_mr_cache.
+    The byte order is the one of the machine the supportconfig was
+    taken on (s390x writes them the other way round than x86_64)
+  + --verify and --verify-output report a real address that is
+    still present in one of these tables
+
+-------------------------------------------------------------------
 Wed Dec  2 00:30:00 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.12
