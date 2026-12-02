@@ -6,7 +6,7 @@ import ipaddress
 from typing import Dict, Tuple, List, Iterable, Match, Optional
 from supportutils_scrub.fastsub import _edited, gsub, hint_spans, sub_spans
 from supportutils_scrub.ip_scrubber import (
-    PROC_SOCK_RE, proc_net_little, proc_rows, proc_spans, swap_words)
+    PROC_SOCK_RE, _NOT_A_LOG_LINE, proc_net_little, proc_rows, proc_spans, swap_words)
 from supportutils_scrub.scrubber import Scrubber
 
 CANDIDATE_V6 = re.compile(r"(?<![A-Za-z0-9:_-])([0-9A-Fa-f:.]*(?:[0-9A-Fa-f]|::))(?:/(\d{1,3}))?(?![A-Za-z0-9_-])(?!:[0-9A-Fa-f])")
@@ -45,11 +45,18 @@ _PROC_IF_INET6_RE = re.compile(
 # igmp6: "%-4d %-15s %pi6 %5d %08X %ld", anycast6: "%-4d %-15s %pi6 %5d"
 _PROC_MCAST6_RE = re.compile(
     r'^\d+ +\S+ +([0-9a-f]{32}) +\d+(?: [0-9A-F]{8} -?\d+)? *$', re.M)
+# mcfilter6: "%3d %6.6s %pi6 %pi6 %6lu %6lu", group and source: only the
+# source is a host
+_PROC_MCFILTER6_RE = re.compile(
+    r'^ *\d+ +\S+ [0-9a-f]{32} ([0-9a-f]{32}) +\d+ +\d+ *$', re.M)
 # Every row above starts a line; one hint for all of them, starting with
 # that newline so `re` jumps from line to line (proc_rows tries the first
-# line on its own).
+# line on its own), past a log line in one step. 0.16 s over 200 MB of
+# syslog, 0.37 s before the date step.
 _PROC_V6_HINTS = (re.compile(
-    r'\n(?: *\d+: [0-9A-F]{32}|[0-9a-f]{32} |\d+ +\S+ +[0-9a-f]{32} )'),)
+    r'\n' + _NOT_A_LOG_LINE + r'(?: *\d+(?:: [0-9A-F]{32}'   # tcp6, udp6, ...
+    r'| +\S+ +[0-9a-f]{32} )'                                # igmp6, anycast6, mcfilter6
+    r'|[0-9a-f]{32} )'),)                                     # ipv6_route, if_inet6
 
 
 class IPv6Scrubber(Scrubber):
@@ -196,8 +203,8 @@ class IPv6Scrubber(Scrubber):
                        (m.start(3), int(m.group(4), 16), False), (m.start(5), None, False)]
         for m in proc_rows(_PROC_IF_INET6_RE, text, spans):
             fields.append((m.start(1), int(m.group(2), 16), False))
-        for m in proc_rows(_PROC_MCAST6_RE, text, spans):
-            fields.append((m.start(1), None, False))
+        for rx in (_PROC_MCAST6_RE, _PROC_MCFILTER6_RE):
+            fields.extend((m.start(1), None, False) for m in proc_rows(rx, text, spans))
         little = None
         edits = []
         for start, pfx, machine in sorted(fields, key=lambda f: f[0]):

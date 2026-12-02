@@ -81,7 +81,8 @@ cat > "$C/ha.txt" <<'EOT'
 primitive rsc_SAPHana_CI9_HDB00 ocf:suse:SAPHana params SID=CI9 InstanceNumber=00
 EOT
 # the kernel's /proc/net tables write the same addresses as hex digits
-# (little-endian here, as on x86_64: 127.0.0.1 is 0100007F)
+# (little-endian here, as on x86_64: 127.0.0.1 is 0100007F; the IPVS
+# tables go through ntohl and are in network order on every machine)
 cat > "$C/proc.txt" <<'EOT'
 #==[ Configuration File ]===========================#
 # /proc/net/tcp
@@ -95,12 +96,23 @@ cat > "$C/proc.txt" <<'EOT'
 # /proc/net/if_inet6
 20010db8007700000000000000000010 02 40 00 80     eth0
 #==[ Configuration File ]===========================#
+# /proc/net/ip_vs
+IP Virtual Server version 1.2.1 (size=4096)
+Prot LocalAddress:Port Scheduler Flags
+  -> RemoteAddress:Port Forward Weight ActiveConn InActConn
+TCP  CB00710A:0050 rr
+  -> CB00710B:0050      Masq    1      0          0
+#==[ Configuration File ]===========================#
+# /proc/net/ip_vs_conn
+Pro FromIP   FPrt ToIP     TPrt DestIP   DPrt State       Expires PEName PEData
+TCP CB007163 D431 CB00710A 0050 CB00710B 0050 ESTABLISHED     899
+#==[ Configuration File ]===========================#
 # /proc/net/route
 EOT
 printf 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t007100CB\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n' >> "$C/proc.txt"
 tar cJf "$WORK/scc_node1_260101_1200.txz" -C "$WORK" scc_node1_260101_1200
 SECRETS='node1|node2|example-ci|203\.0\.113\.|52:54:00:ab:cd:ef|2001:db8:77|ciuser|Secret123x|CI9'
-SECRETS="$SECRETS|0A7100CB|637100CB|007100CB|B80D0120000077|20010db80077"
+SECRETS="$SECRETS|0A7100CB|637100CB|007100CB|B80D0120000077|20010db80077|CB00710A|CB00710B|CB007163"
 
 run_scrub() {   # <label> <args...>: scrub the archive in a fresh folder, then look for leftovers
     label=$1; shift

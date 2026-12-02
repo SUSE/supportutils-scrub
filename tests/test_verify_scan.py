@@ -65,6 +65,12 @@ LINES = [
     '   0: 4D7100CB:0016 CB00714D:01BB 01', 'eth0\tcb00714d\t00000000\t0001',
     '   1: 0000000000000000FFFF00004D7100CB:0050 5014002A1B080140000000000E200000:0016 0A',
     '2a0014504001081b000000000000200e 02 40 00 80 eth0', 'counter 4D7100CB 0x4D7100CB:0016',
+    # ip_vs_conn, mcfilter, ip_mr_cache, ip_mr_vif, and look-alikes of them
+    'TCP CB00714D D431 CB00714D 0050 4D7100CB 0050 ESTABLISHED    899',
+    '  2   eth0 0xe9fc0001 0xcb00714d      1      0', 'val0xcb00714d 0xcb00714dz',
+    '0100FCE9 4D7100CB 0          5      500        0  1:1',
+    ' 1 tunl0            0       0         0       0 00001 4D7100CB CB00714D',
+    '00000a1b cb00714d 00000003 00000000', 'CB00714D 637100CB        3              234',
 ]
 FILLER = 'Jan 01 12:00:00 node kernel: [  123.456] usb 1-1: nothing of note in this line at all\n'
 
@@ -305,8 +311,8 @@ def test_a_long_term_list_is_found_as_its_one_pattern_finds_it():
             'ip': {ip: '198.16.0.%d' % (i % 250) for i, ip in enumerate(ips)},
             'hostname': {h: 'host-%d' % i for i, h in enumerate(hosts)}}
     ctx = _ctx(maps)
-    # (the hex forms of the addresses share their ::ffff: beginnings)
-    assert all(t._first is None for t in ctx['matchers'] if t.mode != 'hex32')
+    # (the hex modes find their places by what stands around an address)
+    assert all(t._first is None for t in ctx['matchers'] if not t.mode.startswith('hex'))
     pieces = users[:40] + ips[:40] + hosts[:40] + [h.upper() for h in hosts[:20]] + [
         'x', '9', '.', '-', '_', ' ', ' ', '\n', 'jdoe', 'xjdoe', 'bob2', '1.', '.1', 'a-', 'ver ',
         'xa-bob ', 'a-bob', ' bob ']

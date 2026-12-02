@@ -521,6 +521,31 @@ _GENERIC_NAMES = (UsernameScrubber.COMMON_WORDS | UsernameScrubber.EXCLUDED_USER
 
 _ALNUM_L, _ALNUM_R = r'(?<![A-Za-z0-9])', r'(?![A-Za-z0-9])'
 
+# An IPv4 address in a /proc/net table, written as hex digits, is known by
+# what the table puts around it, so a counter or a pointer that happens to
+# hold the same digits is not taken for it. Each place is one lookbehind
+# (one width each) and a lookahead over the address and what follows it:
+_H8, _H4 = '[0-9A-Fa-f]{8}', '[0-9A-Fa-f]{4}'
+_LINE = r'(?<![^\n])'                        # at a line start
+_HEX8_PLACES = (
+    # before its port (tcp, udp, ..., ip_vs) or a tab (route)
+    r'(?<![0-9A-Za-z])(?=%s(?::%s(?![0-9A-Za-z])|\t))' % (_H8, _H4),
+    # ip_vs_conn(_sync) "%-3s %08X %04X %08X %04X %08X %04X": client,
+    # virtual, real server after the protocol
+    ) + tuple(r'(?<=%s%s%s)(?=%s %s )' % (_LINE, proto, (_H8 + ' ' + _H4 + ' ') * k, _H8, _H4)
+              for proto in ('TCP ', 'UDP ', 'SCTP ', 'ICMP ', 'IP  ',
+                            r'IP_\d ', r'IP_\d\d ', r'IP_\d\d\d ')
+              for k in range(3)) + (
+    # ip_mr_cache "%08X %08X %-3hd %8lu %8lu %8lu": the origin after the group
+    r'(?<=%s%s )(?=%s -?\d{1,5} +\d+ +\d+ +\d+)' % (_LINE, _H8, _H8),
+    # ip_mr_vif "... %05X %08X %08X": local, remote after the 000XX flags
+    r'(?<= 000[0-9A-Fa-f]{2} )(?=%s %s(?![^\n]))' % (_H8, _H8),
+    r'(?<= 000[0-9A-Fa-f]{2} %s )(?=%s(?![^\n]))' % (_H8, _H8),
+    # mcfilter "%3d %6.6s 0x%08x 0x%08x %6lu %6lu": the source, for an
+    # ifindex of 3 to 10 digits
+    ) + tuple(r'(?<=%s%s [^\n]{6} 0x%s 0x)(?=%s +\d+ +\d+(?![^\n]))' % (_LINE, idx, _H8, _H8)
+              for idx in [r'[ \d]{2}\d'] + [r'\d{%d}' % n for n in range(4, 11)])
+
 # mode -> (left boundary, right boundary, case-insensitive)
 _MODES = {
     'ip':          (_IP_LEFT, _IP_RIGHT, False),
@@ -532,16 +557,30 @@ _MODES = {
     'sid':         (_ALNUM_L, _ALNUM_R, False),
     'secret':      (_ALNUM_L, _ALNUM_R, False),
     'substring_i': ('', '', True),
-    # an address in a /proc/net table, written as hex digits: an IPv4 one is
-    # followed by its port (tcp, udp, ...) or a tab (route), so a counter or
-    # a pointer that happens to hold the same digits is not taken for it
-    'hex8':        (r'(?<![0-9A-Za-z])', r'(?=:[0-9A-Fa-f]{4}(?![0-9A-Za-z])|\t)', True),
+    # an address in a /proc/net table, written as hex digits (see above);
+    # the places are tried only where 8 hex digits start (a pattern run over
+    # all of a text, as by line, would try them at every character)
+    'hex8':        ('(?=%s)(?:%s)' % (_H8, '|'.join(_HEX8_PLACES)), '', True),
     'hex32':       (r'(?<![0-9A-Za-z])', r'(?![0-9A-Za-z])', True),
 }
 
 
-_PORT_AFTER = re.compile(r':[0-9a-f]{4}(?![0-9a-z])')
-_TAB = re.compile('\t')
+# Where 'hex8' can match. Hex digits are everywhere, so its term list tried
+# at each one took 6.9 s over 200 MB of syslog; each place is found by a
+# pattern that starts with a literal `re` jumps to (0.6 s for all), then
+# the mode's pattern decides there: (pattern over the folded text, or None
+# for the text's start; offsets of the address from where it ended).
+_ROW_START = (4, 5, 6, 7, 9, 18, 19, 20, 21) + tuple(range(24, 36))
+_HEX_AT = {
+    'hex8': ((re.compile(r':[0-9a-f]{4}(?![0-9a-z])'), (-13,)),      # port
+             (re.compile('\t'), (-9,)),                               # route
+             (re.compile(r' 000[0-9a-f]{2} '), (0, 9)),               # ip_mr_vif
+             # a line ip_vs_conn, ip_mr_cache or mcfilter can start, past a
+             # log line (its date) in one step
+             (re.compile(r'\n(?!\d{4}-)(?=tcp |udp |sctp |icmp |ip  |ip_\d|[0-9a-f]{8} '
+                         r'|[ \d]*\d [^\n]{6} 0x)'), _ROW_START),
+             (None, _ROW_START)),
+}
 
 
 def _hex_forms(addr):
@@ -730,23 +769,20 @@ class _Terms:
             i = m.end()
             spans.append((s, i))
 
-    def _before_port(self, low):
-        """find() for 'hex8'. Hex digits are everywhere, so the trie tried
-        at each one took 6.9 s over 200 MB of syslog; the ':port' and the
-        tab an address must stand before are each found by their literal
-        (0.3 s), and the 8 characters before them looked up."""
-        ends = [m.start() for m in _PORT_AFTER.finditer(low)]
-        ends.extend(m.start() for m in _TAB.finditer(low))
-        ends.sort()
-        left = self._left.match
-        return [(e - 8, e) for e in ends
-                if e >= 8 and low[e - 8:e] in self.terms and left(low, e - 8)]
+    def _hex_find(self, low, text):
+        """find() for an IPv4 hex mode: rx tried only where _HEX_AT says an
+        address can stand."""
+        at = set()
+        for rx, offsets in _HEX_AT[self.mode]:
+            hits = (0,) if rx is None else [m.end() for m in rx.finditer(low)]
+            at.update(h + o for h in hits for o in offsets)
+        return [m.span() for m in fastsub.iter_at(self.rx, text, sorted(p for p in at if p >= 0))]
 
     def find(self, text, low):
         """[(start, end)] of every match of rx in text, in order. low is
         fastsub.fold(text), or None."""
-        if self.mode == 'hex8' and low is not None:
-            return self._before_port(low)
+        if self.mode in _HEX_AT and low is not None:
+            return self._hex_find(low, text)
         if self.by_line:
             spans = []
             start = 0

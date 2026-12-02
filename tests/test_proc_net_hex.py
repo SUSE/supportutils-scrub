@@ -126,6 +126,8 @@ def _enc(addr, form, little=True):
     b = ipaddress.ip_address(addr).packed
     if form == "net":
         return b.hex()
+    if form == "be4":                          # through ntohl: never swapped
+        return b.hex().upper()
     return (_swap(b) if little else b).hex().upper()
 
 
@@ -133,6 +135,7 @@ def _section(table, rows):
     head = ROUTE_HEAD if table == "route" else SOCK_HEAD
     if table in ("ipv6_route", "if_inet6", "igmp6", "anycast6"):
         head = None
+    head = MORE_HEADS.get(table, head)
     return ("#==[ Configuration File ]===========================#\n"
             f"# /proc/net/{table}\n" + (head + "\n" if head else "") + rows + "\n")
 
@@ -475,3 +478,261 @@ def test_verify_leaves_a_fake_whose_hex_is_a_real_address_the_other_way_round(tm
                            "00:00000000 00000000     0        0 1 1 0000000000000000 100 0 0 10 0")
     mapping = {"ip": {"203.0.113.10": "198.16.0.10", "10.0.16.198": "198.16.0.99"}}
     assert _verify(tmp_path, rows, mapping) == set()
+
+
+# --- the other tables: IPVS, multicast filters and multicast routing --------
+# Each row is built with the kernel's own format string (the length modifiers
+# Python has no use for dropped): net/netfilter/ipvs/ip_vs_ctl.c and
+# ip_vs_conn.c (through ntohl: network order on every machine), net/ipv4/
+# igmp.c (ntohl, lowercase, 0x), net/ipv6/mcast.c (%pi6), net/ipv4/ipmr.c
+# (a __be32 printed as is: machine order, like tcp). 233.252.0.1 is the
+# documentation multicast group (RFC 5771), ff02::16 a well-known one.
+
+MORE_HEADS = {
+    "ip_vs": ("IP Virtual Server version 1.2.1 (size=4096)\n"
+              "Prot LocalAddress:Port Scheduler Flags\n"
+              "  -> RemoteAddress:Port Forward Weight ActiveConn InActConn"),
+    "ip_vs_conn": "Pro FromIP   FPrt ToIP     TPrt DestIP   DPrt State       Expires PEName PEData",
+    "ip_vs_conn_sync": "Pro FromIP   FPrt ToIP     TPrt DestIP   DPrt State       Origin Expires",
+    "mcfilter": "Idx Device        MCA        SRC    INC    EXC",
+    "mcfilter6": ("Idx Device                Multicast Address                   "
+                  "Source Address    INC    EXC"),
+    "ip_mr_vif": "Interface      BytesIn  PktsIn  BytesOut PktsOut Flags Local    Remote",
+    "ip_mr_cache": "Group    Origin   Iif     Pkts    Bytes    Wrong Oifs",
+}
+
+SVC = "%s  %08X:%04X %s %s "                       # then "persistent %d %08X" or nothing
+DEST = "  -> %08X:%04X      %-7s %-6d %-10d %-10d"
+CONN = "%-3s %08X %04X %08X %04X %s %04X %-11s %7u%s"
+CONN_SYNC = "%-3s %08X %04X %08X %04X %s %04X %-11s %-6s %7u"
+MCF = "%3d %6.6s 0x%08x 0x%08x %6u %6u"
+MCF6 = "%3d %6.6s %s %s %6u %6u"
+VIF = "%2d %-10s %8d %7d  %8d %7d %05X %08X %08X"
+MFC = "%08X %08X %-3d"
+MFC_RES = " %8u %8u %8u"
+OIF = " %2d:%-3d"
+
+MORE = {
+    "ip_vs": ("\n".join([
+        SVC % ("TCP", 0xCB00710A, 80, "rr", ""),
+        DEST % (0xCB007114, 80, "Masq", 1, 0, 0),
+        DEST % (0xCB007115, 80, "Route", 2, 3, 12),
+        SVC % ("UDP", 0xCB00710B, 53, "wlc", "ops ") + "persistent %d %08X" % (300, 0xFFFFFFFF),
+        DEST % (0xCB007116, 53, "Tunnel", 1, 0, 0),
+        "FWM  %08X %s %s" % (1, "rr", ""),              # a firewall mark, not an address
+        DEST % (0xCB007114, 0, "Local", 1, 0, 0)]),
+        [("CB00710A", "203.0.113.10", "be4"), ("CB007114", "203.0.113.20", "be4"),
+         ("CB007115", "203.0.113.21", "be4"), ("CB00710B", "203.0.113.11", "be4"),
+         ("CB007116", "203.0.113.22", "be4")]),
+    "ip_vs_conn": ("\n".join([
+        CONN % ("TCP", 0xC6336405, 0xD431, 0xCB00710A, 80, "%08X" % 0xCB007114, 80,
+                "ESTABLISHED", 899, ""),
+        CONN % ("UDP", 0xC6336406, 53, 0xCB00710B, 53, "%08X" % 0xCB007116, 53, "UDP", 299, ""),
+        CONN % ("IP", 0xC6336407, 0, 0xCB00710A, 0, "%08X" % 0xCB007115, 0, "NONE", 59,
+                " sip 7e3a")]),
+        [("C6336405", "198.51.100.5", "be4"), ("C6336406", "198.51.100.6", "be4"),
+         ("C6336407", "198.51.100.7", "be4"), ("CB00710A", "203.0.113.10", "be4"),
+         ("CB007114", "203.0.113.20", "be4"), ("CB00710B", "203.0.113.11", "be4"),
+         ("CB007116", "203.0.113.22", "be4"), ("CB007115", "203.0.113.21", "be4")]),
+    "ip_vs_conn_sync": ("\n".join([
+        CONN_SYNC % ("TCP", 0xC6336405, 0xD431, 0xCB00710A, 80, "%08X" % 0xCB007114, 80,
+                     "ESTABLISHED", "LOCAL", 899),
+        CONN_SYNC % ("SCTP", 0xC6336407, 0xD433, 0xCB00710A, 80, "%08X" % 0xCB007115, 80,
+                     "C-ECHOED", "SYNC", 59)]),
+        [("C6336405", "198.51.100.5", "be4"), ("C6336407", "198.51.100.7", "be4"),
+         ("CB00710A", "203.0.113.10", "be4"), ("CB007114", "203.0.113.20", "be4"),
+         ("CB007115", "203.0.113.21", "be4")]),
+    # the group (MCA) column is multicast and stays
+    "mcfilter": ("\n".join([
+        MCF % (2, "eth0", 0xE9FC0001, 0xCB00710A, 1, 0),
+        MCF % (3, "bond0.100", 0xE9FC0001, 0xC6336405, 0, 1)]),
+        [("cb00710a", "203.0.113.10", "net"), ("c6336405", "198.51.100.5", "net")]),
+    "mcfilter6": (MCF6 % (2, "eth0", "ff020000000000000000000000000016",
+                          "20010db8007700000000000000000010", 1, 0),
+                  [("20010db8007700000000000000000010", "2001:db8:77::10", "net")]),
+    "ip_mr_vif": ("\n".join([
+        VIF % (0, "eth0", 1500, 10, 3000, 20, 0, 0x0A7100CB, 0),
+        VIF % (1, "tunl0", 0, 0, 0, 0, 1, 0x0A7100CB, 0x637100CB)]),
+        [("0A7100CB", "203.0.113.10", "v4"), ("637100CB", "203.0.113.99", "v4")]),
+    # the group column (233.252.0.1 little-endian) stays; (*,G) has origin 0
+    "ip_mr_cache": ("\n".join([
+        MFC % (0x0100FCE9, 0x0A7100CB, 0) + MFC_RES % (5, 500, 0) + OIF % (1, 1),
+        MFC % (0x0100FCE9, 0x637100CB, 1) + MFC_RES % (0, 0, 0),
+        MFC % (0x0100FCE9, 0, 0) + MFC_RES % (2, 200, 1) + OIF % (1, 1) + OIF % (2, 1)]),
+        [("0A7100CB", "203.0.113.10", "v4"), ("637100CB", "203.0.113.99", "v4")]),
+}
+
+
+@pytest.mark.parametrize("stripped", [False, True])
+@pytest.mark.parametrize("table", sorted(MORE))
+def test_each_other_table_gets_the_fake_in_its_own_form(table, stripped):
+    rows, tokens = MORE[table]
+    if stripped:                                   # a collector that drops line-end blanks
+        rows = "\n".join(line.rstrip() for line in rows.split("\n"))
+    text = _section(table, rows)
+    out, fp = _scrub(text)
+    want = _expected(text, tokens, fp)
+    assert want != text
+    assert out == want
+    for tok, _real, _form in tokens:
+        assert tok not in out
+
+
+@pytest.mark.parametrize("table", ["ip_vs", "ip_vs_conn", "ip_vs_conn_sync", "mcfilter"])
+def test_network_order_tables_are_the_same_on_every_machine(table):
+    rows, tokens = MORE[table]
+    text = _section(table, rows)
+    outs = []
+    for order in ("little", "big"):
+        cfg = ScrubConfig()
+        cfg.proc_net_byte_order = order
+        out, fp = _scrub(text, _chain(cfg))
+        assert out == _expected(text, tokens, fp)
+        outs.append(out)
+    assert outs[0] == outs[1]
+
+
+def test_multicast_routing_tables_follow_the_capture_byte_order():
+    cfg = ScrubConfig()
+    cfg.proc_net_byte_order = "big"
+    text = (_section("ip_mr_vif", VIF % (1, "tunl0", 0, 0, 0, 0, 1, 0xCB00710A, 0xCB007163))
+            + _section("ip_mr_cache", MFC % (0xE9FC0001, 0xCB00710A, 0) + MFC_RES % (5, 500, 0)))
+    out, fp = _scrub(text, _chain(cfg))
+    assert "10.113.0.203" not in fp["ip"].mapping
+    want = text.replace("CB00710A", _enc(_fake(fp, "203.0.113.10"), "v4", False)) \
+               .replace("CB007163", _enc(_fake(fp, "203.0.113.99"), "v4", False))
+    assert out == want != text
+    assert "E9FC0001 " in out                     # the group
+
+
+def test_other_tables_keep_groups_masks_marks_and_private_hosts():
+    text = (_section("ip_vs", "\n".join([
+                SVC % ("TCP", 0x0A141E28, 80, "rr", "") + "persistent %d %08X" % (300, 0xFFFFFF00),
+                DEST % (0x0A141E29, 80, "Masq", 1, 0, 0),
+                "FWM  %08X %s %s" % (0xCB00710A, "rr", "")]))
+            + _section("ip_vs_conn", CONN % ("TCP", 0x0A141E2A, 0xD431, 0x0A141E28, 80,
+                                             "%08X" % 0x0A141E29, 80, "ESTABLISHED", 899, ""))
+            + _section("mcfilter", MCF % (2, "eth0", 0xE9FC0001, 0x0A141E2A, 1, 0))
+            + _section("mcfilter6", MCF6 % (2, "eth0", "ff020000000000000000000000000016",
+                                            "fe80000000000000505400fffe123456", 1, 0))
+            + _section("ip_mr_vif", VIF % (0, "eth0", 1, 1, 1, 1, 0, 0x2A1E140A, 0))
+            + _section("ip_mr_cache", MFC % (0x0100FCE9, 0x2A1E140A, 0) + MFC_RES % (1, 1, 0)))
+    out, _fp = _scrub(text)
+    assert out == text                              # 10.20.30.x, link-local, groups, zeros
+    out, _fp = _scrub(text, _chain(ScrubConfig(obfuscate_private_ip=True)))
+    for gone in ("0A141E28:0050", "0A141E29:0050", "0A141E2A D431", "0x0a141e2a",
+                 "fe80000000000000505400fffe123456", "00000 2A1E140A", "0100FCE9 2A1E140A"):
+        assert gone not in out
+    for keep in ("persistent 300 FFFFFF00", "FWM  CB00710A rr", "0xe9fc0001",
+                 "ff020000000000000000000000000016", "\n0100FCE9 ", " 00000000\n"):
+        assert keep in out
+
+
+@pytest.mark.parametrize("table", ["ip_vs_conn", "mcfilter", "ip_mr_cache"])
+def test_an_address_only_in_another_table_is_in_the_mapping_serial_and_parallel(
+        tmp_path, monkeypatch, table):
+    rows, tokens = MORE[table]
+    text = _section(table, rows)
+    out, fp = _scrub(text)
+    real = tokens[0][1]
+    assert real in fp["ip"].mapping
+    p = tmp_path / "proc.txt"
+    p.write_text(text)
+    (tmp_path / "other.txt").write_text("nothing here\n")
+    monkeypatch.setattr(parallel, "ProcessPoolExecutor", _Inline)
+    merged, _hits, _t = parallel.scrub_in_parallel(
+        [str(p), str(tmp_path / "other.txt")], {}, ScrubConfig(), 2, logging.getLogger("t"))
+    assert merged["ip"][real] == fp["ip"].mapping[real]
+    assert p.read_text().endswith(out)
+
+
+def test_other_tables_as_standalone_files_without_their_header():
+    for table in sorted(MORE):
+        rows, tokens = MORE[table]
+        text = rows + "\n"                          # the file starts on a row
+        out, fp = _scrub(text, name=table)
+        assert out == _expected(text, tokens, fp) != text, table
+
+
+def test_ipvs_rows_of_ipv6_services_go_through_the_colon_form():
+    full = "2001:0db8:0077:0000:0000:0000:0000:00%s"
+    text = (_section("ip_vs", "\n".join([
+                "%s  [%s]:%04X %s %s " % ("TCP", full % "10", 80, "rr", ""),
+                "  -> [%s]:%04X      %-7s %-6d %-10d %-10d" % (full % "20", 80, "Masq", 1, 0, 0)]))
+            # an IPv4 client of an IPv6 real server: the server is %pI6
+            + _section("ip_vs_conn", CONN % ("TCP", 0xC6336405, 0xD431, 0xCB00710A, 80,
+                                             full % "20", 80, "ESTABLISHED", 899, "")))
+    out, fp = _scrub(text)
+    assert "2001:0db8:0077" not in out
+    assert "C6336405" not in out and "CB00710A" not in out
+    assert _enc(_fake(fp, "198.51.100.5"), "be4") + " D431 " in out
+
+
+@pytest.mark.parametrize("line", [
+    "TCP  connection to 0A7100CB:0050 reset\n",
+    "UDP 0A7100CB 0035 dropped by the filter\n",
+    "  -> 0A7100CB:0050 sent\n",
+    "Jan  1 12:00:00 node1 kernel: TCP C6336405 D431 CB00710A 0050 CB007114 0050 ESTABLISHED 899\n",
+    "  2   eth0 0xe9fc0001 0xcb00710a flags 0x3\n",
+    " 0 eth0 1500 10 3000 20 0A7100CB 637100CB\n",
+    "0A7100CB 637100CB\n",
+    "0A7100CB 637100CB 0A7100CB 637100CB\n",
+    # /proc/net/ip_vs_stats: "%8LX %8LX %8LX %16LX %16LX", hex counters
+    "%8X %8X %8X %16X %16X\n" % (0x0A7100CB, 0x637100CB, 0x3, 0x234, 0x190),
+    # /proc/net/softnet_stat is lowercase
+    " ".join(["%08x" % v for v in (0xa1b, 0x0a7100cb, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]) + "\n",
+])
+def test_look_alikes_of_the_other_tables_are_left(line):
+    text = "#==[ Configuration File ]===#\n# /proc/net/ip_vs_stats\n" + line
+    out, _fp = _scrub(text, _chain(ScrubConfig(obfuscate_private_ip=True)))
+    assert out == text
+
+
+@pytest.mark.parametrize("table,token", [
+    ("ip_vs", "CB00710A"), ("ip_vs", "CB007114"),          # service, real server
+    ("ip_vs_conn", "C6336405"), ("ip_vs_conn", "CB00710B"), ("ip_vs_conn", "CB007116"),
+    ("ip_vs_conn_sync", "CB007115"),
+    ("mcfilter", "cb00710a"), ("mcfilter6", "20010db8007700000000000000000010"),
+    ("ip_mr_vif", "0A7100CB"), ("ip_mr_vif", "637100CB"), ("ip_mr_cache", "637100CB"),
+])
+def test_verify_reports_a_real_address_left_in_another_table(tmp_path, table, token):
+    rows, tokens = MORE[table]
+    real = [r for t, r, _f in tokens if t == token][0]
+    mapping = {"ip": {r: "198.16.1.%d" % i for i, (t, r, _f) in enumerate(tokens) if "." in r},
+               "ipv6": {"2001:db8:77::10": "2001:db8::10"}}
+    kind = "IPv4" if "." in real else "IPv6"
+    found = _verify(tmp_path, _section(table, rows), mapping)
+    assert (f"{kind} address in hex", token.upper()) in found
+
+
+def test_verify_leaves_hex_counters_and_groups_of_the_other_tables(tmp_path):
+    mapping = {"ip": {"203.0.113.10": "198.16.1.10", "203.0.113.99": "198.16.1.99",
+                      "233.252.0.1": "233.252.0.1"}}
+    rows = (_section("ip_vs_stats", "%8X %8X %8X %16X %16X" % (0x0A7100CB, 0x637100CB, 3,
+                                                                0xCB00710A, 0x190))
+            + " ".join(["%08x" % v for v in (0xa1b, 0x0a7100cb, 0xcb00710a, 0xcb007163,
+                                              0, 0, 0, 0, 0, 0, 0, 0, 0)]) + "\n"
+            + _section("tcp", "   0: 0A0110C6:0016 00000000:0000 0A 0A7100CB:637100CB "
+                              "02:CB00710A 637100CB     0        0 1 1 0000000000000000 100 0 0 10 0"))
+    assert _verify(tmp_path, rows, mapping) == set()
+
+
+def test_rows_between_log_lines_of_either_date_style():
+    # enough log text that the rows are found by the line hints (a short
+    # text is matched whole): a log line is passed over by its date, a row
+    # right after one is still read
+    iso = "".join(f"2026-01-01T12:00:{i % 60:02d}.000000+00:00 node1 app[{i}]: done\n"
+                  for i in range(400))
+    classic = "".join(f"Jan  1 12:00:{i % 60:02d} node1 app[{i}]: done\n" for i in range(400))
+    parts, tokens = [], []
+    for table in ("tcp", "route", "tcp6", "if_inet6", "mcfilter6"):
+        rows, toks = (TABLES.get(table) or MORE[table])
+        parts.append(_section(table, rows))
+        tokens += toks
+    for table in sorted(set(MORE) - {"mcfilter6"}):
+        rows, toks = MORE[table]
+        parts.append(_section(table, rows))
+        tokens += toks
+    text = iso + "".join(p + (classic if i % 2 else iso) for i, p in enumerate(parts))
+    out, fp = _scrub(text)
+    assert out == _expected(text, tokens, fp) != text
