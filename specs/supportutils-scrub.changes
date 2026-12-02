@@ -11,6 +11,11 @@ Wed Dec  2 00:30:00 UTC 2026 - Ronald Pina <rpina@suse.com>
     Diagnostics Agent's id maps to itself in the mapping, so an input
     that never shows its SMDA instance leaves the id as well, and a
     preload takes the id back from an older mapping
+  + Dated text sar inside a supportconfig (sar20250101.xz, .gz or
+    .bz2) is written back plain as sar20250101 instead of being
+    compressed a second time before the archive is: on 12 sar days
+    (40 MB of text) the archive the tool packs is 1.61 MB either
+    way. A sar file given alone keeps its name and format
 
 -------------------------------------------------------------------
 Sun Nov 22 21:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>

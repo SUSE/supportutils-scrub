@@ -43,7 +43,7 @@ marker. Exceptions:
 | Scenario | Result |
 |---|---|
 | name/dir contains a hostname (`myhost_boot.log`, `logs/myhost/`) | renamed with the fake hostname |
-| `sar20250101.xz` (text sar) | name kept, decompressed → scrubbed → recompressed |
+| `sar20250101.xz` / `.gz` / `.bz2` (dated text sar) | `sar20250101`: written plain, compression extension dropped (the archive compresses it); kept compressed when a plain `sar20250101` already exists |
 | `sa20250101[.xz]` (binary) | deleted from output |
 | nested archive (incl. plain `.tar`) | replaced by a folder named after it (ext stripped, `_1`, `_2` on collision), contents scrubbed, tar removed, stays unpacked |
 
@@ -82,7 +82,8 @@ in place.
 
 ## `--unpacked` (opt-in variant)
 
-The default behavior above preserves compression and repacks archives.
+The default behavior above preserves compression (dated text sar excepted)
+and repacks archives.
 With `--unpacked` the output stays fully unpacked instead; the naming rules
 are otherwise identical:
 

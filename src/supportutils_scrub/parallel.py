@@ -41,7 +41,7 @@ import subprocess
 from supportutils_scrub.processor import (
     FileProcessor, BINARY_SA_PATTERN, BINARY_OBJ_PATTERN, _SCRUB_INFO_HEADER,
     compressed_opener, compression_magic_ok, is_memory_dump, is_archive_name,
-    looks_binary, is_binary_head, _TEXT_PROBE, COMPRESS_LEVEL, open_compressed_out,
+    looks_binary, is_binary_head, _TEXT_PROBE, COMPRESS_LEVEL, open_compressed_out, writes_plain,
 )
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 
@@ -393,13 +393,14 @@ def _recompress(staged, path, ext, opener, logger):
 
 
 def _finish_staged(path, staged, ext, opener, changed, decompress, logger):
-    """Put the staged result where the file belongs: plain (under --unpacked,
-    when no plain sibling exists) or recompressed. The original is never
+    """Put the staged result where the file belongs: plain (under --unpacked
+    and for dated sar, when no plain sibling exists) or recompressed. The original is never
     touched when the result could not be written. The staging file is
     removed on every path."""
     plain_path = path[:-len(ext)]
     try:
-        if decompress and not os.path.exists(plain_path):
+        if (writes_plain(decompress, os.path.basename(path))
+                and not os.path.exists(plain_path)):
             os.replace(staged, plain_path)
             os.remove(path)
             return True

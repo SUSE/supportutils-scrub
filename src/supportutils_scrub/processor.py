@@ -20,8 +20,20 @@ from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 
 BINARY_SA_PATTERN = re.compile(r"^sa\d{8}(\.xz)?$")
 BINARY_OBJ_PATTERN = re.compile(r"^.*\.obj$", re.IGNORECASE)
-SAR_XZ_PATTERN = re.compile(r'^sar\d{8}\.xz$')
+# Dated text sar as sysstat compresses it (xz by default, gzip or bzip2 where
+# its ZIP setting says so). In a tree it is written back plain, as
+# sar20250101: the scrubbed archive is compressed as a whole, and compressing
+# each sar file first bought nothing. Measured on 12 sar days (40 MB of
+# text) packed the way create_txz packs: 1.61 MB either way.
+SAR_COMPRESSED_PATTERN = re.compile(r'^sar\d{8}\.(xz|gz|bz2)$')
 SAR_PLAIN_PATTERN = re.compile(r'^sar\d{8}$')
+
+
+def writes_plain(decompress, base_name):
+    """True when a compressed file of this name is written back plain, its
+    compression extension dropped: every one under --unpacked, dated text
+    sar always."""
+    return bool(decompress or SAR_COMPRESSED_PATTERN.match(base_name))
 
 # Single-file compressed logs (traces.gz, logging.xz, boot.log.bz2, ...).
 # Tar archives are excluded: their payload is a tar stream, not text.
@@ -957,7 +969,7 @@ class FileProcessor:
 
         # sar text takes the same paths as any log: the whole file is scrubbed
         # (sar -dp and -F print device-mapper names and mount points), and a
-        # sar*.xz keeps its name and compression.
+        # dated sar*.xz is written back plain (writes_plain).
         try:
             comp = single_file_compression(base_name)
             if comp and comp[1] is _ZstdPipe and not shutil.which('zstd'):
@@ -1129,7 +1141,8 @@ class FileProcessor:
         plain_path = file_path[:-len(ext)]
         # A plain sibling (boot.log next to boot.log.gz) must not be
         # overwritten by the decompressed copy; keep such files compressed.
-        to_plain = self.decompress and not os.path.exists(plain_path)
+        to_plain = (writes_plain(self.decompress, base_name)
+                    and not os.path.exists(plain_path))
         tmp = (plain_path if to_plain else file_path) + '.scrubtmp'
         changed = False
         wrote = 0
@@ -1290,7 +1303,7 @@ class FileProcessor:
         # A plain sibling (boot.log next to boot.log.gz) must not be
         # overwritten by the decompressed copy; keep such files
         # compressed instead.
-        if self.decompress and not os.path.exists(plain_path):
+        if writes_plain(self.decompress, base_name) and not os.path.exists(plain_path):
             header = _SCRUB_INFO_HEADER if scrubbed_text != original_text else ""
             with open(plain_path, mode="w", encoding="utf-8",
                       errors="surrogateescape", newline="") as out_f:
