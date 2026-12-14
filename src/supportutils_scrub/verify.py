@@ -544,6 +544,8 @@ _HEX8_PLACES = (
     # 080XX (VIFF_STATIC) flags
     r'(?<= 0[08]0[0-9A-Fa-f]{2} )(?=%s %s(?![^\n]))' % (_H8, _H8),
     r'(?<= 0[08]0[0-9A-Fa-f]{2} %s )(?=%s(?![^\n]))' % (_H8, _H8),
+    # chronyc tracking "Reference ID    : %08X (%s)"
+    r'(?<=%sReference ID    : )(?=%s \()' % (_LINE, _H8),
     # mcfilter "%3d %6.6s 0x%08x 0x%08x %6lu %6lu": the source, for an
     # ifindex of 3 to 10 digits
     ) + tuple(r'(?<=%s%s [^\n]{6} 0x%s 0x)(?=%s +\d+ +\d+(?![^\n]))' % (_LINE, idx, _H8, _H8)
@@ -579,6 +581,7 @@ _HEX_AT = {
     'hex8': ((re.compile(r':[0-9a-f]{4}(?![0-9a-z])'), (-13,)),      # port
              (re.compile('\t'), (-9,)),                               # route
              (re.compile(r' 0[08]0[0-9a-f]{2} '), (0, 9)),            # ip_mr_vif
+             (re.compile(r'\nreference id    : '), (0,)),              # chronyc tracking
              # a line ip_vs_conn, ip_mr_cache or mcfilter can start, past a
              # log line (its date) in one step
              (re.compile(r'\n(?!\d{4}-)(?=tcp |udp |sctp |icmp |ip  |ip_\d|[0-9a-f]{8} '

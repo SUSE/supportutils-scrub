@@ -782,3 +782,39 @@ def test_a_file_that_starts_on_a_row_of_another_table_before_log_text(table):
     assert proc_spans(text, _PROC_V4_HINTS if table != "mcfilter6" else _PROC_V6_HINTS) is not None
     out, fp = _scrub(text, name=table)
     assert out == _expected(text, tokens, fp) != text
+
+
+# chronyc tracking in ntp.txt writes its source's IPv4 address as hex too,
+# in network order on every machine
+def _tracking(refid, name):
+    return ("#==[ Command ]======================================#\n"
+            "# /usr/bin/chronyc -n tracking\n"
+            f"Reference ID    : {refid} ({name})\n"
+            "Stratum         : 3\n")
+
+
+@pytest.mark.parametrize("name", ["203.0.113.10", "ntp1.example.com"])
+def test_chrony_reference_id_gets_the_fake_of_its_source(name):
+    text = _tracking("CB00710A", name)
+    out, fp = _scrub(text, name="ntp.txt")
+    fake = _fake(fp, "203.0.113.10")
+    assert f"Reference ID    : {_enc(fake, 'be4')} (" in out
+    assert "CB00710A" not in out and "203.0.113.10" not in out
+
+
+@pytest.mark.parametrize("refid,name", [
+    ("50484330", "PHC0"),                  # a reference clock: its name in ASCII
+    ("47505300", "GPS"),
+    ("5A8B3F2C", "2001:db8:77::10"),       # an IPv6 source: a hash
+    ("00000000", ""),
+])
+def test_chrony_reference_clocks_and_hashes_are_left(refid, name):
+    text = _tracking(refid, name)
+    out, _fp = _scrub(text, name="ntp.txt")
+    assert f"Reference ID    : {refid} (" in out
+
+
+def test_verify_reports_a_real_address_left_in_a_chrony_reference_id(tmp_path):
+    found = _verify(tmp_path, "head\n" + _tracking("CB00710A", "198.16.1.10"),
+                    {"ip": {"203.0.113.10": "198.16.1.10"}})
+    assert ("IPv4 address in hex", "CB00710A") in found

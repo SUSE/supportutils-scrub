@@ -105,6 +105,11 @@ _PROC_IPVS_CONN_RE = re.compile(
 # mcfilter: "%3d %6.6s 0x%08x 0x%08x %6lu %6lu", group and source, lowercase
 _PROC_MCFILTER_RE = re.compile(
     r'^ *\d+ +\S+ 0x[0-9a-f]{8} 0x([0-9a-f]{8}) +\d+ +\d+ *$', re.M)
+# chronyc tracking (ntp.txt): "Reference ID    : %08X (%s)", an IPv4 source
+# in network order, then its dotted form or name. A reference clock's ID is
+# its name in ASCII, 50484330 (PHC0), and an IPv6 source's a hash with the
+# colon form beside it: both left (_chrony_refids).
+_CHRONY_REFID_RE = re.compile(r'^Reference ID    : ([0-9A-F]{8}) \(([^():\n]*)\)', re.M)
 # (pattern, written in machine order, upper case)
 _PROC_V4_MORE = ((_PROC_MR_VIF_RE, True, True), (_PROC_MR_CACHE_RE, True, True),
                  (_PROC_IPVS_RE, False, True), (_PROC_IPVS_CONN_RE, False, True),
@@ -122,11 +127,16 @@ _PROC_V4_HINTS = (re.compile(
     r'|-> [0-9A-F]{8}:)'                                      # ip_vs real server
     r'|[0-9A-F]{8} [0-9A-F]{8} '                              # ip_mr_cache
     r'|(?:TCP|UDP|SCTP|ICMP|IP)\S* +(?:[0-9A-F]{8}[: ]|[0-9a-f]{4}:))'),  # ip_vs, ip_vs_conn
-    re.compile(r'\t[0-9A-F]{8}\t'))
+    re.compile(r'\t[0-9A-F]{8}\t'), re.compile(r'\nReference ID    : '))
 # ::ffff:a.b.c.d in a tcp6 row, little- and big-endian: the IPv4 word follows
 _MAPPED = {True: '0000000000000000FFFF0000', False: '00000000000000000000FFFF'}
 _LOOPBACK_HEX = {'0100007F': True, '00000000000000000000000001000000': True,
                  '7F000001': False, '00000000000000000000000000000001': False}
+
+
+def _chrony_refids(text, spans):
+    return [m for m in proc_rows(_CHRONY_REFID_RE, text, spans)
+            if bytes.fromhex(m.group(1)).rstrip(b'\0').decode('latin-1') != m.group(2)]
 
 
 def proc_spans(text, hints):
@@ -506,7 +516,8 @@ class IPScrubber(Scrubber):
         routes = proc_rows(PROC_ROUTE_RE, text, spans)
         more = [(proc_rows(rx, text, spans), machine, upper)
                 for rx, machine, upper in _PROC_V4_MORE]
-        if not socks and not routes and not any(rows for rows, _m, _u in more):
+        refids = _chrony_refids(text, spans)
+        if not socks and not routes and not refids and not any(rows for rows, _m, _u in more):
             return (), ()
         little = proc_net_little(text, self.config)
         mapped = _MAPPED[little]
@@ -546,6 +557,8 @@ class IPScrubber(Scrubber):
                 for g in range(1, m.re.groups + 1):
                     if m.group(g) is not None:
                         add(m.start(g), m.group(g), machine, upper)
+        for m in refids:
+            add(m.start(1), m.group(1), False, True)
         fields.sort()
         return nets, fields
 
