@@ -12,7 +12,7 @@ from supportutils_scrub.processor import (
     _ZstdPipe, _ZST_TAR_SUFFIXES,
 )
 from supportutils_scrub.domain_scrubber import is_preserved_domain, _VALID_TLDS
-from supportutils_scrub.ip_scrubber import swap_words
+from supportutils_scrub.ip_scrubber import _VERSION_CTX_RE, swap_words
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.mac_scrubber import MACScrubber
 from supportutils_scrub.password_scrubber import is_pam_rule
@@ -117,14 +117,10 @@ def _is_safe_ipv4(ip_str, safe_nets):
     return any(addr in net for net in safe_nets)
 
 
-# Mirrors the suppression in ip_scrubber.scrub_text so verify agrees with scrub.
-_VERSION_CONTEXT_RE = re.compile(r'(?:\b|_)(?:ver(?:sion)?|rev|build|release)[\s:="\']*$', re.IGNORECASE)
-
-
 def _looks_like_version_context(line, match_start):
     """True if the IP at match_start is preceded by version-like context."""
     snippet = line[max(0, match_start - 20):match_start].rstrip()
-    return bool(_VERSION_CONTEXT_RE.search(snippet))
+    return bool(_VERSION_CTX_RE.search(snippet))
 
 
 # ---------------------------------------------------------------------------
@@ -1019,7 +1015,7 @@ def _scan_piece(text, ctx, base, pem, check_mac):
             val = text[s:e]
             label = labels.get(val.lower() if terms.ci else val)
             start, lineno = line_of(s)
-            if label == 'IPv4 address' and _VERSION_CONTEXT_RE.search(
+            if label == 'IPv4 address' and _VERSION_CTX_RE.search(
                     text[max(start, s - 20):s].rstrip()):
                 continue
             out.append(((lineno, _R_MAP, mi, s - start), lineno, label, val))

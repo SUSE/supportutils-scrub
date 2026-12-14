@@ -45,8 +45,10 @@ SPECIALS = {
 # never holds real hosts. Scrubbing them only desyncs "addr/mask" forms.
 SPECIALS.update(str(IPv4Network((0, p)).netmask) for p in range(8, 33))
 
-# "...version: " context before a dotted number means it's a version, not an IP.
-_VERSION_CTX_RE = re.compile(r'(?:\b|_)(?:ver(?:sion)?|rev|build|release)[\s:="\']*$',
+# "...version: " context before a dotted number means it's a version, not an IP,
+# also as a udev attribute (ATTR{bios_version}=="2.4.1.0") and dmidecode's
+# "Firmware Revision: ".
+_VERSION_CTX_RE = re.compile(r'(?:\b|_)(?:ver(?:sion)?|rev(?:ision)?|build|release)\}?[\s:="\']*$',
                              re.IGNORECASE)
 
 # --- the kernel's /proc/net tables -------------------------------------------

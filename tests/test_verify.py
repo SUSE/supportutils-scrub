@@ -50,6 +50,15 @@ class TestVersionContext:
         m = next(_IP_RE.finditer(line))
         assert _looks_like_version_context(line, m.start())
 
+    @pytest.mark.parametrize("line", [
+        '    ATTR{bios_version}=="2.4.1.0"',      # udevadm info -a
+        '    ATTRS{firmware_version}=="2.4.1.0"',
+        '\tFirmware Revision: 2.4.1.0',          # dmidecode
+    ])
+    def test_udev_attribute_and_revision_suppress(self, line):
+        m = next(_IP_RE.finditer(line))
+        assert _looks_like_version_context(line, m.start())
+
     def test_plain_ip_not_version(self):
         line = "gateway 8.8.8.8"
         m = next(_IP_RE.finditer(line))

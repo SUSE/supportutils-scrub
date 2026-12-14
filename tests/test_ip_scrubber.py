@@ -89,6 +89,17 @@ class TestVersionStringFalsePositives:
         assert "3.2.1.0" in result
         assert "8.8.8.8" not in result
 
+    @pytest.mark.parametrize("line", [
+        '    ATTR{bios_version}=="2.4.1.0"',      # udevadm info -a in udev.txt
+        '    ATTRS{firmware_version}=="2.4.1.0"',
+        '\tFirmware Revision: 2.4.1.0',          # dmidecode
+        'E: MODALIAS=dmi:bvnVendor:bvr2.4.1.0:bd01/01/2025:',
+    ])
+    def test_firmware_versions(self, line):
+        s = _make()
+        assert s.scrub(line) == line
+        assert not s.mapping
+
 
 class TestSubnetAwareness:
     def test_same_subnet_ips_stay_together(self):
