@@ -818,3 +818,26 @@ def test_verify_reports_a_real_address_left_in_a_chrony_reference_id(tmp_path):
     found = _verify(tmp_path, "head\n" + _tracking("CB00710A", "198.16.1.10"),
                     {"ip": {"203.0.113.10": "198.16.1.10"}})
     assert ("IPv4 address in hex", "CB00710A") in found
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_s390x_and_x86_captures_in_one_run_keep_their_own_byte_order(tmp_path, monkeypatch, jobs):
+    # one archive-mode run over both: each capture's rows are read in its
+    # own order, and the address gets one fake in both
+    from supportutils_scrub.modes import archive
+    monkeypatch.setattr(parallel, "ProcessPoolExecutor", _Inline)
+    _capture(tmp_path, UNAME_S390X, BE_ROWS).rename(tmp_path / "capture_s390x")
+    x86 = _capture(tmp_path, UNAME_X86, BE_ROWS.replace("CB00710A", "0A7100CB"))
+    from test_review_modes import _args
+    args = _args([x86], tmp_path, jobs=jobs,
+                 cfg=ScrubConfig(dataset_dir=str(tmp_path / "ds"), use_key_words_file=False))
+    archive.run_archive_mode([str(tmp_path / "capture_s390x"), str(x86)], args, _Logger())
+    parallel._CTX.clear()
+    import json
+    ds = tmp_path / "ds"
+    m = json.load(open(ds / [f for f in os.listdir(ds) if f.endswith("_mappings.json")][0]))
+    fake = m["ip"]["203.0.113.10"]
+    big = (tmp_path / "capture_s390x_scrubbed" / "proc.txt").read_text()
+    little = (tmp_path / "capture_scrubbed" / "proc.txt").read_text()
+    assert _enc(fake, "v4", little=False) + ":0016" in big and "CB00710A" not in big
+    assert _enc(fake, "v4") + ":0016" in little and "0A7100CB" not in little

@@ -278,3 +278,92 @@ def test_shipped_keyword_file_path_missing_is_silent(capsys):
     from supportutils_scrub.scrub_config import ScrubConfig
     assert _keyword_file(SimpleNamespace(keyword_file=None), ScrubConfig()) is None
     assert capsys.readouterr().err == ''
+
+
+def _tar(path, files):
+    import io
+    import tarfile
+    with tarfile.open(path, "w:" + ("bz2" if path.name.endswith("bz2") else "xz")) as tar:
+        for name, text in files.items():
+            data = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_a_name_a_later_input_teaches_is_scrubbed_in_an_earlier_one(tmp_path, monkeypatch, jobs):
+    # The cluster report comes first on the command line and names a node
+    # only the supportconfig's hosts file lists: every input is pre-scanned
+    # before any is scrubbed, so it goes from both.
+    monkeypatch.setattr(parallel, "ProcessPoolExecutor", _Inline)
+    parallel._CTX.clear()
+    crm = tmp_path / "crm_report-x.tar.bz2"
+    _tar(crm, {"crm_report-x/nodea7/ha-log.txt": "nodeb9 joined the cluster\n",
+               "crm_report-x/nodea7/cib.xml": "<cib/>\n"})
+    scc = tmp_path / "scc_nodea7_260101_1200.txz"
+    _tar(scc, {"scc_nodea7_260101_1200/basic-environment.txt": "nothing\n",
+               "scc_nodea7_260101_1200/network.txt":
+                   "#==[ Configuration File ]===========================#\n"
+                   "# /etc/hosts\n"
+                   "192.0.2.11 nodea7.example.com nodea7\n"
+                   "192.0.2.12 nodeb9.example.com nodeb9\n"})
+    archive_mode.run_archive_mode([str(crm), str(scc)],
+                                  _args([crm, scc], tmp_path, jobs=jobs, verify=True), _Logger())
+    parallel._CTX.clear()
+    import tarfile
+    outs = sorted(p for p in os.listdir(tmp_path) if p.endswith("_scrubbed.txz"))
+    assert len(outs) == 2
+    for out in outs:
+        with tarfile.open(tmp_path / out) as tar:
+            body = b"".join(tar.extractfile(m).read() for m in tar if m.isfile())
+        assert b"nodeb9" not in body and b"nodea7" not in body
+    hosts = _saved_mapping(tmp_path)["hostname"]
+    # the supportconfig is pre-scanned first: its own host is the first one
+    assert hosts["nodea7"] == "host-1"
+
+
+def test_verify_checks_several_folders_in_one_call(tmp_path):
+    from supportutils_scrub.verify import verify_scrubbed_folder
+    a, b = tmp_path / "a", tmp_path / "b"
+    for d in (a, b):
+        (d / "sub").mkdir(parents=True)
+    (a / "sub" / "x.txt").write_text("client 203.0.113.7\n")
+    (b / "sub" / "x.txt").write_text("nothing\n")
+    mapping = {"ip": {"203.0.113.7": "198.16.0.7"}}
+    found = verify_scrubbed_folder([str(a), str(b)], mapping, check_allowlist=False,
+                                   check_patterns=False, check_identity=False, jobs=1)
+    assert [len(f) for f in found] == [1, 0]
+    assert found[0][0]["file"] == os.path.join("sub", "x.txt")
+    assert verify_scrubbed_folder(str(a), mapping, check_allowlist=False, check_patterns=False,
+                                  check_identity=False, jobs=1) == found[0]
+
+
+def test_two_archives_of_one_name_from_two_nodes(tmp_path, monkeypatch):
+    # each node's report carries the same file name: both are scrubbed,
+    # each in a working folder of its own, with --secure-tmp too
+    work = tmp_path / "shm"
+    work.mkdir()
+    for node in ("n1", "n2"):
+        (tmp_path / node).mkdir()
+        _tar(tmp_path / node / "hb_report.tar.bz2",
+             {"hb_report/" + node + "/ha-log.txt": "client 203.0.113.%d\n" % len(node)})
+    paths = [tmp_path / "n1" / "hb_report.tar.bz2", tmp_path / "n2" / "hb_report.tar.bz2"]
+    monkeypatch.setattr(archive_mode, "get_secure_tmp_base", lambda: str(work))
+    archive_mode.run_archive_mode([str(p) for p in paths],
+                                  _args(paths, tmp_path, secure_tmp=True), _Logger())
+    for node in ("n1", "n2"):
+        assert (tmp_path / node / "hb_report_scrubbed.txz").exists()
+    assert os.listdir(work) == []
+
+
+def test_a_rename_never_removes_another_inputs_tree(tmp_path):
+    a, b = tmp_path / "scc_web01_1", tmp_path / "scc_web01.example.com_1"
+    for d in (a, b):
+        d.mkdir()
+        (d / "f.txt").write_text(d.name + "\n")
+    hosts = {"web01": "host-1", "web01.example.com": "host-1"}
+    new_a = pipeline.rename_extraction_paths(str(a), hosts, live=[str(b)])
+    new_b = pipeline.rename_extraction_paths(str(b), hosts, live=[new_a])
+    assert new_a != new_b
+    assert open(os.path.join(new_a, "f.txt")).read() != open(os.path.join(new_b, "f.txt")).read()

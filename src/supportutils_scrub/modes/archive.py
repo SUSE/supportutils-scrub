@@ -6,6 +6,7 @@ import time
 import shutil
 import signal
 import pwd
+import tempfile
 from datetime import datetime
 
 from supportutils_scrub.main import (
@@ -28,7 +29,7 @@ from supportutils_scrub.pipeline import (
     extract_usernames, extract_serials, extract_sids, rename_extraction_paths,
     scrub_name, dataset_paths, PhaseTimer, slowest_files_report,
     report_format_mismatches, split_names, chain_seed, build_chain,
-    chain_mappings, drop_unscrubbed, is_pcap, capture_byte_order,
+    chain_mappings, drop_unscrubbed, is_pcap, capture_byte_order, input_class,
 )
 from supportutils_scrub.modes.file import scrub_loose_file
 from supportutils_scrub.audit import (
@@ -37,304 +38,372 @@ from supportutils_scrub.audit import (
 )
 
 
-def _scrub_tree(clean_folder_path, current_mappings, args, config, keyword_scrubber,
-                logger, verbose_flag, include_ldap=True, timer=None, copied=True):
-    """Pre-scan, build scrubbers, and scrub a directory tree in place.
-
-    Shared by archive, folder, and file handlers so a mixed run keeps one
-    consistent mapping. Returns the (possibly renamed) clean_folder_path,
-    report_files, updated mappings, per-file hits, the verify mapping, and the
-    hostname/domain dicts + tld_map (needed for output naming)."""
-    expand_nested_archives(clean_folder_path, logger)
-    if timer:
-        timer.mark('unpack-nested')
-    report_files = walk_supportconfig(clean_folder_path)
-
-    domain_dict, tld_map = extract_and_map_domains(report_files, split_names(args.domain),
-                                                   current_mappings)
-    username_dict = extract_usernames(report_files, split_names(args.username),
-                                      current_mappings)
-    additional_hostnames = split_names(args.hostname)
-    # collector-adoption bypass fix: node names carried by tree structure
-    additional_hostnames.extend(
-        extract_hostnames_from_adopted_paths(clean_folder_path, config=config))
-    hostname_dict = extract_hostnames(report_files, additional_hostnames,
-                                      current_mappings, config=config)
-
-    renames = []
-    clean_folder_path = rename_extraction_paths(clean_folder_path, hostname_dict,
-                                                domain_dict=domain_dict,
-                                                config=config, renames=renames)
-    if renames and not getattr(args, 'quiet', False):
-        print(f"[i] {len(renames)} path(s) renamed: a name carrying a hostname "
-              "or a domain is obfuscated like the text is"
-              + ("" if verbose_flag else " (--verbose lists them)"))
-        if verbose_flag:
-            for old, new in renames:
-                print(f"        {old} -> {new}")
-    report_files = walk_supportconfig(clean_folder_path)
-    # per tree, never from the mapping: the next input may be another machine
-    config.proc_net_byte_order = capture_byte_order(report_files)
-
-    serial_dict = extract_serials(report_files, current_mappings, config=config)
-    sid_dict = extract_sids(report_files, current_mappings)
-    if timer:
-        timer.mark('pre-scan')
-
-    seed = chain_seed(current_mappings, hostname_dict, domain_dict, username_dict,
-                      serial_dict, sid_dict, keyword_scrubber)
-    report_file_hits = {}
-    failed = []
+def _scrub_files(report_files, seed, args, config, logger, verbose_flag,
+                 current_mappings, tld_map, failed, include_ldap=True):
+    """Scrub report_files on one chain, or across the worker pool with
+    --jobs. Returns the updated mappings, {path: scrubbers whose mapping
+    grew} and [(basename, seconds)]."""
     jobs = getattr(args, 'jobs', 1) or 1
     profile = getattr(args, 'profile', False)
-
     if jobs > 1 and len(report_files) > 1 and not profile:
         from supportutils_scrub.parallel import scrub_in_parallel
         logger.info(f"Scrubbing with {jobs} worker processes...")
-        updated_mappings, report_file_hits, file_times = scrub_in_parallel(
+        updated, hits, file_times = scrub_in_parallel(
             report_files, seed, config, jobs, logger,
             verbose=verbose_flag, include_ldap=include_ldap,
             decompress=getattr(args, 'unpacked', False), failed=failed)
-        updated_mappings['tld_map'] = tld_map
-    else:
-        file_processor = FileProcessor(config, build_chain(seed, config, include_ldap=include_ldap),
-                                       profile=profile,
-                                       decompress=getattr(args, 'unpacked', False))
-        logger.info("Scrubbing:")
-        file_times = []
-        for report_file in report_files:
-            basename = os.path.basename(report_file)
-            if not re.match(r"^sa\d{8}(\.xz)?$", basename) and not getattr(args, 'quiet', False):
-                print(f"        {basename}")
-            before = {s.name: len(s.mapping) for s in file_processor.scrubbers}
-            t0 = time.perf_counter()
-            if not file_processor.process_file(report_file, logger, verbose_flag):
-                failed.append(report_file)
-            file_times.append((basename, time.perf_counter() - t0))
-            hits = [name for name, prev in before.items()
-                    if len(file_processor[name].mapping) > prev]
-            if hits:
-                report_file_hits[os.path.basename(report_file)] = hits
+        updated['tld_map'] = tld_map
+        return updated, hits, file_times
 
-        updated_mappings = chain_mappings(file_processor.scrubbers, current_mappings, tld_map)
-        if profile:
-            print(file_processor.format_profile())
-
-    if timer:
-        timer.mark('scrub')
-    dropped_ok = drop_unscrubbed(failed, clean_folder_path, copied=copied)
-    mismatches = report_format_mismatches(clean_folder_path)
-    if verbose_flag and file_times:
-        report = slowest_files_report(file_times)
-        if report:
-            print(report, file=sys.stderr)
-    problems = {'failed': failed, 'dropped_ok': dropped_ok, 'mismatches': mismatches}
-    return (clean_folder_path, report_files, updated_mappings, report_file_hits,
-            updated_mappings, hostname_dict, domain_dict, tld_map,
-            renames, problems)
+    file_processor = FileProcessor(config, build_chain(seed, config, include_ldap=include_ldap),
+                                   profile=profile,
+                                   decompress=getattr(args, 'unpacked', False))
+    logger.info("Scrubbing:")
+    hits, file_times = {}, []
+    for report_file in report_files:
+        basename = os.path.basename(report_file)
+        if not re.match(r"^sa\d{8}(\.xz)?$", basename) and not getattr(args, 'quiet', False):
+            print(f"        {basename}")
+        before = {s.name: len(s.mapping) for s in file_processor.scrubbers}
+        t0 = time.perf_counter()
+        if not file_processor.process_file(report_file, logger, verbose_flag):
+            failed.append(report_file)
+        file_times.append((basename, time.perf_counter() - t0))
+        grew = [name for name, prev in before.items()
+                if len(file_processor[name].mapping) > prev]
+        if grew:
+            hits[report_file] = grew
+    if profile:
+        print(file_processor.format_profile())
+    return chain_mappings(file_processor.scrubbers, current_mappings, tld_map), hits, file_times
 
 
-def process_one_archive(archive_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag):
+class _Tree:
+    """A folder or archive input of a run: its working tree, then its output."""
+
+    def __init__(self, src, extract_base):
+        self.src = src
+        self.base = extract_base
+        self.own_base = False           # base made for this input alone
+        self.is_dir = os.path.isdir(src)
+        if self.is_dir:
+            self.work = append_scrubbed(src.rstrip('/'))
+        else:
+            # where extract_supportconfig puts it, known before it starts:
+            # an interrupt mid-extraction must not leave a raw tree
+            self.work = os.path.join(extract_base or os.path.dirname(src),
+                                     append_scrubbed(strip_archive_ext(os.path.basename(src))))
+        # False: a folder already named *_scrubbed, scrubbed in place; it is
+        # the user's own tree and is never removed
+        self.copied = self.work != src.rstrip('/')
+        self.keep = False               # True once the working tree is the output
+        self.kind = 2
+        self.files = []
+        self.renames = []
+        self.hits = {}
+        self.problems = {}
+        self.output = None
+        self.findings = []
+
+
+def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
+                 logger, verbose_flag, failed_inputs):
+    """Scrub every folder and archive input of a run as one set.
+
+    All of them are unpacked before any is scrubbed, and their names are
+    learned in one pre-scan: a name a later input teaches is replaced in an
+    earlier one too, which a run that scrubbed one input after the other
+    could not do. Supportconfigs are pre-scanned first, then crm_report and
+    hb_report bundles, then other trees, so a system's own capture numbers
+    its hosts. Then one scrub over all their files (the biggest first),
+    the archives packed one after the other, and one verify over all of them.
+
+    Returns the updated mappings and a stats dict per input that was
+    written; an input that failed goes to failed_inputs."""
     extract_base = get_secure_tmp_base() if getattr(args, 'secure_tmp', False) else None
+    unpacked = getattr(args, 'unpacked', False)
+    timer = PhaseTimer(echo=verbose_flag)
 
-    new_txz_file_path = None
-    clean_folder_path = None
-    verify_findings = []
-    report_file_hits = {}
-    tld_map = {}
-    report_files = []
+    trees, taken = [], {}
+    for src in paths:
+        t = _Tree(src, extract_base)
+        if os.path.abspath(t.work) in taken and not t.is_dir:
+            # two archives of one name (each node's hb_report.tar.bz2):
+            # this one is unpacked in a folder of its own
+            t = _Tree(src, tempfile.mkdtemp(prefix='supportutils-scrub-',
+                                            dir=extract_base or os.path.dirname(os.path.abspath(src))))
+            t.own_base = True
+        if os.path.abspath(t.work) in taken:
+            print(f"[!] {src} is the same folder as {taken[os.path.abspath(t.work)]}: "
+                  "skipped", file=sys.stderr)
+            failed_inputs.append(src)
+            continue
+        taken[os.path.abspath(t.work)] = src
+        trees.append(t)
+    created = list(trees)               # cleaned up even after one drops out
 
-    _prev_sigint  = signal.getsignal(signal.SIGINT)
+    _prev_sigint = signal.getsignal(signal.SIGINT)
     _prev_sigterm = signal.getsignal(signal.SIGTERM)
-    def _archive_cleanup_on_signal(signum, frame):
+
+    def _cleanup_on_signal(signum, frame):
         try:
             # Stop pool workers first: os._exit skips executor shutdown, and
-            # orphaned workers would keep scrubbing into the tree we delete.
+            # orphaned workers would keep scrubbing into the trees we delete.
             import multiprocessing
             for child in multiprocessing.active_children():
                 try:
                     child.terminate()
                 except Exception:
                     pass
-            sys.stderr.write(f"\n[!] Interrupted — cleaning up {clean_folder_path}\n")
+            # an output already written (a folder, --unpacked) stays
+            ours = [t for t in created if t.copied and not t.keep]
+            sys.stderr.write(f"\n[!] Interrupted — cleaning up {[t.work for t in ours]}\n")
             sys.stderr.flush()
-            if clean_folder_path and os.path.exists(clean_folder_path):
-                shutil.rmtree(clean_folder_path, ignore_errors=True)
+            for t in ours:
+                if os.path.exists(t.work):
+                    shutil.rmtree(t.work, ignore_errors=True)
+                if t.own_base:
+                    shutil.rmtree(t.base, ignore_errors=True)
         except Exception:
             pass
         os._exit(1)
-    signal.signal(signal.SIGINT,  _archive_cleanup_on_signal)
-    signal.signal(signal.SIGTERM, _archive_cleanup_on_signal)
+    signal.signal(signal.SIGINT, _cleanup_on_signal)
+    signal.signal(signal.SIGTERM, _cleanup_on_signal)
 
-    timer = PhaseTimer(echo=verbose_flag)
-    unpacked = getattr(args, 'unpacked', False)
-    keep_folder = False
-    problems = {}
-    try:
-        # Known before extraction starts (extract_tgz_archive names it the
-        # same way): an interrupt mid-extraction must not leave a raw tree.
-        clean_folder_path = os.path.join(
-            extract_base or os.path.dirname(archive_path),
-            append_scrubbed(strip_archive_ext(os.path.basename(archive_path))))
-        try:
-            report_files, clean_folder_path = extract_supportconfig(archive_path, logger, extract_base=extract_base)
-        except Exception as e:
-            print(f"[!] Error during extraction of {archive_path}: {e}")
-            raise
-        timer.mark('extract')
-        if verbose_flag:
-            try:
-                total_mb = sum(os.path.getsize(p) for p in report_files) / (1024 * 1024)
-            except OSError:
-                total_mb = 0
-            print(f"[i] debug: {len(report_files)} files, {total_mb:.0f} MB extracted, "
-                  f"jobs={getattr(args, 'jobs', 1)} of {os.cpu_count()} CPUs, "
-                  f"workdir={clean_folder_path}", file=sys.stderr)
+    def unpack(t):
+        if t.is_dir:
+            _files, t.work = copy_folder_to_scrubbed(t.src)
+        else:
+            _files, t.work = extract_supportconfig(t.src, logger, extract_base=t.base)
+        expand_nested_archives(t.work, logger)
+        t.kind = input_class(walk_supportconfig(t.work))
 
-        (clean_folder_path, report_files, updated_mappings, report_file_hits,
-         combined_mappings_for_verify, hostname_dict, domain_dict, tld_map,
-         renames, problems) = _scrub_tree(
-            clean_folder_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag,
-            timer=timer)
-
-        archive_basename = os.path.basename(archive_path)
-        archive_name_no_ext = strip_archive_ext(archive_basename)
-        scrubbed_archive_name = scrub_name(archive_name_no_ext, hostname_dict, domain_dict=domain_dict)
-        out_dir = getattr(args, 'output_dir', None) or os.path.dirname(os.path.abspath(archive_path))
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-
+    def write(t):
+        if t.is_dir:
+            t.keep = True
+            t.output = t.work
+            return
+        name = scrub_name(strip_archive_ext(os.path.basename(t.src)),
+                          hostname_dict, domain_dict=domain_dict)
+        out_dir = getattr(args, 'output_dir', None) or os.path.dirname(os.path.abspath(t.src))
+        os.makedirs(out_dir, exist_ok=True)
         if unpacked:
-            # --unpacked: the scrubbed folder is the output; no repack. Move it
-            # out of tmpfs (--secure-tmp) or into --output-dir if needed.
-            dest = os.path.join(out_dir, append_scrubbed(scrubbed_archive_name))
-            if os.path.abspath(dest) != os.path.abspath(clean_folder_path):
+            # --unpacked: the scrubbed folder is the output; no repack. Move
+            # it out of tmpfs (--secure-tmp) or into --output-dir if needed.
+            dest = os.path.join(out_dir, append_scrubbed(name))
+            if os.path.abspath(dest) != os.path.abspath(t.work):
                 if os.path.exists(dest):
                     print(f"[!] Replacing existing output folder: {dest}")
                     shutil.rmtree(dest)
-                shutil.move(clean_folder_path, dest)
-                clean_folder_path = dest
-            keep_folder = True
-            timer.mark('move')
-            print(f"[✓] Scrubbed folder written to: {clean_folder_path}")
+                shutil.move(t.work, dest)
+                t.work = dest
+            t.keep = True
+            t.output = t.work
         else:
-            new_txz_file_path = os.path.join(out_dir, append_scrubbed(scrubbed_archive_name) + ".txz")
-            create_txz(clean_folder_path, new_txz_file_path)
-            timer.mark('repack')
-            print(f"[✓] Scrubbed archive written to: {new_txz_file_path}")
+            t.output = os.path.join(out_dir, append_scrubbed(name) + ".txz")
+            create_txz(t.work, t.output)
 
-        verify_findings = []
-        if getattr(args, 'verify', False):
-            verify_findings = verify_scrubbed_folder(
-                clean_folder_path, combined_mappings_for_verify,
-                config=config,
-                check_allowlist=True, check_patterns=True,
-                check_identity=False, jobs=getattr(args, 'jobs', 1))
-            timer.mark('verify')
-            if verify_findings:
-                print(f"[!] VERIFY: {len(verify_findings)} potential leak(s) found in scrubbed output:")
-                for f in verify_findings[:20]:
-                    print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}")
-                if len(verify_findings) > 20:
-                    print(f"    ... and {len(verify_findings)-20} more (see --report for full details)")
-            else:
-                print("[✓] VERIFY: No sensitive data found in scrubbed output.")
-
-    finally:
-        signal.signal(signal.SIGINT,  _prev_sigint)
-        signal.signal(signal.SIGTERM, _prev_sigterm)
-        if not keep_folder and clean_folder_path and os.path.exists(clean_folder_path):
+    def each(fn, items):
+        """fn on every tree; the trees it failed on."""
+        bad = []
+        for t in items:
             try:
-                shutil.rmtree(clean_folder_path)
+                fn(t)
             except Exception as e:
-                print(f"[!] Could not remove temp folder {clean_folder_path}: {e}")
+                print(f"[!] Failed to process {t.src}: {e}", file=sys.stderr)
+                failed_inputs.append(t.src)
+                bad.append(t)
+        return bad
+
+    updated = current_mappings
+    try:
+        # One at a time, here: on threads an interrupt removed a tree while
+        # a thread was still writing raw files into it, for under a second
+        # gained (xz and bzip2 decode in their own processes already).
+        for t in each(unpack, trees):
+            trees.remove(t)
+            if t.copied and os.path.exists(t.work):
+                shutil.rmtree(t.work, ignore_errors=True)
+        timer.mark('extract')
+        if not trees:
+            return current_mappings, []
+        trees.sort(key=lambda t: t.kind)
+        if verbose_flag:
+            files = [f for t in trees for f in walk_supportconfig(t.work)]
+            try:
+                total_mb = sum(os.path.getsize(p) for p in files) / (1024 * 1024)
+            except OSError:
+                total_mb = 0
+            print(f"[i] debug: {len(trees)} input(s), {len(files)} files, {total_mb:.0f} MB, "
+                  f"jobs={getattr(args, 'jobs', 1)} of {os.cpu_count()} CPUs, "
+                  f"workdirs={[t.work for t in trees]}", file=sys.stderr)
+
+        files = [f for t in trees for f in walk_supportconfig(t.work)]
+        domain_dict, tld_map = extract_and_map_domains(files, split_names(args.domain),
+                                                       current_mappings)
+        username_dict = extract_usernames(files, split_names(args.username), current_mappings)
+        additional_hostnames = split_names(args.hostname)
+        # collector-adoption bypass fix: node names carried by tree structure
+        for t in trees:
+            additional_hostnames.extend(
+                extract_hostnames_from_adopted_paths(t.work, config=config))
+        hostname_dict = extract_hostnames(files, additional_hostnames, current_mappings,
+                                          config=config)
+
+        for t in trees:
+            t.work = rename_extraction_paths(t.work, hostname_dict, domain_dict=domain_dict,
+                                             config=config, renames=t.renames,
+                                             live=[o.work for o in trees if o is not t])
+            t.files = walk_supportconfig(t.work)
+        renames = [r for t in trees for r in t.renames]
+        if renames and not getattr(args, 'quiet', False):
+            print(f"[i] {len(renames)} path(s) renamed: a name carrying a hostname "
+                  "or a domain is obfuscated like the text is"
+                  + ("" if verbose_flag else " (--verbose lists them)"))
+            if verbose_flag:
+                for old, new in renames:
+                    print(f"        {old} -> {new}")
+        files = [f for t in trees for f in t.files]
+        serial_dict = extract_serials(files, current_mappings, config=config)
+        sid_dict = extract_sids(files, current_mappings)
+        timer.mark('pre-scan')
+
+        # The /proc/net rows of proc.txt are read in the byte order of their
+        # capture: an s390x capture beside an x86_64 one is scrubbed in a
+        # pool of its own, on the mapping the first one left.
+        groups = {}
+        for t in trees:
+            groups.setdefault(capture_byte_order(t.files), []).extend(t.files)
+        # a tree that does not say (a crm_report) goes with the one order
+        # the others say, as folder mode reads it
+        known = [order for order in groups if order]
+        if len(known) == 1 and None in groups:
+            groups[known[0]].extend(groups.pop(None))
+        failed, hits, file_times = [], {}, []
+        seed = chain_seed(current_mappings, hostname_dict, domain_dict, username_dict,
+                          serial_dict, sid_dict, keyword_scrubber)
+        updated = current_mappings
+        for order, group in groups.items():
+            config.proc_net_byte_order = order
+            if updated is not current_mappings:
+                seed = dict(updated)    # what the group before left
+            updated, h, ft = _scrub_files(group, seed, args, config, logger, verbose_flag,
+                                          updated, tld_map, failed)
+            hits.update(h)
+            file_times.extend(ft)
+        timer.mark('scrub')
+        for t in trees:
+            prefix = t.work + os.sep
+            mine = [f for f in failed if f.startswith(prefix)]
+            t.hits = {os.path.basename(p): h for p, h in hits.items() if p.startswith(prefix)}
+            t.problems = {'failed': mine,
+                          'dropped_ok': drop_unscrubbed(mine, t.work, copied=t.copied),
+                          'mismatches': report_format_mismatches(t.work)}
+        if verbose_flag and file_times:
+            report = slowest_files_report(file_times)
+            if report:
+                print(report, file=sys.stderr)
+
+        # one at a time: xz -T0 packs each one on every core already, and
+        # side by side they were slower
+        for t in each(write, trees):
+            trees.remove(t)
+        for t in trees:
+            kind = "folder" if t.keep else "archive"
+            print(f"[✓] Scrubbed {kind} written to: {t.output}")
+        timer.mark('move' if unpacked else 'repack')
+
+        if getattr(args, 'verify', False) and trees:
+            def verify(group):
+                return verify_scrubbed_folder(
+                    [t.work for t in group], updated,
+                    original_folder=[t.src if t.is_dir else None for t in group],
+                    config=config, check_allowlist=True, check_patterns=True,
+                    check_identity=True, jobs=getattr(args, 'jobs', 1))
+            try:
+                found = verify(trees)
+            except Exception as e:
+                # one pool for all of them: find which input it was, so
+                # only that one fails
+                print(f"[!] Verify failed ({e}); verifying each input on its own",
+                      file=sys.stderr)
+                found = []
+                for t in list(trees):
+                    try:
+                        found.append(verify([t])[0])
+                    except Exception as e:
+                        print(f"[!] Verify failed for {t.src}: {e}", file=sys.stderr)
+                        failed_inputs.append(t.src)
+                        trees.remove(t)
+            for t, findings in zip(trees, found):
+                t.findings = findings
+                name = f" {os.path.basename(t.output)}:" if len(trees) > 1 else ""
+                if findings:
+                    print(f"[!] VERIFY:{name} {len(findings)} potential leak(s) found in scrubbed output:")
+                    for f in findings[:20]:
+                        print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}")
+                    if len(findings) > 20:
+                        print(f"    ... and {len(findings)-20} more (see --report for full details)")
+                else:
+                    print(f"[✓] VERIFY:{name} No sensitive data found in scrubbed output.")
+            timer.mark('verify')
+    finally:
+        signal.signal(signal.SIGINT, _prev_sigint)
+        signal.signal(signal.SIGTERM, _prev_sigterm)
+        for t in created:
+            if not t.keep and t.copied and os.path.exists(t.work):
+                try:
+                    shutil.rmtree(t.work)
+                except Exception as e:
+                    print(f"[!] Could not remove temp folder {t.work}: {e}")
+            if t.own_base:
+                try:
+                    os.rmdir(t.base)        # empty unless the output is in it
+                except OSError:
+                    pass
         if verbose_flag:
             print(timer.table(), file=sys.stderr)
         else:
             print(timer.summary(), file=sys.stderr)
 
-    output_path = new_txz_file_path or clean_folder_path
-    try:
-        stat = os.stat(output_path)
-        archive_owner = pwd.getpwuid(stat.st_uid).pw_name
-        if new_txz_file_path:
-            archive_size_mb = stat.st_size / (1024 * 1024)
-        else:
-            archive_size_mb = sum(
-                os.path.getsize(p) for p in walk_supportconfig(output_path)) / (1024 * 1024)
-    except Exception:
-        archive_size_mb = 0
-        archive_owner = "unknown"
-
-    # updated_mappings was built above (serial or parallel branch).
-
-    stats = {
-        'archive_path': archive_path,
-        'output_path': output_path,
-        'files': len(report_files),
-        'size_mb': archive_size_mb,
-        'owner': archive_owner,
-        'report_data': {
-            'input':  archive_path,
-            'output': output_path,
-            'files_total': len(report_files),
-            'file_hits': report_file_hits,
-            'renames': [{'from': old, 'to': new} for old, new in renames],
-        },
-        'verify_findings': verify_findings,
-        'problems': problems,
-    }
-
-    return updated_mappings, stats
+    all_stats = []
+    for t in trees:
+        try:
+            stat = os.stat(t.output)
+            owner = pwd.getpwuid(stat.st_uid).pw_name
+            if os.path.isdir(t.output):
+                size_mb = sum(os.path.getsize(p) for p in walk_supportconfig(t.output)) / (1024 * 1024)
+            else:
+                size_mb = stat.st_size / (1024 * 1024)
+        except Exception:
+            size_mb, owner = 0, "unknown"
+        all_stats.append({
+            'archive_path': t.src,
+            'output_path': t.output,
+            'files': len(t.files),
+            'size_mb': size_mb,
+            'owner': owner,
+            'report_data': {
+                'input': t.src,
+                'output': t.output,
+                'files_total': len(t.files),
+                'file_hits': t.hits,
+                'renames': [{'from': old, 'to': new} for old, new in t.renames],
+            },
+            'verify_findings': t.findings,
+            'problems': t.problems,
+        })
+    return updated, all_stats
 
 
 def process_one_folder(folder_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag):
-    """Scrub a directory in place to <name>_scrubbed/ (original untouched)."""
-    timer = PhaseTimer(echo=verbose_flag)
-    report_files, clean_folder_path = copy_folder_to_scrubbed(folder_path)
-    timer.mark('copy')
-    (clean_folder_path, report_files, updated_mappings, report_file_hits,
-     combined_mappings_for_verify, hostname_dict, domain_dict, tld_map,
-     renames, problems) = _scrub_tree(
-        clean_folder_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag,
-        timer=timer, copied=clean_folder_path != folder_path.rstrip('/'))
-    print(f"[✓] Scrubbed folder written to: {clean_folder_path}")
-
-    verify_findings = []
-    if getattr(args, 'verify', False):
-        verify_findings = verify_scrubbed_folder(
-            clean_folder_path, combined_mappings_for_verify,
-            original_folder=folder_path, config=config,
-            check_allowlist=True, check_patterns=True, check_identity=True,
-            jobs=getattr(args, 'jobs', 1))
-        if verify_findings:
-            print(f"[!] VERIFY: {len(verify_findings)} potential leak(s) found in scrubbed output:")
-            for f in verify_findings[:20]:
-                print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}")
-            if len(verify_findings) > 20:
-                print(f"    ... and {len(verify_findings)-20} more (see --report for full details)")
-        else:
-            print("[✓] VERIFY: No sensitive data found in scrubbed output.")
-    if getattr(args, 'verify', False):
-        timer.mark('verify')
-    if verbose_flag:
-        print(timer.table(), file=sys.stderr)
-    else:
-        print(timer.summary(), file=sys.stderr)
-
-    try:
-        owner = pwd.getpwuid(os.stat(clean_folder_path).st_uid).pw_name
-    except Exception:
-        owner = "unknown"
-    stats = {
-        'archive_path': folder_path, 'output_path': clean_folder_path,
-        'files': len(report_files), 'size_mb': 0, 'owner': owner,
-        'report_data': {'input': folder_path, 'output': clean_folder_path,
-                        'files_total': len(report_files), 'file_hits': report_file_hits},
-        'verify_findings': verify_findings,
-        'problems': problems,
-    }
-    return updated_mappings, stats
+    """Scrub a directory to <name>_scrubbed/ (original untouched)."""
+    failed = []
+    mappings, stats = _scrub_trees([folder_path], current_mappings, args, config,
+                                   keyword_scrubber, logger, verbose_flag, failed)
+    if failed:
+        raise Exception(f"could not scrub {folder_path}")
+    return mappings, stats[0]
 
 
 def process_one_file(file_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag):
@@ -355,11 +424,8 @@ def process_one_file(file_path, current_mappings, args, config, keyword_scrubber
 
 
 def _process_one_input(path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag):
-    """Dispatch a single input to the right handler by type (dir/archive/file)."""
-    if os.path.isdir(path):
-        return process_one_folder(path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag)
-    if is_archive_path(path):
-        return process_one_archive(path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag)
+    """Scrub an input that is not a folder or an archive (those go through
+    _scrub_trees together)."""
     if os.path.isfile(path):
         return process_one_file(path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag)
     raise Exception(f"Unsupported input (not a folder, archive, or file): {path}")
@@ -414,8 +480,21 @@ def run_archive_mode(paths, args, logger):
     # input of this run has built.
     pcaps = [p for p in paths if os.path.isfile(p) and is_pcap(p)]
     failed_archives = []
+    trees = [p for p in paths if p not in pcaps and (os.path.isdir(p) or is_archive_path(p))]
+    if trees:
+        try:
+            current_mappings, all_stats = _scrub_trees(
+                trees, current_mappings, args, config, keyword_scrubber, logger, verbose_flag,
+                failed_archives)
+        except Exception as e:
+            # a shared step failed: none of them was written
+            print(f"[!] Failed to process {', '.join(trees)}: {e}", file=sys.stderr)
+            failed_archives.extend(p for p in trees if p not in failed_archives)
+        if failed_archives and len(paths) == 1:
+            sys.exit(EXIT_ERROR)
+    # loose files last, on the mapping every tree has built
     for i, archive_path in enumerate(paths):
-        if archive_path in pcaps:
+        if archive_path in pcaps or archive_path in trees:
             continue
         if len(paths) > 1:
             print(f"\n[{i+1}/{len(paths)}] Processing: {os.path.basename(archive_path)}")
@@ -430,6 +509,7 @@ def run_archive_mode(paths, args, logger):
             if len(paths) == 1:
                 sys.exit(EXIT_ERROR)
 
+    all_stats.sort(key=lambda st: paths.index(st['archive_path']))
     pcap_outputs, failed_pcaps = _rewrite_pcaps(pcaps, current_mappings, args, logger)
 
     problems = [s.get('problems') or {} for s in all_stats]

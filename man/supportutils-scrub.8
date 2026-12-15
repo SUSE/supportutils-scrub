@@ -79,7 +79,7 @@ All obfuscations are performed consistently, ensuring that sensitive information
 .IP \(bu 2
 \fBJournals and login records removed:\fR systemd journal files and \fIutmp\fR, \fIwtmp\fR, \fIbtmp\fR and \fIlastlog\fR (also rotated and compressed) are binary and hold account names, host names and addresses the scrub cannot rewrite; like binary \fIsa\fR data they are removed from the output.
 .IP \(bu 2
-\fBConsistent multi-archive obfuscation:\fR Shared mappings across all archives in one run.
+\fBConsistent multi-archive obfuscation:\fR Shared mappings across all archives in one run. Every folder and archive is unpacked and its names learned before any is scrubbed, so a host or user one input names is replaced in all of them; supportconfigs are read first, then crm_report and hb_report bundles, then other trees. Their files are scrubbed in one pool, the biggest first, and verified in one pool. Loose files follow, then captures. All of them are unpacked before the first is scrubbed, so the working space (RAM with \fB\-\-secure\-tmp\fR) is the sum of the unpacked inputs.
 .IP \(bu 2
 \fBtcprewrite Integration:\fR Exports mappings compatible with tcprewrite for pcap file obfuscation.
 .IP \(bu 2
@@ -195,7 +195,7 @@ Scrubs the archive, additionally replacing all occurrences of \fIexample.com\fR 
 .SS Multiple archives (HA cluster)
 .TP
 \fBsupportutils-scrub\fR scc_node1.txz scc_node2.txz crm_report.txz
-Processes all three archives in one run. Mappings are chained automatically: any IP, hostname, or username seen in node1 receives the same fake value in node2 and the crm_report. A single mapping file is written at the end.
+Processes all three archives in one run, with one mapping: any IP, hostname, or username seen in any of them receives the same fake value in all three, also a node only node2 names that node1's logs mention. A single mapping file is written at the end.
 
 .SS Large archive, parallel with verification
 .TP

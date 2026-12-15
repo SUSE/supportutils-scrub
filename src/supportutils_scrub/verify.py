@@ -1291,7 +1291,7 @@ def _scan_archive_file(rel, fpath, fname, ctx, hand_over=None):
 def _scan_one_file(fpath_fname, scan_ctx):
     """Every finding of one file, in the order of its lines."""
     fpath, fname = fpath_fname
-    rel = os.path.relpath(fpath, scan_ctx['folder_path'])
+    rel = _rel(fpath, scan_ctx['folder_path'])
     if is_archive_name(fname):
         # A scrubbed tree holds its archives unpacked. One that is still
         # packed (kept whole for the dump it carries, or the output of
@@ -1505,6 +1505,14 @@ def _batches(file_list, n):
 _verify_batches = _batches
 
 
+def _rel(fpath, roots):
+    """fpath relative to the folder of roots it lies in."""
+    for root in roots:
+        if fpath.startswith(root.rstrip(os.sep) + os.sep):
+            return os.path.relpath(fpath, root)
+    return os.path.relpath(fpath, roots[0])
+
+
 def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
                            config=None,
                            check_allowlist=True, check_patterns=True,
@@ -1531,13 +1539,21 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
     Returns list of findings:
         [{'file': str, 'line': int, 'category': str, 'value': str}, ...]
     in the order of the files and, within a file, of its lines.
+
+    folder_path may be a list of folders, checked in one pool: then
+    original_folder is a list as well (None for a folder without one), the
+    identity check looks for the tokens of every original in every folder,
+    and the result is one list of findings per folder.
     """
     import pickle
     import sys
     import tempfile
     from concurrent.futures import ProcessPoolExecutor
 
-    findings = []
+    many = isinstance(folder_path, (list, tuple))
+    roots = list(folder_path) if many else [folder_path]
+    originals = [o for o in (original_folder if many else [original_folder]) or () if o]
+    findings = [[] for _ in roots]
 
     # Build IP allowlist based on config
     obfuscate_private, obfuscate_public = False, True
@@ -1549,8 +1565,9 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
 
     # --- Layer 5: identity tokens from original ---
     identity_tokens = set()
-    if check_identity and original_folder:
-        identity_tokens = _extract_identity_from_original(original_folder)
+    if check_identity and originals:
+        for original in originals:
+            identity_tokens |= _extract_identity_from_original(original)
         # Remove tokens that are already in mappings (avoid double-reporting)
         all_mapped = set()
         for key in ('ip', 'ipv6', 'mac', 'domain', 'hostname', 'user', 'serial', 'keyword'):
@@ -1560,7 +1577,7 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
     # only what the mapping check reads: the rest of a mapping (pool
     # cursors, the pseudonym key) has no business in a worker
     plain_ctx = {
-        'folder_path': folder_path,
+        'folder_path': roots,
         'mappings': {key: dict(mappings.get(key) or {}) for key, _, _, _ in _CATEGORIES},
         'check_allowlist': check_allowlist,
         'check_mac': getattr(config, 'obfuscate_mac', True) if config else True,
@@ -1576,27 +1593,30 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
     _skip_binary_re = re.compile(r'^sa\d{8}(\.xz)?$')
 
     file_list = []
-    if os.path.isfile(folder_path):
+    tree_of = {}                        # path -> index of its folder
+    if not many and os.path.isfile(folder_path):
         # one file (a scrubbed archive, a single log) instead of a tree
         file_list.append((folder_path, os.path.basename(folder_path)))
+        tree_of[folder_path] = 0
         for label, val in _name_hits(os.path.basename(folder_path), scan_ctx):
-            findings.append({'file': os.path.basename(folder_path), 'line': 0,
-                             'category': f'{label} in file name', 'value': val})
-        plain_ctx['folder_path'] = scan_ctx['folder_path'] = folder_path = \
-            os.path.dirname(os.path.abspath(folder_path))
-    for root, dirs, files in os.walk(folder_path) if not file_list else ():
-        # a real name left in a file or directory name leaks as well
-        for name in dirs + files:
-            rel = os.path.relpath(os.path.join(root, name), folder_path)
-            for label, val in _name_hits(name, scan_ctx):
-                findings.append({'file': rel, 'line': 0,
-                                 'category': f'{label} in file name', 'value': val})
-        for fname in files:
-            fpath = os.path.join(root, fname)
-            if _skip_binary_re.match(fname) or os.path.islink(fpath) \
-                    or not os.path.isfile(fpath):
-                continue
-            file_list.append((fpath, fname))
+            findings[0].append({'file': os.path.basename(folder_path), 'line': 0,
+                                'category': f'{label} in file name', 'value': val})
+        roots[0] = os.path.dirname(os.path.abspath(folder_path))
+    for i, top in enumerate(roots if not file_list else ()):
+        for root, dirs, files in os.walk(top):
+            # a real name left in a file or directory name leaks as well
+            for name in dirs + files:
+                rel = os.path.relpath(os.path.join(root, name), top)
+                for label, val in _name_hits(name, scan_ctx):
+                    findings[i].append({'file': rel, 'line': 0,
+                                        'category': f'{label} in file name', 'value': val})
+            for fname in files:
+                fpath = os.path.join(root, fname)
+                if _skip_binary_re.match(fname) or os.path.islink(fpath) \
+                        or not os.path.isfile(fpath):
+                    continue
+                file_list.append((fpath, fname))
+                tree_of[fpath] = i
 
     total_files = len(file_list)
     workers = max(1, jobs) if jobs else min(8, os.cpu_count() or 4)
@@ -1652,7 +1672,7 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
                                  for batch in _batches(small, workers * 8)]
                 done = 0
                 for fpath, fname in archives:
-                    rel = os.path.relpath(fpath, folder_path)
+                    rel = _rel(fpath, roots)
                     in_flight = []                  # (future, bytes) not known done
 
                     def hand_over(mrel, name, data, depth):
@@ -1677,12 +1697,12 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
                     done += 1
                     progress(done)
                 for fpath, futures in text_parts.items():
-                    rel = os.path.relpath(fpath, folder_path)
+                    rel = _rel(fpath, roots)
                     per_file[fpath] = _merge_text_ranges(rel, [f.result() for f in futures])
                     done += 1
                     progress(done)
                 for fpath, futures in bin_parts.items():
-                    rel = os.path.relpath(fpath, folder_path)
+                    rel = _rel(fpath, roots)
                     counts, error = {}, None
                     for f in futures:
                         part, err = f.result()
@@ -1705,18 +1725,20 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
                 pass
 
     for fpath, _fname in file_list:
-        findings.extend(per_file.get(fpath, ()))
+        findings[tree_of[fpath]].extend(per_file.get(fpath, ()))
 
     sys.stderr.write(f"\r  Verifying {total_files}/{total_files} done.{' ' * 60}\n")
     sys.stderr.flush()
 
     # Deduplicate: same file+line+category+value
-    seen = set()
     unique = []
-    for f in findings:
-        key = (f['file'], f['line'], f['category'], f['value'])
-        if key not in seen:
-            seen.add(key)
-            unique.append(f)
+    for found in findings:
+        seen = set()
+        unique.append([])
+        for f in found:
+            key = (f['file'], f['line'], f['category'], f['value'])
+            if key not in seen:
+                seen.add(key)
+                unique[-1].append(f)
 
-    return unique
+    return unique if many else unique[0]

@@ -179,7 +179,7 @@ def _scrub_batch(payload):
             times.append((os.path.basename(path), time.perf_counter() - t0))
             grew = [name for name, prev in before.items() if len(fp[name].mapping) > prev]
             if grew:
-                hits[os.path.basename(path)] = grew
+                hits[path] = grew
     finally:
         sys.stdout = saved_stdout
         devnull.close()
@@ -472,8 +472,9 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         ip/ipv6/mac/email/...). This function adds the ip/ipv6/mac maps via a
         discover/replay pre-pass, then fans the full chain out to workers.
 
-    Returns (merged_mappings, file_hits, file_times) where file_times is
-    [(basename, wall seconds)] per scrubbed file (chunked files summed).
+    Returns (merged_mappings, file_hits, file_times): file_hits is {path:
+    [scrubber names whose mapping grew]}, file_times [(basename, wall
+    seconds)] per scrubbed file (chunked files summed).
     """
     jobs = max(1, jobs)
     # Side threads for work that is I/O or runs outside the interpreter lock
@@ -641,8 +642,8 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
                     merged.setdefault(name, {}).update(d)
                 merged.setdefault('ipv6_subnet', {}).update(extra.get('ipv6_subnet', {}))
                 if grew:
-                    base = os.path.basename(path)
-                    file_hits[base] = sorted(set(file_hits.get(base, [])) | set(grew))
+                    orig = staged_map[path][0] if path in staged_map else path
+                    file_hits[orig] = sorted(set(file_hits.get(orig, [])) | set(grew))
 
             for path, fut in finishing:
                 try:

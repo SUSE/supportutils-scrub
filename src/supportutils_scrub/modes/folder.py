@@ -21,6 +21,7 @@ from supportutils_scrub.pipeline import (
     extract_and_map_domains, extract_hostnames,
     extract_hostnames_from_adopted_paths, extract_usernames,
     extract_serials, extract_sids, rename_extraction_paths, dataset_paths, PhaseTimer,
+    input_class,
     slowest_files_report, report_format_mismatches, split_names, chain_seed,
     build_chain, chain_mappings, drop_unscrubbed, capture_byte_order,
 )
@@ -98,7 +99,11 @@ def run_folder_mode(args, logger):
 
     for sp in scrubbed_paths:
         expand_nested_archives(sp, logger)
-    report_files = [f for sp in scrubbed_paths for f in walk_supportconfig(sp)]
+    # names are learned from the supportconfigs first, then from crm_report
+    # and hb_report bundles, so a system's own capture numbers its hosts
+    trees = [walk_supportconfig(sp) for sp in scrubbed_paths]
+    rank = sorted(range(len(trees)), key=lambda i: input_class(trees[i]))
+    report_files = [f for i in rank for f in trees[i]]
     timer.mark('unpack-nested')
 
     is_sc = is_supportconfig_folder(report_files)
@@ -134,7 +139,7 @@ def run_folder_mode(args, logger):
                                               domain_dict=domain_dict,
                                               config=config, renames=renames)
                       for sp in scrubbed_paths]
-    report_files = [f for sp in scrubbed_paths for f in walk_supportconfig(sp)]
+    report_files = [f for i in rank for f in walk_supportconfig(scrubbed_paths[i])]
     config.proc_net_byte_order = capture_byte_order(report_files)
 
     # The serial pre-scan reads supportconfig files; the --mappings serials
@@ -266,12 +271,13 @@ def run_folder_mode(args, logger):
 
     verify_findings = []
     if getattr(args, 'verify', False):
-        for original_path, sp in zip(args.supportconfig_path, scrubbed_paths):
-            verify_findings += verify_scrubbed_folder(
-                sp, combined_mappings_for_verify,
-                original_folder=original_path, config=config,
+        # one pool over every folder
+        for found in verify_scrubbed_folder(
+                scrubbed_paths, combined_mappings_for_verify,
+                original_folder=args.supportconfig_path, config=config,
                 check_allowlist=True, check_patterns=True,
-                check_identity=True, jobs=getattr(args, 'jobs', 1))
+                check_identity=True, jobs=getattr(args, 'jobs', 1)):
+            verify_findings += found
         vout = out
         if verify_findings:
             print(f"[!] VERIFY: {len(verify_findings)} potential leak(s) found in scrubbed output:", file=vout)

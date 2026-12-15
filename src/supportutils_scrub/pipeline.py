@@ -715,13 +715,17 @@ def dataset_paths(dataset_dir, timestamp, hostname_dict=None, input_name=None, r
 
 
 def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
-                            domain_dict=None, config=None, renames=None):
+                            domain_dict=None, config=None, renames=None, live=()):
     """Rename every path a scrubbed name changes, and record what changed.
 
     `renames` is an optional list the caller passes in to receive (old, new)
     pairs, relative to the tree where that reads naturally: a rename that is
     never reported leaves the operator looking for a file the output no
     longer has under that name.
+
+    `live`: the working trees of the run's other inputs. A folder in the way
+    of the top-level rename is a leftover and is removed, unless it is one
+    of them: then the rename takes a free name.
     """
     if not hostname_dict and not domain_dict:
         return clean_folder_path
@@ -776,6 +780,8 @@ def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
     scrubbed_basename = scrub_one(basename)
     if scrubbed_basename != basename:
         new_path = os.path.join(parent, scrubbed_basename)
+        if os.path.abspath(new_path) in {os.path.abspath(p) for p in live}:
+            new_path = os.path.join(parent, free(parent, scrubbed_basename))
         try:
             if os.path.exists(new_path):
                 shutil.rmtree(new_path)
@@ -784,6 +790,20 @@ def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
         except Exception as e:
             print(f"[!] Could not rename extraction folder: {e}", file=sys.stderr)
     return clean_folder_path
+
+
+_CLUSTER_REPORT_FILES = {'cib.xml', 'ha-log.txt', 'crm_mon.txt', 'members.txt',
+                         'sysinfo.txt', 'analysis.txt'}
+
+
+def input_class(file_list):
+    """0 for a supportconfig, 1 for a crm_report or hb_report, 2 for any
+    other tree: a run learns names in this order, so the systems' own
+    captures number the hosts and take the first subnets."""
+    names = {os.path.basename(f) for f in file_list}
+    if 'basic-environment.txt' in names:
+        return 0
+    return 1 if names & _CLUSTER_REPORT_FILES else 2
 
 
 def is_supportconfig_folder(file_list):
