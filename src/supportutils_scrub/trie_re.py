@@ -18,11 +18,19 @@ def _pattern(node):
     cc = []
     optional = False
     for ch in sorted(k for k in node if k != ""):
-        rec = _pattern(node[ch])
-        if rec is None:
-            cc.append(re.escape(ch))
+        # A chain of single children is one literal: recursing once per
+        # character went past the recursion limit on a term of 1000 or so
+        # characters (a token, a key). Each branch still starts with its
+        # own character, so the order of the alternatives changes nothing.
+        child, run = node[ch], re.escape(ch)
+        while len(child) == 1 and "" not in child:
+            (c, child), = child.items()
+            run += re.escape(c)
+        rec = _pattern(child)
+        if rec is None and run == re.escape(ch):
+            cc.append(run)
         else:
-            alt.append(re.escape(ch) + rec)
+            alt.append(run + (rec or ""))
     if "" in node:
         optional = True
 
