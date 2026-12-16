@@ -1604,6 +1604,10 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         roots[0] = os.path.dirname(os.path.abspath(folder_path))
     for i, top in enumerate(roots if not file_list else ()):
         for root, dirs, files in os.walk(top):
+            # in name order, not the file system's: the report is the same
+            # on every machine
+            dirs.sort()
+            files.sort()
             # a real name left in a file or directory name leaks as well
             for name in dirs + files:
                 rel = os.path.relpath(os.path.join(root, name), top)
