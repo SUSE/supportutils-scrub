@@ -1,5 +1,5 @@
-SCRIPT_VERSION = "1.13"
-SCRIPT_DATE = "2026-12-02"
+SCRIPT_VERSION = "1.13.1"
+SCRIPT_DATE = "2026-12-16"
 
 EXIT_OK           = 0   # success
 EXIT_ERROR        = 1   # fatal error

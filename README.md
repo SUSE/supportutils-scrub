@@ -83,8 +83,8 @@ supportutils-scrub /var/log/scc_terminus_250814_1549.txz \
 ```
 =============================================================================
           Obfuscation Utility - supportutils-scrub
-                      Version : 1.13
-                 Release Date : 2026-12-02
+                      Version : 1.13.1
+                 Release Date : 2026-12-16
 
  supportutils-scrub masks sensitive information from SUSE supportconfig
  tarballs, directories, plain files, and network captures. It replaces

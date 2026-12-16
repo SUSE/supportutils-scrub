@@ -1,4 +1,14 @@
 -------------------------------------------------------------------
+Wed Dec 16 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.13.1
+  + Tested on the Python 3.6 of SLE 15 (bsc#1269784: 1.5 failed on
+    every invocation there, it used the dataclasses module of 3.7)
+  + New scripts/qa-smoke.sh: smoke test of the installed package for
+    maintenance QA; its steps are in docs/qa-testing.md and a draft
+    openQA module in docs/openqa/
+
+-------------------------------------------------------------------
 Wed Dec  2 12:10:00 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.13
