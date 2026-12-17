@@ -1,4 +1,12 @@
 -------------------------------------------------------------------
+Thu Dec 17 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.13.2
+  + A mapped value of a thousand characters or more (a token, a
+    key) no longer exceeds the recursion limit: the scrub or
+    --verify failed with "maximum recursion depth exceeded"
+
+-------------------------------------------------------------------
 Wed Dec 16 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.13.1
