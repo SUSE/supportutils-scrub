@@ -1,4 +1,50 @@
 -------------------------------------------------------------------
+Fri Dec 18 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.14
+  + New config switches obfuscate_email, obfuscate_password,
+    obfuscate_token, obfuscate_http_auth, obfuscate_ldap and
+    obfuscate_sap_sid (all default yes). --verify does not report
+    what a switch leaves in, and follows obfuscate_serial = no too
+  + Every folder and archive given in one run is unpacked and its
+    names learned before any is scrubbed, so a hostname or user a
+    later input teaches no longer stays in an earlier one
+  + The hex Reference ID of chronyc tracking in ntp.txt gets the
+    fake address its dotted form gets
+  + A BIOS or firmware version (udev ATTR{bios_version}==,
+    dmidecode Firmware Revision) is no longer taken for an address
+  + A kernel module's author address (modinfo author:), OpenSSH
+    algorithm names, gettext locale files and journal file names
+    are no longer scrubbed as email addresses
+  + A C NULL string printed as (null), a certificate name of a
+    domain the scrubber keeps and an SSH key comment the hostname
+    pass already scrubbed are no longer learned as secrets; an SSH
+    key comment in AutoYaST XML no longer swallows the closing tag
+  + --verify no longer reports words that only end in a secret
+    name (Speculative Store Bypass, NOPASSWD, sasl_passwd:600,
+    systemd's ImportCredential=, LoadCredential= and
+    ConditionCredential=) or an rpm version with a git describe
+    tail, and lists findings in the same order on every file system
+
+-------------------------------------------------------------------
+Thu Dec 17 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.13.2
+  + A mapped value of a thousand characters or more (a token, a
+    key) no longer exceeds the recursion limit: the scrub or
+    --verify failed with "maximum recursion depth exceeded"
+
+-------------------------------------------------------------------
+Wed Dec 16 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.13.1
+  + Tested on the Python 3.6 of SLE 15 (bsc#1269784: 1.5 failed on
+    every invocation there, it used the dataclasses module of 3.7)
+  + New scripts/qa-smoke.sh: smoke test of the installed package for
+    maintenance QA; its steps are in docs/qa-testing.md and a draft
+    openQA module in docs/openqa/
+
+-------------------------------------------------------------------
 Wed Dec  2 12:10:00 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.13
