@@ -1,5 +1,40 @@
 -------------------------------------------------------------------
-Fri Dec 18 12:00:00 UTC 2026 - Ronald Pina <rpina@suse.com>
+Fri Dec 18 10:50:14 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.14.1
+  + --verify writes the report with every finding next to the
+    mapping file (not with --no-mappings or an encrypted mapping)
+    and prints the findings per category before the first 20
+  + Only the author of a module built with the kernel (modinfo,
+    intree: Y) is kept; any other author: line is scrubbed again
+  + An SSH key comment starting with '<', or whose host is only
+    partly a pseudonym (root@host-3.example), is scrubbed again
+  + A URL login that is itself an address
+    (https://user@domain:pw@host/) is scrubbed with its password,
+    also with obfuscate_email = no; with obfuscate_http_auth = no
+    the password and host of a URL are no longer taken for an
+    address
+  + Only gettext's locale variants (en@quot.mo) are kept, not every
+    address in the .mo, .po or .gmo top level domains
+  + --verify reports again an option followed by a value
+    (--access-key= value), pwd=~value, ldap_passwd: 0451,
+    mfa_bypass=value, and a mapped secret written like a shell
+    variable ($Value)
+  + With obfuscate_email = no, --verify no longer reports Kerberos
+    principals, and a switched off category is not reported in
+    binary files either; --preload follows obfuscate_serial and
+    obfuscate_sap_sid, and stdin mode keeps the mapping sections a
+    switch did not run
+  + --verify reports an AWS secret or a GCP private key left in as
+    a token value, which obfuscate_token decides about, and with
+    obfuscate_serial = no its identity check skips the serials
+  + The configuration documents what each secret switch covers, and
+    that a secret two of them recognise stays only when both are
+    off
+  + Spec file modernised (no BuildRoot, Group or defattr)
+
+-------------------------------------------------------------------
+Fri Dec 18 01:09:55 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.14
   + New config switches obfuscate_email, obfuscate_password,

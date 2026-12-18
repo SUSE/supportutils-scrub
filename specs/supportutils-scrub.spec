@@ -19,19 +19,16 @@
 %else
 %define _conf_dir %{_sysconfdir}/supportutils-scrub
 %endif
-
 Name:           supportutils-scrub
-Version:        1.14
+Version:        1.14.1
 Release:        0
 Summary:        Utility to sanitize and remove sensitive data from supportconfig tarballs
 License:        GPL-2.0-only
-Group:          System/Management
-Url:            https://github.com/openSUSE/supportutils-scrub
+URL:            https://github.com/openSUSE/supportutils-scrub
 Source:         %{name}-%{version}.tar.gz
-BuildRoot:      %{_tmppath}/%{name}-%{version}-build
-BuildArch:      noarch
-Requires:       python3
 BuildRequires:  python3
+Requires:       python3
+BuildArch:      noarch
 
 %description
 supportutils-scrub masks sensitive information from SUSE supportconfig
@@ -40,7 +37,7 @@ IPv4/IPv6 addresses, MAC addresses, domain names, hostnames, usernames,
 hardware serials, UUIDs, email addresses, passwords, LDAP DNs, and cloud
 tokens (AWS/Azure/GCE) consistently across all files in the archive.
 
-Mappings are saved to /var/tmp and can be reused across runs with
+Mappings are saved to %{_localstatedir}/tmp and can be reused across runs with
 --mappings to keep values consistent across multiple supportconfigs.
 
 %prep
@@ -49,7 +46,6 @@ Mappings are saved to /var/tmp and can be reused across runs with
 %build
 
 %install
-rm -rf %{buildroot}
 
 # Directories
 mkdir -p %{buildroot}%{_sbindir}
@@ -80,7 +76,6 @@ find %{buildroot} -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || tru
 find %{buildroot}%{_prefix}/lib/supportutils-scrub -name "*.py" -exec chmod 0644 {} +
 
 %files
-%defattr(-,root,root)
 %license LICENSE
 %doc README.md
 %{_sbindir}/supportutils-scrub
@@ -93,6 +88,7 @@ find %{buildroot}%{_prefix}/lib/supportutils-scrub -name "*.py" -exec chmod 0644
 %dir %{_prefix}/lib/supportutils-scrub
 %dir %{_prefix}/lib/supportutils-scrub/supportutils_scrub
 %{_prefix}/lib/supportutils-scrub/supportutils_scrub/*
-%{_mandir}/man8/supportutils-scrub.8.gz
-%{_mandir}/man5/supportutils-scrub.conf.5.gz
+%{_mandir}/man8/supportutils-scrub.8%{?ext_man}
+%{_mandir}/man5/supportutils-scrub.conf.5%{?ext_man}
 
+%changelog
