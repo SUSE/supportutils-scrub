@@ -94,7 +94,9 @@ def parse_args():
         help="After scrubbing, re-scan the output for remaining sensitive data. "
              "Checks: mapping values, IP/MAC allowlists, emails, secrets/keys, "
              "LDAP DNs, Kerberos principals, and (in folder mode) system identity "
-             "from the original. Exit 3 if leaks found.")
+             "from the original. Exit 3 if leaks found. Implies --report: every "
+             "finding is in the JSON report (not with --no-mappings or "
+             "encrypted mappings).")
     parser.add_argument("--verify-output", metavar="PATH", default=None,
         help="Scrub nothing: check an already scrubbed folder or archive, of this "
              "tool or another one, against --mappings (the mapping a run of this "
@@ -143,7 +145,6 @@ def main():
 
     if args.report_file:
         args.report = True
-
     if str(args.jobs).lower() == 'auto':
         args.jobs = os.cpu_count() or 1
     else:
@@ -198,6 +199,12 @@ def main():
     # preload rewrites --mappings in place: an encrypted one stays encrypted
     if args.preload and args.mappings and args.mappings.endswith('.enc'):
         args.encrypt_mappings = True
+
+    # the screen shows 20 findings; the report has all of them. It holds the
+    # values it found in plain text, so with no mapping or an encrypted one
+    # it is written only when asked for.
+    if args.verify and not args.no_mappings and not args.encrypt_mappings:
+        args.report = True
 
     if args.encrypt_mappings and not args.no_mappings:
         # checked before any scrubbing: finding out after the run would

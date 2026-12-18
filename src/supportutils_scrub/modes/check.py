@@ -28,6 +28,24 @@ def summarise(findings):
                   key=lambda row: -row[2])
 
 
+# the hint after the first findings: is there a report with all of them
+MORE = {True: 'the report has all of them', False: '--report-file writes them all'}
+
+
+def print_findings(findings, title, out=None, first=20, more='the report has all of them'):
+    """The title, the findings per category, then the first few."""
+    out = out or sys.stdout
+    print(title, file=out)
+    print(f"    {'category':<34}{'findings':>10}{'occurrences':>13}{'values':>8}{'files':>7}",
+          file=out)
+    for category, n, occ, values, files in summarise(findings):
+        print(f"    {category:<34}{n:>10}{occ:>13}{values:>8}{files:>7}", file=out)
+    for f in findings[:first]:
+        print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}", file=out)
+    if first and len(findings) > first:
+        print(f"    ... and {len(findings) - first} more: {more}", file=out)
+
+
 def run_check_mode(args, logger):
     target = args.verify_output.rstrip('/')
     if not os.path.exists(target):
@@ -50,17 +68,9 @@ def run_check_mode(args, logger):
     if not findings:
         print(f"[\u2713] VERIFY: no sensitive data found in {target}", file=out)
     else:
-        print(f"[!] VERIFY: {len(findings)} finding(s) in {target}", file=out)
-        print(f"    {'category':<34}{'findings':>10}{'occurrences':>13}{'values':>8}{'files':>7}",
-              file=out)
-        for category, n, occ, values, files in summarise(findings):
-            print(f"    {category:<34}{n:>10}{occ:>13}{values:>8}{files:>7}", file=out)
-        if not getattr(args, 'quiet', False):
-            for f in findings[:20]:
-                print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}", file=out)
-            if len(findings) > 20:
-                print(f"    ... and {len(findings) - 20} more (--report-file writes them all)",
-                      file=out)
+        print_findings(findings, f"[!] VERIFY: {len(findings)} finding(s) in {target}", out=out,
+                       first=0 if getattr(args, 'quiet', False) else 20,
+                       more='--report-file writes them all')
     if args.report_file:
         write_report(args.report_file, [{'input': os.path.abspath(target)}], SCRIPT_VERSION,
                      verify_findings=findings)

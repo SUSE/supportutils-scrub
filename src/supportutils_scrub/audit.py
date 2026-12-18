@@ -166,6 +166,7 @@ def write_report(report_path, archives, version, verify_findings=None):
     try:
         with open_private(report_path) as f:
             json.dump(data, f, indent=2)
-        print(f"[✓] Coverage report written to:  {report_path}", file=_err)
+        what = 'Report of every finding' if verify_findings else 'Coverage report'
+        print(f"[✓] {what} written to:  {report_path}", file=_err)
     except Exception as e:
         print(f"[!] Could not write report to {report_path}: {e}", file=sys.stderr)

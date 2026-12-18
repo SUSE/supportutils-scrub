@@ -15,6 +15,7 @@ from supportutils_scrub.extractor import (
     copy_folder_to_scrubbed, walk_supportconfig, expand_nested_archives,
 )
 from supportutils_scrub.verify import verify_scrubbed_folder
+from supportutils_scrub.modes.check import print_findings, MORE
 from supportutils_scrub.pipeline import (
     save_mappings_or_exit,
     warn_private_ip, init_scrubbers, is_supportconfig_folder,
@@ -280,11 +281,9 @@ def run_folder_mode(args, logger):
             verify_findings += found
         vout = out
         if verify_findings:
-            print(f"[!] VERIFY: {len(verify_findings)} potential leak(s) found in scrubbed output:", file=vout)
-            for f in verify_findings[:20]:
-                print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}", file=vout)
-            if len(verify_findings) > 20:
-                print(f"    ... and {len(verify_findings)-20} more (see --report for full details)", file=vout)
+            print_findings(verify_findings, f"[!] VERIFY: {len(verify_findings)} potential "
+                                            f"leak(s) found in scrubbed output:",
+                           more=MORE[bool(getattr(args, 'report', False))], out=vout)
         else:
             print("[✓] VERIFY: No sensitive data found in scrubbed output.", file=vout)
         timer.mark('verify')

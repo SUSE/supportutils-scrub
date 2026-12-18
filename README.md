@@ -260,7 +260,7 @@ IPv4 subnet rewrite rules (most-specific first):
 - `--keyword-file FILE`: File containing keywords to obfuscate (one per line)
 - `--output-dir DIR`: Write the scrubbed archive to DIR instead of alongside the input file.
 - `--report`: Write a JSON coverage/verify report next to the mapping file. Includes coverage data and, with `--verify`, the full list of verification findings.
-- `--verify`: Multi-layer post-scrub verification: mapping checks, IP/MAC allowlists, pattern scan (emails, secrets, keys), and identity extraction. Runs with `--jobs` workers. Exits with code 3 if leaks found.
+- `--verify`: Multi-layer post-scrub verification: mapping checks, IP/MAC allowlists, pattern scan (emails, secrets, keys), and identity extraction. Runs with `--jobs` workers. Prints the findings per category and the first 20, and implies `--report`: the report next to the mapping file lists all of them (not with `--no-mappings` or an encrypted mapping). Exits with code 3 if leaks found.
 - `--verify-output PATH`: Scrub nothing; check an already scrubbed folder or archive against `--mappings`. With `--verify-mapping-only` only the mapping's real values are looked for (for the output of another tool). Exit 3 if anything is found.
 - `--jobs N`, `-j N`: Scrub and verify with N worker processes (`auto` = all CPUs). Default 1 (serial). Parallel mode uses deterministic hash-based fake values, so fakes differ from serial mode but stay consistent across the archive.
 - `--unpacked`: Leave the scrubbed output fully unpacked — the `_scrubbed/` folder is the output, no `.txz` repack. Compressed files (`.gz`/`.xz`/`.bz2`) inside the tree are written back plain.

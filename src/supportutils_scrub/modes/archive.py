@@ -22,6 +22,7 @@ from supportutils_scrub.extractor import (
 )
 from supportutils_scrub.pcap_rewrite import rewrite_pcaps_with_tcprewrite, PcapRewriteError
 from supportutils_scrub.verify import verify_scrubbed_folder
+from supportutils_scrub.modes.check import print_findings, MORE
 from supportutils_scrub.pipeline import (
     save_mappings_or_exit,
     warn_private_ip, init_scrubbers, extract_and_map_domains, extract_hostnames,
@@ -339,11 +340,9 @@ def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
                 t.findings = findings
                 name = f" {os.path.basename(t.output)}:" if len(trees) > 1 else ""
                 if findings:
-                    print(f"[!] VERIFY:{name} {len(findings)} potential leak(s) found in scrubbed output:")
-                    for f in findings[:20]:
-                        print(f"    {f['file']}:{f['line']}  [{f['category']}]  {f['value']!r}")
-                    if len(findings) > 20:
-                        print(f"    ... and {len(findings)-20} more (see --report for full details)")
+                    print_findings(findings, f"[!] VERIFY:{name} {len(findings)} potential "
+                                             f"leak(s) found in scrubbed output:",
+                           more=MORE[bool(getattr(args, 'report', False))])
                 else:
                     print(f"[✓] VERIFY:{name} No sensitive data found in scrubbed output.")
             timer.mark('verify')
