@@ -72,6 +72,48 @@ Specifies whether hardware serial numbers and system UUIDs (from dmidecode outpu
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
+.B obfuscate_email
+Specifies whether email addresses should be obfuscated. The author line of a kernel module (\fImodinfo\fR \fBauthor:\fR) is a published address and is kept either way.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
+.B obfuscate_password
+Specifies whether passwords in configuration and command lines (\fBpassword=\fR, \fB<password>\fR, \fBbindpw\fR and the like) should be obfuscated.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
+.B obfuscate_token
+Specifies whether API and cloud tokens, private keys and SSH key comments should be obfuscated.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
+.B obfuscate_http_auth
+Specifies whether HTTP credentials (\fBAuthorization: Basic\fR and \fBBearer\fR headers, \fIuser:password@\fR in URLs) and SCC registration credentials should be obfuscated.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
+.B obfuscate_ldap
+Specifies whether LDAP distinguished names (\fBcn=\fR, \fBou=\fR, \fBdc=\fR) should be obfuscated.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
+.B obfuscate_sap_sid
+Specifies whether SAP system IDs (SID) should be obfuscated.
+.PD 0
+.IP * 2
+\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
+.PD
+.TP
 .B hostname_preserve
 Comma-separated list of hostnames that must never be obfuscated, in file contents and in file and directory names alike. Extends the built-in preserve set (localhost names, product-default container names such as \fIuyuni-server\fR, and the cloud instance-metadata aliases \fImetadata\fR and \fImetadata.google.internal\fR); the built-ins cannot be removed. A preserved name is never given a mapping, however it reaches the run: harvested from a capture, seeded with \fB--hostname\fR, or carried in from an earlier mapping file.
 .PD 0

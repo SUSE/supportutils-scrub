@@ -134,7 +134,7 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
     # Serial numbers and SAP SIDs, exactly as the folder and archive chains
     # do: a lone SAP log must lose its SID like it would inside a bundle.
     serial_dict = extract_serials([input_path], mappings, config=config)
-    sid_dict = extract_sids([input_path], mappings)
+    sid_dict = extract_sids([input_path], mappings, config=config)
     seed = chain_seed(mappings, hostname_dict, domain_dict, username_dict,
                       serial_dict, sid_dict, keyword_scrubber)
     # a loose file has no uname line beside it: its own rows say (or an

@@ -297,6 +297,12 @@ obfuscate_hostname = yes
 obfuscate_mac = yes
 obfuscate_ipv6 = yes
 obfuscate_serial = yes
+obfuscate_email = yes
+obfuscate_password = yes
+obfuscate_token = yes
+obfuscate_http_auth = yes
+obfuscate_ldap = yes
+obfuscate_sap_sid = yes
 
 # Hostnames that must never be obfuscated (extends the built-in preserve set:
 # localhost and product-default container names like uyuni-server)

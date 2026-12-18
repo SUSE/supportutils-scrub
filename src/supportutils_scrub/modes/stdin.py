@@ -38,7 +38,8 @@ def _build_processor(config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_s
         # host together (user@host) match an email address exactly, so if
         # email ran first it would swallow both and the login would stop
         # being distinguishable from the host it authenticates against.
-        AuthScrubber(mappings=mappings, email_scrubber=email_scrubber,
+        AuthScrubber(mappings=mappings,
+                     email_scrubber=email_scrubber if getattr(config, 'obfuscate_email', True) else None,
                      username_scrubber=username_scrubber),
         email_scrubber,
         HostnameScrubber(hostname_dict, config=config), DomainScrubber(domain_dict),
@@ -99,10 +100,13 @@ def _prepare(args, config, text, mappings, ip_scrubber, mac_scrubber,
                                               config=config)
     # stdin has no file name to pick the serial and SID sources by, so
     # learn from the buffered text itself
-    serial_scrubber = SerialScrubber(mappings=mappings)
-    serial_scrubber.pre_scan(text)
-    sid_scrubber = SIDScrubber(mappings=mappings)
-    sid_scrubber.pre_scan(text)
+    serial_scrubber = sid_scrubber = None
+    if getattr(config, 'obfuscate_serial', True):
+        serial_scrubber = SerialScrubber(mappings=mappings)
+        serial_scrubber.pre_scan(text)
+    if getattr(config, 'obfuscate_sap_sid', True):
+        sid_scrubber = SIDScrubber(mappings=mappings)
+        sid_scrubber.pre_scan(text)
 
     file_processor = _build_processor(
         config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_scrubber,

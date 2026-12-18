@@ -360,12 +360,14 @@ def extract_serials(report_files, mappings, config=None):
     return scrubber.serial_dict
 
 
-def extract_sids(report_files, mappings, reclaim_agent=False):
+def extract_sids(report_files, mappings, reclaim_agent=False, config=None):
     """Discover SAP System IDs from SAP/HA-relevant files. Discovery patterns are
     SAP-specific so scanning a broad set is safe; the scrub pass then substitutes the
     SID across ALL files. Not gated on is_sc -- crm_reports leak rsc_SAP_<SID> too.
     reclaim_agent: the Diagnostics Agent takes its SID back from a fake the
     mapping holds (--preload, before anything is scrubbed)."""
+    if config is not None and not getattr(config, 'obfuscate_sap_sid', True):
+        return dict(mappings.get('sid', {}))
     from supportutils_scrub.sid_scrubber import SIDScrubber
     scrubber = SIDScrubber(mappings=mappings, reclaim_agent=reclaim_agent)
     named = {'basic-environment.txt', 'ha.txt', 'systemd.txt', 'ps.txt',
@@ -486,7 +488,8 @@ def build_chain(seed, config, deterministic=False, include_ldap=True):
     # first it would swallow both and the login would stop being
     # distinguishable from the host it authenticates against.
     auth = AuthScrubber(mappings=seed, deterministic=deterministic,
-                        email_scrubber=email, username_scrubber=username)
+                        email_scrubber=email if getattr(config, 'obfuscate_email', True) else None,
+                        username_scrubber=username)
 
     chain = [
         IPScrubber(config, mappings=seed),

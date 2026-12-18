@@ -265,7 +265,7 @@ def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
                     print(f"        {old} -> {new}")
         files = [f for t in trees for f in t.files]
         serial_dict = extract_serials(files, current_mappings, config=config)
-        sid_dict = extract_sids(files, current_mappings)
+        sid_dict = extract_sids(files, current_mappings, config=config)
         timer.mark('pre-scan')
 
         # The /proc/net rows of proc.txt are read in the byte order of their

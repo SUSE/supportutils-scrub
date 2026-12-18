@@ -27,6 +27,12 @@ class ScrubConfig:
         obfuscate_mac=True,
         obfuscate_ipv6=True,
         obfuscate_serial=True,
+        obfuscate_email=True,
+        obfuscate_password=True,
+        obfuscate_token=True,
+        obfuscate_http_auth=True,
+        obfuscate_ldap=True,
+        obfuscate_sap_sid=True,
         dataset_dir='/var/tmp',
         secure_tmp=False,
         encrypt_mappings=False,
@@ -50,6 +56,12 @@ class ScrubConfig:
         self.obfuscate_mac = obfuscate_mac
         self.obfuscate_ipv6 = obfuscate_ipv6
         self.obfuscate_serial = obfuscate_serial
+        self.obfuscate_email = obfuscate_email
+        self.obfuscate_password = obfuscate_password
+        self.obfuscate_token = obfuscate_token
+        self.obfuscate_http_auth = obfuscate_http_auth
+        self.obfuscate_ldap = obfuscate_ldap
+        self.obfuscate_sap_sid = obfuscate_sap_sid
         self.dataset_dir = dataset_dir
         self.secure_tmp = secure_tmp
         self.encrypt_mappings = encrypt_mappings
@@ -72,7 +84,9 @@ class ScrubConfig:
         bool_fields = {
             'obfuscate_private_ip', 'obfuscate_public_ip', 'obfuscate_domain',
             'obfuscate_username', 'obfuscate_hostname', 'obfuscate_mac',
-            'obfuscate_ipv6', 'obfuscate_serial', 'secure_tmp',
+            'obfuscate_ipv6', 'obfuscate_serial', 'obfuscate_email',
+            'obfuscate_password', 'obfuscate_token', 'obfuscate_http_auth',
+            'obfuscate_ldap', 'obfuscate_sap_sid', 'secure_tmp',
             'encrypt_mappings', 'verbose', 'use_key_words_file',
         }
         # __init__ params are instance attrs, not class attrs, so hasattr(cls,..)

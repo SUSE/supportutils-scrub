@@ -1553,6 +1553,20 @@ def _rel(fpath, roots):
     return os.path.relpath(fpath, roots[0])
 
 
+# A category the config switched off is left in on purpose: neither its
+# mapping section nor the checks for it may report it.
+_SWITCHES = {
+    'obfuscate_serial':    (('serial',), ('serial/UUID',)),
+    'obfuscate_email':     (('email',), ('email address',)),
+    'obfuscate_password':  (('password',), ('password', 'password value')),
+    'obfuscate_token':     (('cloud_token',), ('cloud token', 'AWS access key', 'JWT token',
+                                               'private key')),
+    'obfuscate_http_auth': (('auth',), ('credential', 'HTTP Basic credential', 'SCC credential')),
+    'obfuscate_ldap':      (('ldap_dn',), ('LDAP name', 'LDAP DN')),
+    'obfuscate_sap_sid':   (('sid',), ('SAP SID',)),
+}
+
+
 def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
                            config=None,
                            check_allowlist=True, check_patterns=True,
@@ -1589,6 +1603,13 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
     import sys
     import tempfile
     from concurrent.futures import ProcessPoolExecutor
+
+    off_keys, off_labels = set(), set()
+    for name, (keys, labels) in _SWITCHES.items():
+        if config is not None and not getattr(config, name, True):
+            off_keys.update(keys)
+            off_labels.update(labels)
+    mappings = {k: v for k, v in mappings.items() if k not in off_keys}
 
     many = isinstance(folder_path, (list, tuple))
     roots = list(folder_path) if many else [folder_path]
@@ -1781,6 +1802,8 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         unique.append([])
         for f in found:
             key = (f['file'], f['line'], f['category'], f['value'])
+            if f['category'].replace(' in file name', '') in off_labels:
+                continue
             if key not in seen:
                 seen.add(key)
                 unique[-1].append(f)

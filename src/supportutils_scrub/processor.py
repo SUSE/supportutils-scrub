@@ -826,6 +826,12 @@ _CONFIG_GATES = {
     'hostname': lambda cfg: cfg.obfuscate_hostname,
     'domain':   lambda cfg: cfg.obfuscate_domain,
     'user':     lambda cfg: cfg.obfuscate_username,
+    'email':       lambda cfg: getattr(cfg, 'obfuscate_email', True),
+    'password':    lambda cfg: getattr(cfg, 'obfuscate_password', True),
+    'cloud_token': lambda cfg: getattr(cfg, 'obfuscate_token', True),
+    'auth':        lambda cfg: getattr(cfg, 'obfuscate_http_auth', True),
+    'ldap_dn':     lambda cfg: getattr(cfg, 'obfuscate_ldap', True),
+    'sid':         lambda cfg: getattr(cfg, 'obfuscate_sap_sid', True),
 }
 
 

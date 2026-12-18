@@ -148,7 +148,7 @@ def run_folder_mode(args, logger):
                    else dict(mappings.get('serial', {})))
     # SID discovery is NOT gated on is_sc: crm_report/hb_report bundles carry
     # rsc_SAP_<SID> and /usr/sap/<SID> too, and discovery is SAP-context-specific.
-    sid_dict = extract_sids(report_files, mappings)
+    sid_dict = extract_sids(report_files, mappings, config=config)
     timer.mark('pre-scan')
 
     seed = chain_seed(mappings, hostname_dict, domain_dict, username_dict,
