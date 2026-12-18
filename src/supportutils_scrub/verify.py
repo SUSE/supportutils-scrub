@@ -13,11 +13,11 @@ from supportutils_scrub.processor import (
 )
 from supportutils_scrub.cloud_token_scrubber import is_scrubbed_comment
 from supportutils_scrub.domain_scrubber import is_preserved_domain, _VALID_TLDS
-from supportutils_scrub.email_scrubber import is_public_address
+from supportutils_scrub.email_scrubber import is_public_address, is_url_password
 from supportutils_scrub.ip_scrubber import _VERSION_CTX_RE, swap_words
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.mac_scrubber import MACScrubber
-from supportutils_scrub.password_scrubber import is_pam_rule, _is_placeholder as is_placeholder
+from supportutils_scrub.password_scrubber import is_pam_rule
 from supportutils_scrub.scrubber import is_pseudonym
 from supportutils_scrub.trie_re import build_trie_pattern
 from supportutils_scrub.username_scrubber import UsernameScrubber
@@ -198,9 +198,6 @@ _SAFE_EMAIL_DOMAINS = {
     'googlegroups.com', 'lists.sf.net',
 }
 
-# Short pseudo-TLDs from locale/gettext data (e.g. en@quot.mo)
-_FAKE_EMAIL_TLDS = {'mo', 'po', 'gmo'}
-
 # Systemd unit suffixes — name@instance.service is not an email
 _SYSTEMD_SUFFIXES = ('.service', '.socket', '.timer', '.target', '.mount',
                      '.slice', '.scope', '.path', '.device', '.conf', '.tmp',
@@ -263,6 +260,13 @@ def _is_real_secret(val, sep=None):
 # systemd's ImportCredential=, LoadCredential=, ConditionCredential= and
 # AssertCredential= name a credential (a glob, an id:path, a test);
 # SetCredential= carries one and stays checked.
+# /sys/devices/system/cpu/vulnerabilities/spec_store_bypass
+_CPU_STATE_RE = re.compile(r'(?:Mitigation|Vulnerable|Not|Unknown)\b')
+# the token pass takes these, so obfuscate_token decides about them
+_TOKEN_NAMES = frozenset({'aws_secret_access_key', 'secretaccesskey', 'aws_session_token',
+                          'sessiontoken', 'private_key'})
+# C prints a NULL string as (null)
+_C_NULL_RE = re.compile(r'[(\[](?:null|none|nil)[)\]]', re.IGNORECASE)
 _CREDENTIAL_REFS = ('importcredential', 'loadcredential', 'conditioncredential',
                     'assertcredential')
 
@@ -274,13 +278,18 @@ def _not_a_secret_name(name, m, val):
     credential reference, and "--set-credential= switch." (an option named in
     prose, its value empty)."""
     v = (val or '').strip('"\'')
-    if name.endswith('bypass') or name.endswith('nopasswd') or name in _CREDENTIAL_REFS:
+    if name.endswith('nopasswd') or name in _CREDENTIAL_REFS:
         return True
-    if name in ('pwd', 'oldpwd') and v.startswith('~'):
+    if name.endswith('bypass') and _CPU_STATE_RE.match(v):
         return True
-    if name.endswith('passwd') and m.group('sep') == ':' and re.fullmatch(r'[0-7]{3,4}', v):
+    if name in ('pwd', 'oldpwd') and (v == '~' or v.startswith('~/')):
         return True
-    return name.startswith('-') and m.end('sep') < len(m.string) and m.string[m.end('sep')] in ' \t'
+    sep = m.groupdict().get('sep')
+    after = sep is not None and m.string[m.end('sep'):m.end('sep') + 1] in (' ', '\t')
+    if name.endswith('passwd') and sep == ':' and not after \
+            and re.fullmatch(r'[0-7]{3,4}', v):
+        return True
+    return name.startswith('-') and after and re.fullmatch(r'[a-z]+[.,;:]?', v) is not None
 
 
 def _find_secrets(line):
@@ -303,6 +312,8 @@ def _find_secrets(line):
                 continue
             if _not_a_secret_name(name, m, val):
                 continue
+            if label == 'password value' and name in _TOKEN_NAMES:
+                label = 'token value'
             yield label, m.group(0).strip()[:80]
 
 
@@ -377,7 +388,7 @@ _URL_RE = re.compile(r'https?://([A-Za-z0-9.-]+)')
 # 4. Reverse identity extraction
 # ---------------------------------------------------------------------------
 
-def _extract_identity_from_original(original_folder):
+def _extract_identity_from_original(original_folder, serials=True):
     """
     Parse key supportconfig files from the ORIGINAL (unscrubbed) folder to build
     a set of identity tokens: hostname, FQDN, IPs, MACs, DNS servers, NTP servers,
@@ -393,7 +404,8 @@ def _extract_identity_from_original(original_folder):
     # network.txt: IPs, MACs, DNS, domains
     _parse_network_txt(original_folder, identity)
     # hardware.txt: serial numbers
-    _parse_hardware_txt(original_folder, identity)
+    if serials:
+        _parse_hardware_txt(original_folder, identity)
 
     # Filter out tokens that would cause false positives
     # - Must be 8+ chars to avoid generic words (Name, Domain, Service, etc.)
@@ -661,7 +673,8 @@ def _collect_terms(mappings: dict):
             if mode == 'secret' and real_val.isalpha() and (real_val.islower() or real_val.isupper()):
                 continue
             # what an older run learned by mistake: (null), root@host-3
-            if mode == 'secret' and (is_placeholder(real_val) or is_scrubbed_comment(real_val)):
+            if (key == 'password' and _C_NULL_RE.fullmatch(real_val)) \
+                    or (key == 'cloud_token' and is_scrubbed_comment(real_val)):
                 continue
             terms = [real_val]
             if mode == 'sid':
@@ -906,7 +919,7 @@ def _normal_newlines(text):
     return text
 
 
-def _line_findings(line, lineno, ctx, check_mac, out):
+def _line_findings(line, lineno, ctx, check_mac, out, text=None, line_start=0):
     """The checks that need no mapping, on one line. Appends (key, line
     number, category, value) to out; returns a private key header found on
     this line (it is a leak only if the line after it was not replaced)."""
@@ -940,12 +953,14 @@ def _line_findings(line, lineno, ctx, check_mac, out):
                     continue
                 local, domain = email.split('@', 1)
                 domain = domain.lower()
-                tld = domain.rsplit('.', 1)[-1] if '.' in domain else domain
                 if domain not in _SAFE_EMAIL_DOMAINS \
                         and not is_preserved_domain(domain) \
-                        and tld not in _FAKE_EMAIL_TLDS \
                         and not is_pseudonym(local) \
-                        and not is_public_address(line, m.start(1), email):
+                        and not (ctx.get('keep_url_passwords')
+                                 and is_url_password(line, m.start(1))) \
+                        and not (is_public_address(text, line_start + m.start(1), email)
+                                 if text is not None else
+                                 is_public_address(line, m.start(1), email)):
                     add(_R_EMAIL, 'email address', email)
 
             for m in _KERBEROS_RE.finditer(line):
@@ -994,7 +1009,7 @@ def _scan_piece_by_line(text, ctx, base, pem, check_mac):
         nl = text.find('\n', start)
         end = size if nl == -1 else nl + 1
         line = text[start:end]
-        start = end
+        line_start, start = start, end
         lineno += 1
         for mi, terms in enumerate(ctx['matchers']):
             for m in terms.rx.finditer(line):
@@ -1003,14 +1018,14 @@ def _scan_piece_by_line(text, ctx, base, pem, check_mac):
                 if label == 'IPv4 address' and _looks_like_version_context(line, m.start()):
                     continue
                 # a module author mapped where it was written elsewhere
-                if label == 'email address' and is_public_address(line, m.start(), val):
+                if label == 'email address' and is_public_address(text, line_start + m.start(), val):
                     continue
                 out.append(((lineno, _R_MAP, mi, m.start()), lineno, label, val))
         if pem is not None:
             if not is_pseudonym(line.strip()):
                 out.append(_pem_item(pem, lineno))
             pem = None
-        found = _line_findings(line, lineno, ctx, check_mac, out)
+        found = _line_findings(line, lineno, ctx, check_mac, out, text, line_start)
         if found is not None:
             pem = (lineno, found)
         if ident:
@@ -1085,7 +1100,7 @@ def _scan_piece(text, ctx, base, pem, check_mac):
         start, lineno = line_of(pos)
         nl = find('\n', pos)
         end = size if nl == -1 else nl + 1
-        found = _line_findings(text[start:end], lineno, ctx, check_mac, out)
+        found = _line_findings(text[start:end], lineno, ctx, check_mac, out, text, start)
         if found is not None:
             if end >= size:
                 pem = (lineno, found)        # the next line is in the next piece
@@ -1557,10 +1572,10 @@ def _rel(fpath, roots):
 # mapping section nor the checks for it may report it.
 _SWITCHES = {
     'obfuscate_serial':    (('serial',), ('serial/UUID',)),
-    'obfuscate_email':     (('email',), ('email address',)),
+    'obfuscate_email':     (('email',), ('email address', 'Kerberos principal')),
     'obfuscate_password':  (('password',), ('password', 'password value')),
     'obfuscate_token':     (('cloud_token',), ('cloud token', 'AWS access key', 'JWT token',
-                                               'private key')),
+                                               'private key', 'token value')),
     'obfuscate_http_auth': (('auth',), ('credential', 'HTTP Basic credential', 'SCC credential')),
     'obfuscate_ldap':      (('ldap_dn',), ('LDAP name', 'LDAP DN')),
     'obfuscate_sap_sid':   (('sid',), ('SAP SID',)),
@@ -1628,7 +1643,8 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
     identity_tokens = set()
     if check_identity and originals:
         for original in originals:
-            identity_tokens |= _extract_identity_from_original(original)
+            identity_tokens |= _extract_identity_from_original(
+                original, serials=getattr(config, 'obfuscate_serial', True) if config else True)
         # Remove tokens that are already in mappings (avoid double-reporting)
         all_mapped = set()
         for key in ('ip', 'ipv6', 'mac', 'domain', 'hostname', 'user', 'serial', 'keyword'):
@@ -1643,6 +1659,7 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         'check_allowlist': check_allowlist,
         'check_mac': getattr(config, 'obfuscate_mac', True) if config else True,
         'check_patterns': check_patterns,
+        'keep_url_passwords': 'credential' in off_labels,
         'safe_nets': safe_nets,
         # sorted: the order findings on one line come out in
         'identity_lower': {t: t.lower() for t in sorted(identity_tokens)},
@@ -1802,7 +1819,7 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         unique.append([])
         for f in found:
             key = (f['file'], f['line'], f['category'], f['value'])
-            if f['category'].replace(' in file name', '') in off_labels:
+            if re.sub(r' in (?:file name|binary file)$', '', f['category']) in off_labels:
                 continue
             if key not in seen:
                 seen.add(key)

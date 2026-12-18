@@ -26,11 +26,40 @@ _SAFE_DOMAINS = {
 # gettext's locale variants (en@quot.mo), journal files
 # (system@<32 hex>-<seq>.journal).
 _NOT_MAILBOX_DOMAINS = {'openssh.com', 'libssh.org'}
-_LOCALE_RE = re.compile(r'[a-z]{2,3}(?:_[A-Z]{2})?@[a-z]+\.g?[mp]o$')
+_LOCALE_RE = re.compile(
+    r'[a-z]{2,3}(?:_[A-Z]{2})?@(?:quot|boldquot|latin|cyrillic|euro|valencia'
+    r'|ijekavian|ijekavianlatin|shaw|saaho|iqtelif|devanagari)\.g?[mp]o$')
 _JOURNAL_RE = re.compile(r'[0-9a-f]{32}-')
-# modinfo's author field: the published address of a kernel module's author.
-# Only that field: an "Author:" in a script header can be the customer's admin.
-_MODINFO_AUTHOR_RE = re.compile(r'author:[ \t]')
+# modinfo pads its field names to 16 columns
+_MODINFO_AUTHOR_RE = re.compile(r'author: {9}\S')
+_INTREE_RE = re.compile(r'\nintree: +Y\n')
+_RECORD_WINDOW = 16384
+_URL_PASSWORD_RE = re.compile(r'://[^\s/@:]*:$')
+
+
+def is_url_password(text, start):
+    """The password@host of scheme://user:password@host. With
+    obfuscate_http_auth = no it is left to that switch, the host to the
+    domain scrubber; otherwise the email pass is the net for a URL the HTTP
+    credential pass does not take (redis://:password@host)."""
+    return _URL_PASSWORD_RE.search(text, max(0, start - 256), start) is not None
+
+
+def _in_tree_module_author(text, line_start):
+    """An author line of modinfo's record of a module built with the kernel
+    (intree: Y): a kernel developer's published address. A module built
+    out of the tree can be the customer's own, and its author with it."""
+    if not _MODINFO_AUTHOR_RE.match(text, line_start):
+        return False
+    top = text.rfind('\nfilename:', max(0, line_start - _RECORD_WINDOW), line_start)
+    if top < 0 or '\n\n' in text[top:line_start]:
+        return False
+    end = line_start + _RECORD_WINDOW
+    for stop in ('\n\n', '\nfilename:', '\n#'):
+        i = text.find(stop, line_start, end)
+        if i >= 0:
+            end = i
+    return _INTREE_RE.search(text, top, end + 1) is not None
 
 
 def is_public_address(text, start, email):
@@ -38,7 +67,7 @@ def is_public_address(text, start, email):
     domain = email.partition('@')[2].lower()
     if domain in _NOT_MAILBOX_DOMAINS or _LOCALE_RE.match(email) or _JOURNAL_RE.match(domain):
         return True
-    return _MODINFO_AUTHOR_RE.match(text, text.rfind('\n', 0, start) + 1) is not None
+    return _in_tree_module_author(text, text.rfind('\n', 0, start) + 1)
 
 
 # A local part that is already a pseudonym is left alone. URL userinfo is
@@ -52,7 +81,8 @@ class EmailScrubber(Scrubber):
     name = 'email'
     """Finds and replaces email addresses consistently """
 
-    def __init__(self, mappings=None, deterministic=False):
+    def __init__(self, mappings=None, deterministic=False, keep_url_passwords=False):
+        self.keep_url_passwords = keep_url_passwords
         self.email_dict = dict(mappings.get('email', {})) if mappings else {}
         self._counter = len(self.email_dict)
         self.deterministic = deterministic
@@ -92,6 +122,8 @@ class EmailScrubber(Scrubber):
             if domain in _SAFE_DOMAINS or is_preserved_domain(domain):
                 return email
             if is_public_address(m.string, m.start(1), email):
+                return email
+            if self.keep_url_passwords and is_url_password(m.string, m.start(1)):
                 return email
             return self._get_fake_email(email)
 

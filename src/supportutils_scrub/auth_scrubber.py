@@ -46,7 +46,8 @@ _AUTH_VALUE_RE = re.compile(
 # unencoded '@' (P@ssw0rd): the userinfo ends at the last '@' before the path.
 _URL_CRED_RE = re.compile(
     r'(?i)\b([a-z][a-z0-9+.-]*://)'
-    r'([^\s/:@"\'<>]+)'
+    # a login may be an address itself: https://jdoe@example.com:pw@host/
+    r'([^\s/:"\'<>]+)'
     r'(?::([^\s/"\'<>]*))?'
     r'@'
 )

@@ -92,8 +92,8 @@ def _learn_tree(tree, mappings, seeds, config=None, extracted=False):
     mappings['hostname'] = extract_hostnames(files, extra_hosts, mappings,
                                              config=config)
     if is_sc:
-        mappings['serial'] = extract_serials(files, mappings)
-    mappings['sid'] = extract_sids(files, mappings, reclaim_agent=True)
+        mappings['serial'] = extract_serials(files, mappings, config=config)
+    mappings['sid'] = extract_sids(files, mappings, reclaim_agent=True, config=config)
 
 
 def _learn_file(path, mappings, seeds, config=None):
@@ -106,7 +106,7 @@ def _learn_file(path, mappings, seeds, config=None):
     mappings['tld_map'] = tld_map
     mappings['user'] = extract_usernames([], users, mappings)
     mappings['hostname'] = extract_hostnames([], hosts, mappings, config=config)
-    mappings['sid'] = extract_sids([path], mappings, reclaim_agent=True)
+    mappings['sid'] = extract_sids([path], mappings, reclaim_agent=True, config=config)
 
 
 def run_preload_mode(args, logger):

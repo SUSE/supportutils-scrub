@@ -73,21 +73,21 @@ Specifies whether hardware serial numbers and system UUIDs (from dmidecode outpu
 .PD
 .TP
 .B obfuscate_email
-Specifies whether email addresses should be obfuscated. The author line of a kernel module (\fImodinfo\fR \fBauthor:\fR) is a published address and is kept either way.
+Specifies whether email addresses and Kerberos principals (\fIuser@REALM\fR) should be obfuscated. The author of a module built with the kernel (\fImodinfo\fR, \fBintree: Y\fR) is a published address and is kept either way.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_password
-Specifies whether passwords in configuration and command lines (\fBpassword=\fR, \fB<password>\fR, \fBbindpw\fR and the like) should be obfuscated.
+Specifies whether secrets written as a key and a value, the key naming a secret (\fBpassword=\fR, \fB<password>\fR, \fBbindpw\fR, \fBsecret=\fR, \fBapi_key=\fR, \fBpsk\fR and the like), should be obfuscated. A secret that \fBobfuscate_token\fR or \fBobfuscate_http_auth\fR also recognises is kept only when those are off too.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_token
-Specifies whether API and cloud tokens, private keys and SSH key comments should be obfuscated.
+Specifies whether tokens known by their shape (AWS keys and secrets, JWTs, GCP private keys, \fBBearer\fR and \fBX-Auth-Token\fR values) and SSH key comments should be obfuscated.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
@@ -101,7 +101,7 @@ Specifies whether HTTP credentials (\fBAuthorization: Basic\fR and \fBBearer\fR 
 .PD
 .TP
 .B obfuscate_ldap
-Specifies whether LDAP distinguished names (\fBcn=\fR, \fBou=\fR, \fBdc=\fR) should be obfuscated.
+Specifies whether LDAP distinguished names (\fBcn=\fR, \fBou=\fR) should be obfuscated. Their \fBdc=\fR parts are a domain and follow \fBobfuscate_domain\fR.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)

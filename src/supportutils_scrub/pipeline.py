@@ -481,7 +481,8 @@ def build_chain(seed, config, deterministic=False, include_ldap=True):
     # Named so the auth scrubber can delegate to them: a login it decodes out
     # of a Basic header has to land on the same pseudonym as the same identity
     # written in clear elsewhere in the capture.
-    email = EmailScrubber(mappings=seed, deterministic=deterministic)
+    email = EmailScrubber(mappings=seed, deterministic=deterministic,
+                          keep_url_passwords=not getattr(config, 'obfuscate_http_auth', True))
     username = UsernameScrubber(dict(seed.get('user') or {}))
     # Ahead of the email scrubber on purpose: in a URL the userinfo and host
     # together (user@host) match an email address exactly, so if email ran

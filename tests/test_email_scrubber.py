@@ -57,23 +57,44 @@ def test_suse_addresses_are_kept_customer_ones_are_not():
     assert "admin@corp.example.net" not in out
 
 
-def test_a_module_author_and_non_mailboxes_are_kept():
-    from supportutils_scrub.email_scrubber import EmailScrubber
-    s = EmailScrubber(mappings={})
-    text = ('author:         Jane Doe <jdoe@vendor.example>\n'
-            'cipher=chacha20-poly1305@openssh.com ksize=256\n'
+
+RECORD = ("#==[ Command ]======================================#\n"
+          "# /sbin/modinfo ahci\n"
+          "filename:       /lib/modules/6.4.0-1-default/kernel/drivers/ata/ahci.ko.zst\n"
+          "license:        GPL\n"
+          "author:         Jane Roe <jroe@vendor.example>\n"
+          "srcversion:     0123456789ABCDEF\n"
+          "intree:         Y\n"
+          "name:           ahci\n\n")
+
+
+def test_an_in_tree_module_author_is_kept():
+    assert EmailScrubber(mappings={}).scrub(RECORD) == RECORD
+
+
+@pytest.mark.parametrize('text', [
+    RECORD.replace('intree:         Y\n', ''),               # built out of the tree
+    'author:         Jane Roe <jroe@vendor.example>\n',      # no modinfo record
+    'author: Jane Roe <jroe@vendor.example>\n',              # a YAML or a script header
+    '# Author: jroe@vendor.example\n',
+])
+def test_any_other_author_is_scrubbed(text):
+    assert 'jroe@vendor.example' not in EmailScrubber(mappings={}).scrub(text)
+
+
+def test_names_that_are_no_mailbox_are_kept():
+    text = ('cipher=chacha20-poly1305@openssh.com ksize=256\n'
             '-rw-r--r-- 1 root root 12 en@quot.mo\n'
             '/run/log/journal/x/system@8b524a40fbbb493a9b6d14e67eb7303b-00000000011cb59d-0006605c2a7b3b9b.journal\n')
-    assert s.scrub(text) == text
-    assert 'jdoe@vendor.example' not in s.scrub('# Author: jdoe@vendor.example\n')
+    assert EmailScrubber(mappings={}).scrub(text) == text
+    assert 'li@vendor.mo' not in EmailScrubber(mappings={}).scrub('li@vendor.mo')
 
 
-def test_verify_skips_a_module_author_the_mapping_lists(tmp_path):
+def test_verify_reports_an_author_only_outside_an_in_tree_record(tmp_path):
     from supportutils_scrub.verify import verify_scrubbed_folder
     d = tmp_path / 'out'
     d.mkdir()
-    (d / 'modules.txt').write_text('author:         Jane Doe <jdoe@vendor.example>\n'
-                                   'note jdoe@vendor.example\n')
-    maps = {'email': {'jdoe@vendor.example': 'email_7@scrubbed.local'}}
+    (d / 'modules.txt').write_text(RECORD + 'note jroe@vendor.example\n')
+    maps = {'email': {'jroe@vendor.example': 'email_7@scrubbed.local'}}
     f = verify_scrubbed_folder(str(d), maps, check_identity=False, jobs=1)
-    assert [(x['line'], x['category']) for x in f] == [(2, 'email address')], f
+    assert sorted({(x['line'], x['category']) for x in f}) == [(10, 'email address')], f

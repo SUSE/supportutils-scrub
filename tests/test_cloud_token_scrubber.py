@@ -53,3 +53,13 @@ def test_a_key_comment_the_hostname_pass_already_scrubbed_is_kept():
 def test_a_key_comment_stops_at_an_xml_tag():
     out = _make().scrub(f"<authorized_key>{KEY} jdoe@example.com</authorized_key>")
     assert out.endswith("</authorized_key>") and "jdoe" not in out
+
+
+@pytest.mark.parametrize('comment', ['<jdoe@buildhost>', 'root@host-3.payroll-db', 'jdoe@host-3'])
+def test_a_real_key_comment_is_scrubbed(comment):
+    out = _make().scrub(f"{KEY} {comment}")
+    assert comment not in out and "SCRUBBED_SSH_COMMENT_" in out
+
+
+def test_a_fully_scrubbed_host_in_a_key_comment_is_kept():
+    assert _make().scrub(f"{KEY} root@host-3.dom2.com") == f"{KEY} root@host-3.dom2.com"

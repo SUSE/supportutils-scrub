@@ -79,3 +79,28 @@ def test_a_placeholder_an_older_run_mapped_is_not_searched(tmp_path):
             "cloud_token": {"root@host-3": "SCRUBBED_SSH_COMMENT_1"}}
     f = verify_scrubbed_folder(str(d), maps, check_identity=False, jobs=1)
     assert [x["value"] for x in f if x["category"] in ("password", "cloud token")] == [SECRET], f
+
+
+def test_exemptions_do_not_cover_a_real_value(tmp_path):
+    lines = ["s3cmd --access-key= Qx7vB2mK9pLd", "PWD=~Qx7vB2mK9pLd",
+             "ldap_passwd: 0451", "mfa_bypass=Qx7vB2mK9pLd"]
+    for i, line in enumerate(lines):
+        f = _findings(tmp_path, f"e{i}.txt", line + "\n")
+        assert [x for x in f if x["category"] == "password value"], line
+
+
+def test_a_mapped_secret_shaped_like_a_variable_is_still_searched(tmp_path):
+    d = tmp_path / "scrubbed"
+    d.mkdir()
+    (d / "cmd.txt").write_text("curl -u jdoe:$Winter2026 https://repo.example.com/\n")
+    f = verify_scrubbed_folder(str(d), {"auth": {"$Winter2026": "SCRUBBED_SECRET_1"}},
+                               check_identity=False, jobs=1)
+    assert [x["value"] for x in f if x["category"] == "credential"] == ["$Winter2026"], f
+
+
+def test_cpu_vulnerability_states_are_not_secrets(tmp_path):
+    f = _findings(tmp_path, "cpu.txt",
+                  "/sys/devices/system/cpu/vulnerabilities/spec_store_bypass:Not affected\n"
+                  "Spec store bypass: Not affected\n"
+                  "Speculative Store Bypass: Vulnerable\n")
+    assert not [x for x in f if x["category"] == "password value"], f

@@ -30,7 +30,9 @@ from supportutils_scrub.audit import (
 def _build_processor(config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_scrubber,
                      domain_dict, username_dict, hostname_dict, mappings, logger,
                      serial_scrubber, sid_scrubber):
-    email_scrubber = EmailScrubber(mappings=mappings)
+    email_scrubber = EmailScrubber(
+        mappings=mappings,
+        keep_url_passwords=not getattr(config, 'obfuscate_http_auth', True))
     username_scrubber = UsernameScrubber(username_dict)
     scrubbers = [
         ip_scrubber, ipv6_scrubber, mac_scrubber, keyword_scrubber,
@@ -112,6 +114,8 @@ def _prepare(args, config, text, mappings, ip_scrubber, mac_scrubber,
         config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_scrubber,
         domain_dict, username_dict, hostname_dict, mappings, logger,
         serial_scrubber, sid_scrubber)
+    # a section a switch kept from running is saved as it was loaded
+    file_processor.kept = {k: mappings[k] for k in ('serial', 'sid') if k in mappings}
     return file_processor, tld_map
 
 
@@ -213,7 +217,8 @@ def _finish(args, file_processor, tld_map, keyword_scrubber,
     ip_s = file_processor['ip']
     ipv6_s = file_processor['ipv6']
 
-    dataset_dict = {s.name: dict(s.mapping) for s in file_processor.scrubbers}
+    dataset_dict = dict(getattr(file_processor, 'kept', {}))
+    dataset_dict.update({s.name: dict(s.mapping) for s in file_processor.scrubbers})
     dataset_dict['subnet'] = ip_s.subnet_dict if ip_s else {}
     dataset_dict['state'] = {**(ip_s.state if ip_s else {}),
                              **(getattr(ipv6_s, 'state', None) or {})}
