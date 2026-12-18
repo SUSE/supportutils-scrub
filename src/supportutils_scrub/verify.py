@@ -11,11 +11,13 @@ from supportutils_scrub.processor import (
     looks_binary, is_binary_head, is_memory_dump, is_archive_name, _TEXT_PROBE,
     _ZstdPipe, _ZST_TAR_SUFFIXES,
 )
+from supportutils_scrub.cloud_token_scrubber import is_scrubbed_comment
 from supportutils_scrub.domain_scrubber import is_preserved_domain, _VALID_TLDS
+from supportutils_scrub.email_scrubber import is_public_address
 from supportutils_scrub.ip_scrubber import _VERSION_CTX_RE, swap_words
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.mac_scrubber import MACScrubber
-from supportutils_scrub.password_scrubber import is_pam_rule
+from supportutils_scrub.password_scrubber import is_pam_rule, _is_placeholder as is_placeholder
 from supportutils_scrub.scrubber import is_pseudonym
 from supportutils_scrub.trie_re import build_trie_pattern
 from supportutils_scrub.username_scrubber import UsernameScrubber
@@ -56,11 +58,12 @@ _SAFE_DOMAIN_VALUES = {
 # Deliberately not the scrubber's pattern: verify must see what the scrubber
 # misses. A sentence dot, an underscore and a dash range ("a-b") end an
 # address; a package name before a dash ("nftables-1.4.4.2"), a further dotted
-# number (an OID) or "+" after it (a version) do not.
+# number (an OID), "+" after it or a git-describe tail ("2.0.14.20.g4ee5e0c",
+# an rpm version) do not.
 _OCTET = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
 _IPV4 = rf'{_OCTET}\.{_OCTET}\.{_OCTET}\.{_OCTET}'
 _IP_LEFT = r'(?<![A-Za-z0-9.])(?<![A-Za-z]-)'
-_IP_RIGHT = rf'(?![A-Za-z0-9+]|\.\d|-(?!{_IPV4}))'
+_IP_RIGHT = rf'(?![A-Za-z0-9+]|\.\d|\.g[0-9a-f]{{6,}}|-(?!{_IPV4}))'
 _IP_RE = re.compile(rf'{_IP_LEFT}({_IPV4}){_IP_RIGHT}')
 
 _SAFE_IPV4_ALWAYS = [
@@ -248,12 +251,36 @@ def _secret_value(m):
 
 def _is_real_secret(val, sep=None):
     v = val.strip().strip('"\'')
-    if not v or _SECRET_PLACEHOLDER_RE.fullmatch(v) or is_pseudonym(v):
+    # C prints a NULL string as (null)
+    if not v or _SECRET_PLACEHOLDER_RE.fullmatch(v.strip('()[]')) or is_pseudonym(v):
         return False
     # "passwd: password changed", "pam_unix(passwd:chauthtok)": prose
     if sep == ':' and v.isalpha() and v.islower():
         return False
     return True
+
+
+# systemd's ImportCredential=, LoadCredential=, ConditionCredential= and
+# AssertCredential= name a credential (a glob, an id:path, a test);
+# SetCredential= carries one and stays checked.
+_CREDENTIAL_REFS = ('importcredential', 'loadcredential', 'conditioncredential',
+                    'assertcredential')
+
+
+def _not_a_secret_name(name, m, val):
+    """Keys that end in a secret word without being one: the CPU's "Spec
+    store bypass: Mitigation", sudoers' NOPASSWD: tag, postfix's
+    sasl_passwd:600 (a map and its mode), the shell's pwd='~', a systemd
+    credential reference, and "--set-credential= switch." (an option named in
+    prose, its value empty)."""
+    v = (val or '').strip('"\'')
+    if name.endswith('bypass') or name.endswith('nopasswd') or name in _CREDENTIAL_REFS:
+        return True
+    if name in ('pwd', 'oldpwd') and v.startswith('~'):
+        return True
+    if name.endswith('passwd') and m.group('sep') == ':' and re.fullmatch(r'[0-7]{3,4}', v):
+        return True
+    return name.startswith('-') and m.end('sep') < len(m.string) and m.string[m.end('sep')] in ' \t'
 
 
 def _find_secrets(line):
@@ -273,6 +300,8 @@ def _find_secrets(line):
             if name.endswith('token') and val and val.strip('"\'').isdigit():
                 continue
             if name == 'credentials' and m.start() and line[m.start() - 1] in '?&':
+                continue
+            if _not_a_secret_name(name, m, val):
                 continue
             yield label, m.group(0).strip()[:80]
 
@@ -631,6 +660,9 @@ def _collect_terms(mappings: dict):
             # a lowercase word in the password map is prose the scrubber caught
             if mode == 'secret' and real_val.isalpha() and (real_val.islower() or real_val.isupper()):
                 continue
+            # what an older run learned by mistake: (null), root@host-3
+            if mode == 'secret' and (is_placeholder(real_val) or is_scrubbed_comment(real_val)):
+                continue
             terms = [real_val]
             if mode == 'sid':
                 terms += ['SAP' + real_val, low + 'adm']
@@ -835,6 +867,8 @@ def _mapping_hits(text, term_res, labels):
             # agree with that instead of flagging them.
             if label == 'IPv4 address' and _looks_like_version_context(text, m.start()):
                 continue
+            if label == 'email address' and is_public_address(text, m.start(), val):
+                continue
             yield label, val
 
 
@@ -910,7 +944,8 @@ def _line_findings(line, lineno, ctx, check_mac, out):
                 if domain not in _SAFE_EMAIL_DOMAINS \
                         and not is_preserved_domain(domain) \
                         and tld not in _FAKE_EMAIL_TLDS \
-                        and not is_pseudonym(local):
+                        and not is_pseudonym(local) \
+                        and not is_public_address(line, m.start(1), email):
                     add(_R_EMAIL, 'email address', email)
 
             for m in _KERBEROS_RE.finditer(line):
@@ -967,6 +1002,9 @@ def _scan_piece_by_line(text, ctx, base, pem, check_mac):
                 label = labels.get(val.lower() if terms.ci else val)
                 if label == 'IPv4 address' and _looks_like_version_context(line, m.start()):
                     continue
+                # a module author mapped where it was written elsewhere
+                if label == 'email address' and is_public_address(line, m.start(), val):
+                    continue
                 out.append(((lineno, _R_MAP, mi, m.start()), lineno, label, val))
         if pem is not None:
             if not is_pseudonym(line.strip()):
@@ -1017,6 +1055,8 @@ def _scan_piece(text, ctx, base, pem, check_mac):
             start, lineno = line_of(s)
             if label == 'IPv4 address' and _VERSION_CTX_RE.search(
                     text[max(start, s - 20):s].rstrip()):
+                continue
+            if label == 'email address' and is_public_address(text, s, val):
                 continue
             out.append(((lineno, _R_MAP, mi, s - start), lineno, label, val))
 

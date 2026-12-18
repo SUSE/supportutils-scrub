@@ -118,3 +118,11 @@ class TestCliSecretScrub:
         s = _make()
         out = s.scrub("user 4242 0.0 gpg --pinentry-mode loopback --passphrase Tr0ub4dor&3 -d backup.gpg")
         assert "Tr0ub4dor" not in out
+
+
+def test_a_c_null_string_is_not_a_password():
+    s = _make()
+    text = '    password            = "(null)"\n    password_in         = "(null)"\n'
+    assert s.scrub(text) == text
+    assert s.mapping == {}
+    assert 'scrubbed_pass' in s.scrub('password = "s3cr3tX9"')

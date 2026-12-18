@@ -47,8 +47,15 @@ _IDENTITY_TAG_RE = re.compile(
 # the hostname scrubber can't learn from this system's /etc/hosts.
 _SSH_PUBKEY_RE = re.compile(
     r'\b((?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp\d+)\s+[A-Za-z0-9+/=]{40,})'
-    r'[ \t]+(?!SCRUBBED_)([^\s"\']+)'
+    r'[ \t]+(?!SCRUBBED_)([^\s"\'<]+)'       # '<': AutoYaST's </authorized_key>
 )
+
+
+def is_scrubbed_comment(comment):
+    """True for a key comment the hostname pass already took the real part
+    out of: root@host-3, or a pseudonym on both sides."""
+    user, _, host = comment.rpartition('@')
+    return is_pseudonym(host) and (user in ('', 'root') or is_pseudonym(user))
 
 
 class CloudTokenScrubber(Scrubber):
@@ -145,7 +152,8 @@ class CloudTokenScrubber(Scrubber):
                 lambda m: m.group(1) + self._get_fake(m.group(2), 'BEARER'), text)
 
         if 'ssh-rsa' in text or 'ssh-ed25519' in text or 'ecdsa-sha2-' in text or 'ssh-dss' in text:
-            text = gsub(_SSH_PUBKEY_RE, 
-                lambda m: m.group(1) + ' ' + self._get_fake(m.group(2), 'SSH_COMMENT'), text)
+            text = gsub(_SSH_PUBKEY_RE,
+                lambda m: m.group(0) if is_scrubbed_comment(m.group(2))
+                else m.group(1) + ' ' + self._get_fake(m.group(2), 'SSH_COMMENT'), text)
 
         return text

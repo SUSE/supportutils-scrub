@@ -1,6 +1,7 @@
 import re
 from typing import Dict, Optional
 from supportutils_scrub.fastsub import gsub
+from supportutils_scrub.domain_scrubber import is_preserved_domain
 from supportutils_scrub.scrubber import Scrubber, is_pseudonym
 
 _LDAP_SAFE_VALUES = {
@@ -84,6 +85,10 @@ class LdapDnScrubber(Scrubber):
         def _repl(m):
             typ, val = m.group(1), m.group(2).strip()
             if not val or _is_safe_ad_value(val) or is_pseudonym(val):
+                return m.group(0)
+            # a certificate subject's CN=updates.suse.com: the domain scrubber
+            # keeps that name everywhere else, so it stays here too
+            if '.' in val and ' ' not in val and is_preserved_domain(val):
                 return m.group(0)
             return f"{typ}={self._fake_for(val, typ)}"
 

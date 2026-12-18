@@ -37,3 +37,19 @@ class TestCloudTokenScrub:
         s = _make()
         s.scrub(f"key {_AWS_KEY}")
         assert len(s.mapping) >= 1
+
+
+KEY = "ssh-ed25519 " + "A" * 68
+
+
+def test_a_key_comment_the_hostname_pass_already_scrubbed_is_kept():
+    s = _make()
+    assert s.scrub(f"{KEY} root@host-3") == f"{KEY} root@host-3"
+    assert s.mapping == {}
+    out = s.scrub(f"{KEY} jdoe@host-3")
+    assert "jdoe" not in out and "SCRUBBED_SSH_COMMENT_" in out
+
+
+def test_a_key_comment_stops_at_an_xml_tag():
+    out = _make().scrub(f"<authorized_key>{KEY} jdoe@example.com</authorized_key>")
+    assert out.endswith("</authorized_key>") and "jdoe" not in out

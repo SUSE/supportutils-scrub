@@ -22,6 +22,25 @@ _SAFE_DOMAINS = {
     'localhost', 'localhost.localdomain', 'localdomain',
 }
 
+# Not a mailbox: OpenSSH's algorithm names (chacha20-poly1305@openssh.com),
+# gettext's locale variants (en@quot.mo), journal files
+# (system@<32 hex>-<seq>.journal).
+_NOT_MAILBOX_DOMAINS = {'openssh.com', 'libssh.org'}
+_LOCALE_RE = re.compile(r'[a-z]{2,3}(?:_[A-Z]{2})?@[a-z]+\.g?[mp]o$')
+_JOURNAL_RE = re.compile(r'[0-9a-f]{32}-')
+# modinfo's author field: the published address of a kernel module's author.
+# Only that field: an "Author:" in a script header can be the customer's admin.
+_MODINFO_AUTHOR_RE = re.compile(r'author:[ \t]')
+
+
+def is_public_address(text, start, email):
+    """True for an address at text[start] that is no one's private data."""
+    domain = email.partition('@')[2].lower()
+    if domain in _NOT_MAILBOX_DOMAINS or _LOCALE_RE.match(email) or _JOURNAL_RE.match(domain):
+        return True
+    return _MODINFO_AUTHOR_RE.match(text, text.rfind('\n', 0, start) + 1) is not None
+
+
 # A local part that is already a pseudonym is left alone. URL userinfo is
 # scrubbed earlier in the chain, and "SCRUBBED_LOGIN_1@repo.example.com" then
 # matches EMAIL_RE exactly — re-scrubbing it as a whole would collapse a login
@@ -71,6 +90,8 @@ class EmailScrubber(Scrubber):
             # SUSE addresses are public: module authors, packagers, the
             # security team. The domain is not scrubbed either.
             if domain in _SAFE_DOMAINS or is_preserved_domain(domain):
+                return email
+            if is_public_address(m.string, m.start(1), email):
                 return email
             return self._get_fake_email(email)
 

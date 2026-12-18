@@ -191,3 +191,9 @@ def test_email_sentence_dot_kept():
 def test_email_pseudonym_untouched():
     for text in ("email_3@scrubbed.local", "SCRUBBED_LOGIN_1@repo.corp.example"):
         assert EmailScrubber().scrub(text) == text
+
+
+def test_a_certificate_cn_the_domain_scrubber_keeps_is_kept():
+    s = LdapDnScrubber()
+    assert s.scrub("*   subject: CN=updates.suse.com") == "*   subject: CN=updates.suse.com"
+    assert "rmt.example.com" not in s.scrub("*   subject: CN=rmt.example.com")

@@ -92,8 +92,9 @@ _NOT_SECRET = frozenset({'none', 'null', 'nil', 'yes', 'no', 'true', 'false',
 def _is_placeholder(value):
     """True for a value that is not a secret: a boolean or null, ***, the
     *REMOVED BY SUPPORTCONFIG* marker, <password>, $VAR, or a pseudonym.
-    Bearer/Basic are left for the token scrubbers to take the whole header."""
-    return (value.lower() in _NOT_SECRET or not value.strip('*')
+    Bearer/Basic are left for the token scrubbers to take the whole header.
+    C prints a NULL string as (null): sysfs's password = "(null)"."""
+    return (value.strip('()[]').lower() in _NOT_SECRET or not value.strip('*')
             or value.startswith('*REMOVED')
             or (value.startswith('<') and value.endswith('>'))
             or _VAR_RE.fullmatch(value) is not None or is_pseudonym(value))
