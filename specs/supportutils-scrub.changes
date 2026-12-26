@@ -1,4 +1,18 @@
 -------------------------------------------------------------------
+Sat Dec 26 23:45:35 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.17
+  + SAP system IDs are no longer replaced by default. Set
+    obfuscate_sap_sid = yes to replace them as before; a
+    configuration file that was changed keeps its own setting
+  + The account <sid>adm goes with its system: QX4 and qx4adm stay
+    readable, or become HA1 and ha1adm. Until now it became user1
+    when obfuscate_sap_sid was no. It is still replaced like any
+    other login where nothing names the SAP system
+  + A mapping file remembers which systems stayed readable, and
+    --verify does not report them
+
+-------------------------------------------------------------------
 Sat Dec 26 20:38:47 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.16
