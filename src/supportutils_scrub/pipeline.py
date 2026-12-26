@@ -4,7 +4,7 @@ from supportutils_scrub import fastsub
 from supportutils_scrub.processor import (
     _iter_line_segments, compressed_opener, compression_magic_ok, text_pieces,
     is_binary_head, looks_binary, plain_text, single_file_compression,
-    text_probe, _CONFIG_GATES, _SCRUB_INFO_HEADER,
+    text_probe, written, SecretProcessor, _CONFIG_GATES, _SCRUB_INFO_HEADER,
 )
 import glob
 import os
@@ -25,6 +25,8 @@ from supportutils_scrub.hostname_scrubber import (
     SERVICE_WORDS, HostnameScrubber, is_host_label, preserved_hostnames,
 )
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
+from supportutils_scrub.auth_scrubber import SCC_LOGIN_RE
+from supportutils_scrub.password_scrubber import looks_random
 from supportutils_scrub.scrubber import FAKE_RE, is_pseudonym
 from supportutils_scrub.learn import HOMES_RE, Names, apart, etc_path, name_parts
 from supportutils_scrub.username_scrubber import UsernameScrubber
@@ -934,6 +936,53 @@ def chain_mappings(scrubbers, base, tld_map=None):
     if _det.current_key():
         out[_det.KEY_FIELD] = _det.current_key()
     return out
+
+
+# a cloud account, and what only tells whose a key is
+_NO_SECRET_RE = re.compile(r'SCRUBBED_(?:ACCOUNT|CERT|FINGERPRINT|SSH_COMMENT)_')
+
+
+def secret_processor(chain, config):
+    """What replaces the long, random secrets the chain knows wherever they stand; None
+    when there are none. They are known only when all is scrubbed: to look for
+    them before takes as long as the scrub."""
+    chain = [s for s in chain if _CONFIG_GATES.get(s.name, lambda cfg: True)(config)]
+    secrets = {}
+    for name in 'password', 'auth', 'cloud_token':
+        i = next((i for i, s in enumerate(chain) if s.name == name), len(chain))
+        known = [(value, fake) for s in chain[i:i + 1] for value, fake in s.mapping.items()
+                 if not _NO_SECRET_RE.match(fake) and looks_random(value)
+                 and not SCC_LOGIN_RE.fullmatch(value)]     # the first pass finds it everywhere, and most systems have one
+        # as the scrubbers behind this one leave it where it was not found
+        text = '\n'.join(value for value, _ in known)
+        for s in chain[i + 1:] if known else ():
+            if s.name in _IN_NAMES:
+                text = s.scrub(text)
+        for (value, fake), left in zip(known, text.split('\n')):
+            secrets.setdefault(value, (name, fake))
+            if looks_random(left):
+                secrets.setdefault(left, (name, fake))
+    return SecretProcessor(config, secrets) if secrets else None
+
+
+def replace_secrets(files, chain, config, jobs, logger, failed, hits):
+    """The second pass over the scrubbed files, for those secrets alone. failed and hits
+    as in scrub_in_parallel()."""
+    processor = secret_processor(chain, config)
+    if not processor:
+        return
+    lost = set(failed)
+    files = [f for f in dict.fromkeys(map(written, files)) if f not in lost and os.path.isfile(f)]
+    if jobs > 1 and len(files) > 1:
+        from supportutils_scrub.parallel import replace_in_parallel
+        done = replace_in_parallel(processor, files, jobs, logger)
+    else:
+        done = ((f, processor.process_file(f, logger), processor.hits) for f in files)
+    for path, ok, names in done:
+        if not ok:
+            failed.append(path)
+        elif names:
+            hits[path] = hits.get(path, set()) | names
 
 
 def drop_unscrubbed(failed, root, copied=True, file=None):

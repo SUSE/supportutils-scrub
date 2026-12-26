@@ -123,7 +123,7 @@ _DIGEST_USER_RE = re.compile(r'(?i)(\bdigest[ \t][^\n]{0,500}?\busername\s*=\s*"
 # SUSE Customer Center system logins, wherever they appear (SUSEConnect,
 # zypper, logs), and the username= of a zypp credentials file that
 # supportconfig copies into updates.txt. Its sed masks password= only.
-_SCC_LOGIN_RE = re.compile(r'\bSCC_[0-9A-Fa-f]{16,}(?![0-9A-Za-z_])')
+SCC_LOGIN_RE = re.compile(r'\bSCC_[0-9A-Fa-f]{16,}(?![0-9A-Za-z_])')
 _ZYPP_CREDS_RE = re.compile(
     r'(?m)^# /etc/zypp/credentials\.d/\S+\n(?:(?!#==\[).*\n?)*')
 _CREDS_USER_RE = re.compile(r'(?im)^(username[ \t]*=[ \t]*)(\S+)')
@@ -287,5 +287,5 @@ class AuthScrubber(Scrubber):
                     lambda m: m.group(1) + self._scrub_login(m.group(2)), s.group(0)),
                 text)
         if 'SCC_' in text:
-            text = gsub(_SCC_LOGIN_RE, lambda m: self._scrub_login(m.group(0)), text)
+            text = gsub(SCC_LOGIN_RE, lambda m: self._scrub_login(m.group(0)), text)
         return text

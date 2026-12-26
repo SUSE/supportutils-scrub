@@ -30,7 +30,7 @@ from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.learn import apart, name_parts
 from supportutils_scrub.mac_scrubber import GROUP_OF_HOST, MACScrubber, joined_forms, macs_in, no_card
 from supportutils_scrub.password_scrubber import (
-    _OPEN_QUOTE_RE, _POINTER_RE, _SMALL_RE, _is_placeholder, _not_a_secret, closes, is_error_text, is_kept, is_message, is_pam_rule,
+    _OPEN_QUOTE_RE, _POINTER_RE, _SMALL_RE, _is_placeholder, _not_a_secret, any_case, closes, is_error_text, is_kept, is_message, is_pam_rule,
     is_no_token, is_reference, names_file, secret_spans,
 )
 from supportutils_scrub.scrubber import AFTER_ESCAPE, AT_SIGNS, dash_forms, in_pseudonym, is_pseudonym
@@ -759,7 +759,8 @@ def _collect_terms(mappings: dict):
                 terms.append(real_val[:7] + '+')        # as ps cuts it
             if key in ('hostname', 'domain', 'user', 'keyword'):
                 terms += dash_forms(real_val)
-            how = 'account' if key == 'cloud_token' and is_account(real_val) else mode
+            how = ('account' if key == 'cloud_token' and is_account(real_val)
+                   else 'word_i' if mode == 'secret' and any_case(real_val) else mode)
             for t in terms:
                 t = fastsub.key(t) if _MODES[how][2] else t
                 by_mode.setdefault(how, set()).add(t)

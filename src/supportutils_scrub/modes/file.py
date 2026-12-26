@@ -17,6 +17,7 @@ from supportutils_scrub.pipeline import (
     save_mappings_or_exit,
     warn_private_ip, init_scrubbers, scrub_name, free_name,
     learn_mappings, read_names, dataset_paths, build_chain, chain_mappings, is_pcap, with_readers,
+    secret_processor,
 )
 from supportutils_scrub.audit import (
     print_enc_note, sha256_file, audit_record, write_audit_log, write_report, own_path,
@@ -140,6 +141,11 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
         if not os.path.exists(path):
             # --unpacked converted the copy to plain, dropping the extension
             path = strip_compression_ext(path)
+        again = secret_processor(file_processor.scrubbers, config)
+        if again:
+            if not again.process_file(path, logger):
+                raise ScrubRefused(f"Scrubbing failed for {input_path}: no output written (see messages above)")
+            file_processor.hits |= again.hits
         output_path = os.path.join(out_dir, os.path.basename(path))
         if tmp:
             if os.path.exists(output_path) and (getattr(args, 'output_dir', None)

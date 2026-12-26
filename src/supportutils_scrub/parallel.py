@@ -489,6 +489,19 @@ def _balanced_batches(files, n, size=_size):
     return [b for b in buckets if b]
 
 
+def _replace_batch(batch):
+    processor, logger = _RUN['secrets']
+    return [(path, processor.process_file(path, logger), processor.hits) for path in batch]
+
+
+def replace_in_parallel(processor, files, jobs, logger):
+    """[(path, whether it is done, the scrubbers whose secrets it held)] of a SecretProcessor."""
+    _RUN['secrets'] = processor, logger         # Python 3.6 cannot send a logger
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        batches = _balanced_batches(files, jobs * _BATCHES_PER_WORKER)
+        return [one for done in pool.map(_replace_batch, batches) for one in done]
+
+
 def _learn_batch(payload):
     """[(place, what these pieces name)]: they follow one another."""
     place, pieces, loose = payload

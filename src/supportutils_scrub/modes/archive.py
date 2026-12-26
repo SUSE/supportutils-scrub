@@ -29,6 +29,7 @@ from supportutils_scrub.pipeline import (
     scrub_name, dataset_paths, PhaseTimer, slowest_files_report,
     report_format_mismatches, chain_seed, build_chain, coverage,
     chain_mappings, drop_unscrubbed, is_pcap, capture_byte_order, input_class, free_name, with_readers,
+    replace_secrets,
 )
 from supportutils_scrub.modes.file import scrub_loose_file
 from supportutils_scrub.audit import (
@@ -110,7 +111,8 @@ class _Tree:
 
 
 def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
-                 logger, verbose_flag, failed_inputs, loose=None, save=lambda mappings: None):
+                 logger, verbose_flag, failed_inputs, loose=None, save=lambda mappings: None,
+                 scrub_loose=lambda mappings: mappings):
     """Scrub every folder and archive input of a run as one set.
 
     All of them are unpacked before any is scrubbed, and their names are
@@ -120,7 +122,8 @@ def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
     hb_report bundles, then other trees, so a system's own capture numbers
     its hosts. Then one scrub over all their files (the biggest first),
     the archives packed one after the other, and one verify over all of them.
-    The names of the loose files, which are scrubbed later, are learned too.
+    The names of the loose files are learned too. scrub_loose scrubs these on the
+    mapping of the trees, before what they say of a secret is replaced in the trees.
 
     Returns the updated mappings and a stats dict per input that was
     written; an input that failed goes to failed_inputs."""
@@ -249,9 +252,11 @@ def _scrub_trees(paths, current_mappings, args, config, keyword_scrubber,
                                           updated, tld_map, failed)
             hits.update(h)
             file_times.extend(ft)
+        updated = scrub_loose(updated)
+        jobs = getattr(args, 'jobs', 1)
+        chain = build_chain(updated, config, deterministic=jobs > 1, include_ldap=False)
+        replace_secrets(files, chain, config, jobs, logger, failed, hits)
         timer.mark('scrub')
-        chain = build_chain(updated, config, deterministic=getattr(args, 'jobs', 1) > 1,
-                            include_ldap=False)
         for t in trees:
             work = t.work
             mine = [f for f in failed if f.startswith(work + os.sep)]
@@ -447,51 +452,68 @@ def run_archive_mode(paths, args, logger):
             names[0] = saved[:-4] if saved.endswith('.enc') else saved
         return saved
 
+    todo = [(i, p) for i, p in enumerate(paths, 1) if p not in pcaps + trees]
+    loose_stats = []
+
+    def scrub_loose(mappings):
+        nonlocal current_mappings
+        current_mappings = mappings
+        while todo:
+            i, path = todo.pop(0)
+            if len(paths) > 1:
+                print(f"\n[{i}/{len(paths)}] Processing: {os.path.basename(path)}")
+            try:
+                current_mappings, stats = _process_one_input(
+                    path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag, save)
+                stats['secrets'] = _secrets(current_mappings)
+                loose_stats.append(stats)
+            except Exception as e:
+                print(f"[!] Failed to process {path}: {e}", file=sys.stderr)
+                failed_archives.append(path)
+                if len(paths) == 1:
+                    sys.exit(EXIT_ERROR)
+        return current_mappings
+
     if trees:
         try:
             current_mappings, all_stats = _scrub_trees(
                 trees, current_mappings, args, config, keyword_scrubber, logger, verbose_flag,
-                failed_archives, loose, save)
+                failed_archives, loose, save, scrub_loose)
         except Exception as e:
             # a shared step failed: none of them was written
             print(f"[!] Failed to process {', '.join(trees)}: {e}", file=sys.stderr)
             failed_archives.extend(p for p in trees if p not in failed_archives)
         if failed_archives and len(paths) == 1:
             sys.exit(EXIT_ERROR)
-    if loose and not all_stats:         # else read with the trees
+    if todo and loose:                  # else read with the trees
         # what the last file names is replaced in the first one too
         learn_mappings(loose, args, current_mappings, config,
                        read_names(loose, args, loose=True))
-    for s in all_stats:
-        s['secrets'] = _secrets(current_mappings)
-    # loose files last, on the mapping every tree has built
-    for i, archive_path in enumerate(paths):
-        if archive_path in pcaps or archive_path in trees:
-            continue
-        if len(paths) > 1:
-            print(f"\n[{i+1}/{len(paths)}] Processing: {os.path.basename(archive_path)}")
-        try:
-            current_mappings, stats = _process_one_input(
-                archive_path, current_mappings, args, config, keyword_scrubber, logger, verbose_flag, save
-            )
-            stats['secrets'] = _secrets(current_mappings)
-            all_stats.append(stats)
-        except Exception as e:
-            print(f"[!] Failed to process {archive_path}: {e}", file=sys.stderr)
-            failed_archives.append(archive_path)
-            if len(paths) == 1:
-                sys.exit(EXIT_ERROR)
+    current_mappings = scrub_loose(current_mappings)
+    all_stats += loose_stats
+    stale = [s for s in loose_stats if s['secrets'] < _secrets(current_mappings)]       # a later one named a secret
+    chain = build_chain(current_mappings, config) if stale else ()
+    for s in stale[:]:
+        out, bad, held = s['output_path'], [], {}
+        replace_secrets([out], chain, config, 1, logger, bad, held)
+        if bad:
+            drop_unscrubbed(bad, os.path.dirname(out), copied=os.path.abspath(out) != os.path.abspath(s['archive_path']))
+            failed_archives.append(s['archive_path'])
+            all_stats.remove(s)
+            stale.remove(s)
+        elif held:
+            was = s['report_data']['file_hits']
+            was[os.path.basename(out)] = sorted(held[out].union(was.get(os.path.basename(out), ())))
 
     all_stats.sort(key=lambda st: paths.index(st['archive_path']))
     pcap_outputs, failed_pcaps = _rewrite_pcaps(
         pcaps, current_mappings, args, logger, taken=rewritten + [s['output_path'] for s in all_stats])
 
     if getattr(args, 'verify', False):
-        for s in all_stats:
-            if s['secrets'] < _secrets(current_mappings):       # a later loose file named one
-                s['verify_findings'] = with_readers(args, lambda jobs: verify_scrubbed_folder(
-                    s['output_path'], current_mappings, config=config, jobs=jobs))
-                show_verify(s['verify_findings'], args, f" {os.path.basename(s['output_path'])}:")
+        for s in stale:
+            s['verify_findings'] = with_readers(args, lambda jobs: verify_scrubbed_folder(
+                s['output_path'], current_mappings, config=config, jobs=jobs))
+            show_verify(s['verify_findings'], args, f" {os.path.basename(s['output_path'])}:")
 
     problems = [s.get('problems') or {} for s in all_stats]
     unscrubbed = [f for p in problems for f in p.get('failed', [])]

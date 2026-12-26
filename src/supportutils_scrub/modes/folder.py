@@ -18,7 +18,7 @@ from supportutils_scrub.pipeline import (
     PhaseTimer,
     input_class,
     slowest_files_report, report_format_mismatches, chain_seed,
-    build_chain, chain_mappings, coverage, drop_unscrubbed, capture_byte_order, with_readers,
+    build_chain, chain_mappings, coverage, replace_secrets, drop_unscrubbed, capture_byte_order, with_readers,
 )
 from supportutils_scrub.audit import (
     print_enc_note, audit_record, write_audit_log, write_report, own_path,
@@ -159,6 +159,7 @@ def _scrub_folders(args, logger):
 
         chain = file_processor.scrubbers
         dataset_dict = chain_mappings(chain, mappings, tld_map)
+    replace_secrets(report_files, chain, config, jobs, logger, failed, hits)
     timer.mark('scrub')
     removal_failed = False
     for sp, was_copied in zip(scrubbed_paths, copied):

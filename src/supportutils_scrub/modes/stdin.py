@@ -15,7 +15,7 @@ from supportutils_scrub.learn import Names
 from supportutils_scrub.processor import FileProcessor, ScrubError, is_binary_head, plain_text, text_probe
 from supportutils_scrub.pipeline import (
     warn_private_ip, init_scrubbers, build_chain, chain_mappings, chain_seed,
-    learn_mappings, dataset_paths,
+    learn_mappings, dataset_paths, secret_processor,
 )
 from supportutils_scrub.audit import (
     save_mappings, print_enc_note, audit_record, write_audit_log, own_path,
@@ -185,7 +185,9 @@ def run_stdin_mode(args, logger):
         else:
             text = _decode(_checked(sys.stdin.buffer.read()))
             file_processor = _prepare(args, config, text, mappings, keyword_scrubber)
-            _emit(file_processor.process_text(text, logger, verbose_flag))
+            text = file_processor.process_text(text, logger, verbose_flag)
+            again = secret_processor(file_processor.scrubbers, config)
+            _emit(again.process_text(text, logger, verbose_flag) if again else text)
     except KeyboardInterrupt:
         interrupted = True
     except BrokenPipeError:

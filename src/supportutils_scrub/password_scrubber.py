@@ -9,7 +9,8 @@ import re
 from bisect import bisect_right
 from itertools import chain
 from supportutils_scrub.fastsub import _edited, fold, giter, walk
-from supportutils_scrub.scrubber import Scrubber, bare_lines, is_pseudonym
+from supportutils_scrub.scrubber import FAKE_RE, Scrubber, bare_lines, is_pseudonym
+from supportutils_scrub.serial_scrubber import _UUID_RE, stands_out
 
 #: Names whose VALUE is a credential wherever it appears. Kept to secrets:
 #: an account or an application id is an identifier and is handled by the
@@ -570,6 +571,64 @@ _RANDOM_RE = re.compile(r'(?!(?i:aes|sha|rsa|hmac)\d*-)(?=\D*\d)(?=[^A-Za-z]*[A-
 #: Options that take no secret, and those that take nothing else
 _FLAG_RE = re.compile(r'-(?:no|ask|verify|test|with|without|enable|disable|delete|remove|unset|show|same)-')
 _SECRET_OPTIONS = frozenset(('password', 'passwd', 'passphrase', 'pass', 'bindpw'))
+
+#: What a value with digits is as well: a version, a package or an algorithm, a time span, a path, a file, a host
+_NAMED_SO_RE = re.compile(
+    r'(?i)\d\.\d|x86[_-]?64|aarch64|ppc64|s390x|noarch|i[3-6]86|(?<![a-z\d])sp\d(?![a-z\d])|(?:aes|sha|gcm|ecp|rsa|curve)[_-]?\d\d'
+    r'|\A(?:\d+(?:[dhmsu]|[mnu]s))+\Z|\.(?:[a-z]{2,9}|[ch]|bz2|mp[34]|7z|so\.\d+)\Z')
+_PATH_LIKE_RE = re.compile(r'(?i)\A(?:[/~.]|lib)|(?:\A|/)[a-z_.-]{3,}(?:/|\Z)')
+#: What no path is, unless none of its parts is random: /usr/include/c++/13/README
+_BASE64_RE = re.compile(r'(?=.{24})(?=.*[+=])(?=.*\d)(?=.*[a-z])(?=.*[A-Z])[A-Za-z\d+/]+={0,2}\Z')
+#: h1l19f.rkz81snjwofmhlla: what a node joins a cluster of kubeadm with
+_KUBEADM_RE = re.compile(r'(?=\d*[a-z])(?=(?:[a-z.]*\d+){3})[a-z\d]{6}\.(?=[a-z]*\d)(?=\d*[a-z])[a-z\d]{16}\Z')
+_GROUPS_RE = re.compile(r'[A-Za-z\d]{4}(?:-[A-Za-z\d]{4}){3,}\Z|[A-Za-z\d]{5}(?:-[A-Za-z\d]{5}){3,}\Z')
+_BOTH_RE = re.compile(r'\d[A-Za-z]|[A-Za-z]\d')
+_TURNS_RE = re.compile(r'\d[A-Za-z]+\d|[A-Za-z]\d+[A-Za-z]')
+#: 7411_02_demo_15_6_key1: an activation key begins with the number of its organisation, not with a year or an address
+_ACTIVATION_RE = re.compile(r'(?!(?:19|20)\d\d|(?:\d{1,3}[_-]){3}\d)\d{3,}[_-][\w-]*\Z')
+_HEX_RE = re.compile(r'[\dA-Fa-f-]{12,}\Z', re.ASCII)
+_KIND_RE = re.compile(r'[A-Z]?[a-z]+|[A-Z]+|\d+|[^A-Za-z\d]')
+_WORD_RE = re.compile(r'(?=.*[aeiouyAEIOUY])[A-Za-z]{3,}\Z')
+
+
+def _is_mixed(run):
+    """True when letters, capitals, digits and signs take turns in run more often than in a name."""
+    kinds = _KIND_RE.findall(run)
+    words = sum(len(k) for k in kinds if _WORD_RE.match(k))
+    return (sum(k.isdigit() for k in kinds) > 3 or len(run) > 15 and 2.6 * len(kinds) >= len(run)
+            or len(kinds) > 4 and 3 * words <= len(run))
+
+
+def _in_groups(value):
+    """True for VK7JG-NPHT2-C97JM-9MPG4-3V66T, but not for eth0-eth1-eth2-eth3 or 100g-200g-400g-800g."""
+    groups = value.split('-')
+    return (_GROUPS_RE.match(value) is not None and len({g[:2] for g in groups}) == len(groups)
+            and 2 * sum(_BOTH_RE.search(g) is not None for g in groups) > len(groups) and any(map(_TURNS_RE.search, groups)))
+
+
+def _is_path(value):
+    return _PATH_LIKE_RE.search(value) is not None and not (
+        _BASE64_RE.match(value) and any(_is_mixed(part) for part in re.findall(r'[^/=]{8,}', value)))
+
+
+def any_case(value):
+    """True for a GUID or a long key in hex digits: in the other case it is the same one."""
+    return _HEX_RE.match(value) is not None
+
+
+def looks_random(value):
+    """True for a secret so long and random that it is one wherever it stands. In doubt it is a name."""
+    value = FAKE_RE.sub('', value)
+    if (len(value) < 12 or not _RANDOM_RE.match(value.replace('/', '+')) or not stands_out(value) or is_no_token(value)
+            or _FILE_RE.match(value)):
+        return False
+    if _KUBEADM_RE.match(value):
+        return True
+    if _NAMED_SO_RE.search(value) or _is_path(value):
+        return False
+    runs = [run for run in re.findall(r'[^_.:,@=-]{8,}', value) if _is_mixed(run)]
+    return (_UUID_RE.match(value) is not None or _in_groups(value) or 2 * sum(map(len, runs)) >= len(value)
+            or _ACTIVATION_RE.match(value) is not None and len(re.findall(r'\d[A-Za-z]*(?![A-Za-z\d])', value)) > 3)
 
 
 def _not_a_secret(word, value, sep, alone=False):

@@ -16,6 +16,7 @@ import time
 import zlib
 from supportutils_scrub import fastsub, listings
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
+from supportutils_scrub.password_scrubber import any_case
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 
 
@@ -774,6 +775,9 @@ class ScrubError(Exception):
 
 
 class FileProcessor:
+    _header = _SCRUB_INFO_HEADER
+    _whole = 8      # segments of a plain file that are read in one piece
+
     def __init__(self, config, scrubbers, profile=False, learn_only=False, decompress=False):
         self.config = config
         self.scrubbers = list(scrubbers)
@@ -880,7 +884,7 @@ class FileProcessor:
 
     def _process_plain(self, file_path, base_name, logger, dry_run):
         # in one piece while memory allows it: a listing cut in two loses its heading
-        if os.path.getsize(file_path) > 8 * _SEG_BYTES:
+        if os.path.getsize(file_path) > self._whole * _SEG_BYTES:
             outcome = self._scrub_compressed_stream(file_path, base_name, '', open, logger, dry_run, logger.error)
             if outcome == 'damaged':
                 logger.error(f"{base_name}: could not be read to its end - left as it "
@@ -900,7 +904,7 @@ class FileProcessor:
             try:
                 with open(tmp, mode="w", encoding="utf-8", errors="surrogateescape",
                           newline="") as out_f:
-                    out_f.write(_SCRUB_INFO_HEADER + scrubbed_text)
+                    out_f.write(self._header + scrubbed_text)
                 shutil.copymode(file_path, tmp)
                 os.replace(tmp, file_path)
             finally:
@@ -1068,7 +1072,7 @@ class FileProcessor:
                         out_fh, _ = open_compressed_out(tmp, ext, opener)
                         write = out_fh.write
                     if not to_plain:
-                        header = _SCRUB_INFO_HEADER.encode('utf-8')
+                        header = self._header.encode('utf-8')
                         write(header)
                         wrote += len(header)
 
@@ -1104,7 +1108,7 @@ class FileProcessor:
                 # when something was scrubbed, as in the whole-text path.
                 with open(tmp, 'rb') as src, open(plain_path, 'wb') as dst:
                     if changed:
-                        dst.write(_SCRUB_INFO_HEADER.encode('utf-8'))
+                        dst.write(self._header.encode('utf-8'))
                     shutil.copyfileobj(src, dst)
                 os.remove(tmp)
                 os.remove(file_path)
@@ -1198,7 +1202,7 @@ class FileProcessor:
         # overwritten by the decompressed copy; keep such files
         # compressed instead.
         if writes_plain(self.decompress, base_name) and not os.path.exists(plain_path):
-            header = _SCRUB_INFO_HEADER if scrubbed_text != original_text else ""
+            header = self._header if scrubbed_text != original_text else ""
             with open(plain_path, mode="w", encoding="utf-8",
                       errors="surrogateescape", newline="") as out_f:
                 out_f.write(header + scrubbed_text)
@@ -1210,7 +1214,7 @@ class FileProcessor:
             # a tail no consumer can read and no scrubber has checked.
             changed = scrubbed_text != original_text or truncated
             return write_compressed_text(file_path, ext, opener,
-                                         (_SCRUB_INFO_HEADER if changed else '')
+                                         (self._header if changed else '')
                                          + scrubbed_text, logger, base_name)
         return True
 
@@ -1325,3 +1329,44 @@ class FileProcessor:
 
     def process_text(self, text, logger, verbose_flag):
         return self._scrub_content(text, "stdin", logger)
+
+
+class SecretProcessor(FileProcessor):
+    """Replaces the secrets a run knows by now in what it has scrubbed, where no name
+    stands in front of them. secrets: {value: (the scrubber that knows it, its pseudonym)}"""
+
+    _whole = 1      # it needs no heading
+
+    def __init__(self, config, secrets):
+        super().__init__(config, ())
+        self._secrets = secrets
+        self._any_case = {fastsub.key(value): secrets[value] for value in sorted(secrets) if any_case(value)}
+        self._list = fastsub.WordList([fastsub.key(value) for value in secrets], fastsub.ALNUM)
+
+    def process_file(self, file_path, logger, verbose_flag=False, dry_run=False):
+        comp = single_file_compression(os.path.basename(file_path))
+        opener = comp[1] if comp and compression_magic_ok(file_path, comp[0]) else open
+        header = FileProcessor._header.encode()
+        try:
+            with opener(file_path, 'rb') as f:
+                self._header = '' if f.read(len(header)) == header else FileProcessor._header
+        except Exception as e:
+            logger.error(f"Error processing file {file_path}: {e}")
+            return False
+        return super().process_file(file_path, logger, verbose_flag, dry_run)
+
+    def _scrub_content(self, text, basename, logger):
+        try:
+            return self._scrub_audit_hex(self._run_chain(text, basename, logger), basename, logger)
+        finally:
+            fastsub.forget()
+
+    def _run_chain(self, text, basename, logger):
+        def swap(word, found):
+            known = self._secrets.get(found) or self._any_case.get(word)
+            if not known:       # in another case it is another value
+                return found
+            name, fake = known
+            self.hits.add(name)
+            return fake
+        return self._list.sub(swap, text)
