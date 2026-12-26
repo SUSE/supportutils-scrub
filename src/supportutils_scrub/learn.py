@@ -20,7 +20,7 @@ from supportutils_scrub.mac_scrubber import macs_in
 from supportutils_scrub.password_scrubber import _word_lists
 from supportutils_scrub.scrubber import FAKE_RE, PSEUDONYM_RE, bare_lines, is_pseudonym
 from supportutils_scrub.serial_scrubber import serial_numbers
-from supportutils_scrub.sid_scrubber import FAKE_SID_RE, sids_in
+from supportutils_scrub.sid_scrubber import FAKE_SID_RE, sids_in, systems_in
 from supportutils_scrub.username_scrubber import _LOGIN_LINES, DOMAIN_RE, LOGIN_LOGS, UsernameScrubber, _logins, is_full_name
 
 # Named by the software itself in every capture: the home pages in the unit
@@ -732,6 +732,7 @@ class Names:
         self.macs = set()
         self.serials = {}
         self.sids = {}
+        self.systems = set()        # of the sids, those that are nothing else
         self.agents = set()         # the SIDs of the SAP Diagnostics Agent
         self.accounts = {}          # the numbers of cloud accounts
         for base, text in texts:
@@ -756,6 +757,7 @@ class Names:
         self.macs |= other.macs
         self.serials.update(other.serials)
         self.sids.update(other.sids)
+        self.systems |= other.systems
         self.agents |= other.agents
         self.accounts.update(other.accounts)
         for host, n in other.stamped.items():
@@ -860,6 +862,7 @@ class Names:
             self.stamped = stamped
             return self.read(base, whole, False)
         self.sids.update(dict.fromkeys(sids))
+        self.systems |= systems_in(text, sids)
         self.agents.update(agents)
         self.accounts.update(accounts_in(whole if listing else text))
 

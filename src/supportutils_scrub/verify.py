@@ -1793,7 +1793,13 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         if config is not None and not getattr(config, name, True):
             off_keys.update(keys)
             off_labels.update(labels)
+    sids = mappings.get('sid') or {}
+    kept = set() if 'sid' not in off_keys else set((mappings.get('state') or {}).get('kept_sids') or ())
+    admins = {sid.lower() + 'adm' for sid in (*sids, *kept)}
     mappings = {k: v for k, v in mappings.items() if k not in off_keys}
+    if kept:        # curl -u qx4adm:... is no reason to look for it everywhere
+        for key in ('auth', 'password'):
+            mappings[key] = {v: fake for v, fake in (mappings.get(key) or {}).items() if v.lower() not in admins}
 
     many = isinstance(folder_path, (list, tuple))
     roots = list(folder_path) if many else [folder_path]
@@ -1846,10 +1852,9 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         # the names that are looked for as such, or kept on purpose
         'known': preserved_hostnames(config) | {
             str(name).lower() for key in ('hostname', 'domain', 'user', 'keyword', 'ldap_dn')
-            for name in mappings.get(key) or ()} | {sid.lower() + 'adm' for sid in mappings.get('sid') or ()}
-        | set((mappings.get('state') or {}).get('sap_admins') or ())
+            for name in mappings.get(key) or ()} | admins
         # as they are written: a host may be called ha1
-        | {fake for sid, fake in (mappings.get('sid') or {}).items() if fake != sid},
+        | kept | {sid.lower() for sid in kept} | {fake for sid, fake in sids.items() if fake != sid},
         'own': (mappings.get('state') or {}).get('own_domains') or (),
         # sorted: the order findings on one line come out in
         'identity_lower': {t: fastsub.key(t) for t in sorted(identity_tokens)},

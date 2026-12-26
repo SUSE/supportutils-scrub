@@ -43,7 +43,8 @@ if [ "$RPM" = 1 ]; then
     TOOL=supportutils-scrub
 fi
 
-# --- a made-up capture: every value below must be gone from the output ------
+# --- a made-up capture: every value below must be gone from the output, the SID
+# only when it is switched on ------------------------------------------------
 C="$WORK/scc_node1_260101_1200"; mkdir -p "$C"
 cat > "$C/basic-environment.txt" <<'EOT'
 #==[ Command ]======================================#
@@ -73,8 +74,9 @@ cat > "$C/messages.txt" <<'EOT'
 2026-01-01T12:00:00.123456+01:00 node1 sshd[1]: Accepted publickey for ciuser from 203.0.113.99 port 22
 2026-01-01T12:00:01.123456+01:00 node1 app[2]: mail to ciuser@example-ci.com password=Secret123x
 2026-01-01T12:00:02.123456+01:00 node1 pacemaker: rsc_SAPHana_CI9_HDB00 on node2 /usr/sap/CI9/HDB00
+2026-01-01T12:00:03.123456+01:00 node1 sshd[1]: Accepted publickey for ci9adm from 203.0.113.99 port 22
 EOT
-# a SID is learned from the SAP and cluster files and then replaced everywhere
+# a SID is learned from the SAP and cluster files; switched on it is replaced everywhere
 cat > "$C/ha.txt" <<'EOT'
 #==[ Command ]======================================#
 # /usr/sbin/crm configure show
@@ -111,8 +113,9 @@ TCP CB007163 D431 CB00710A 0050 CB00710B 0050 ESTABLISHED     899
 EOT
 printf 'Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\neth0\t007100CB\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n' >> "$C/proc.txt"
 tar cJf "$WORK/scc_node1_260101_1200.txz" -C "$WORK" scc_node1_260101_1200
-SECRETS='node1|node2|example-ci|203\.0\.113\.|52:54:00:ab:cd:ef|2001:db8:77|ciuser|Secret123x|CI9'
+SECRETS='node1|node2|example-ci|203\.0\.113\.|52:54:00:ab:cd:ef|2001:db8:77|ciuser|Secret123x'
 SECRETS="$SECRETS|0A7100CB|637100CB|007100CB|B80D0120000077|20010db80077|CB00710A|CB00710B|CB007163"
+sed 's/^obfuscate_sap_sid = no$/obfuscate_sap_sid = yes/' config/supportutils-scrub.conf > "$WORK/sid.conf"
 
 run_scrub() {   # <label> <args...>: scrub the archive in a fresh folder, then look for leftovers
     label=$1; shift
@@ -124,6 +127,10 @@ run_scrub() {   # <label> <args...>: scrub the archive in a fresh folder, then l
            -exec sh -c 'for p; do if [ -d "$p" ]; then grep -rlE "$0" "$p"; else tar xJf "$p" -O 2>/dev/null | grep -cE "$0" | grep -v "^0$"; fi; done' "$SECRETS" {} + | wc -l)
     [ "$left" = 0 ] && say "scrub ($label): nothing left" || bad "scrub ($label): $left file(s) still hold a value"
 }
+run_scrub default --unpacked
+grep -rq '/usr/sap/CI9/HDB00' "$WORK/run_default" --include=messages.txt && grep -rq 'for ci9adm from' "$WORK/run_default" --include=messages.txt \
+    && say "the SID and its account stay by default" || bad "the SID or its account was replaced by default"
+SECRETS="$SECRETS|CI9|ci9adm"; TOOL="$TOOL --config $WORK/sid.conf"
 run_scrub archive
 run_scrub unpacked --unpacked
 run_scrub jobs --unpacked --jobs 4

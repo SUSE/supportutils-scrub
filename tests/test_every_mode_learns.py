@@ -3,6 +3,7 @@ folder, one file, standard input or a preload."""
 
 import gzip
 import io
+import json
 import lzma
 import os
 import re
@@ -287,17 +288,59 @@ def test_an_administrator_whose_system_id_is_reserved_is_a_login(tmp_path, switc
 
 
 def test_verify_knows_the_administrator_that_stays(tmp_path):
-    """Another account that is put back is still reported."""
+    """And its system ID, also where the login stands in a command or a URL.
+    Another account that is put back is still reported."""
     args = _args([tree(tmp_path / "case7", {
         "pam.txt": "# /etc/passwd\nqx4adm:x:1001:79:SAP admin:/home/qx4adm:/bin/sh\njdoesmith:x:1002:100::/home/jdoesmith:/bin/sh\n",
-        "x.txt": "Accepted publickey for qx4adm from 192.0.2.7 port 22 ssh2\n/usr/sap/QX4/D00\n"})], tmp_path)
+        "x.txt": "Accepted publickey for qx4adm from 192.0.2.7 port 22 ssh2\n/usr/sap/QX4/D00\nsu - QX4\nQX4:30015 up\nServer 'QX4', Line 9: up\n<lrm_rsc_op operation_key=\"qx4_Database_monitor_0\" operation=\"monitor\"/>\n"
+                 "curl -u qx4adm:Geheim77x https://repo.example.com/ https://qx4adm:Geheim78x@repo.example.com/\n"})], tmp_path)
     folder.run_folder_mode(args, _Logger())
     out, maps = tmp_path / "case7_scrubbed", _saved_mapping(tmp_path)
     assert "\nqx4adm:x:1001:79:SAP admin:/home/qx4adm:" in (out / "pam.txt").read_text()
-    assert verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1) == []
+    assert "Geheim" not in (out / "x.txt").read_text()
+    check = partial(verify_scrubbed_folder, str(out), maps, jobs=1)
+    assert check(config=ScrubConfig()) == []
+    assert {f["value"] for f in check(config=ScrubConfig(obfuscate_sap_sid=True))} >= {"QX4", "qx4adm"}
     with open(str(out / "x.txt"), "a") as f:
         f.write("Accepted publickey for kbrandt from 198.16.0.7 port 22 ssh2\n")
-    assert [f["value"] for f in verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)] == ["kbrandt"]
+    assert [f["value"] for f in check(config=ScrubConfig())] == ["kbrandt"]
+
+
+LOGIN = "Accepted publickey for qx4adm from 192.0.2.7 port 22 ssh2\n"
+
+
+def test_the_administrator_has_one_name_in_the_runs_of_a_mapping(tmp_path):
+    first, second = (tree(tmp_path / name, {"x.txt": text}) for name, text in (("a", LOGIN + "/usr/sap/QX4/D00\n"), ("b", LOGIN)))
+    folder.run_folder_mode(_args([first], tmp_path), _Logger())
+    folder.run_folder_mode(_args([second], tmp_path, mappings=_mappings_file(tmp_path, _saved_mapping(tmp_path))), _Logger())
+    assert "for qx4adm from" in (tmp_path / "b_scrubbed" / "x.txt").read_text()
+
+
+@pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("known", [{}, {"user": {"qx4adm": "user7"}}])
+def test_a_preload_keeps_the_administrator_in_any_order(tmp_path, order, known):
+    """Unless an earlier run has replaced it."""
+    texts = {"a": LOGIN + "/usr/sap/QX4/D00\n", "b": LOGIN + LOGIN.replace("qx4adm", "jdoesmith")}
+    preload.run_preload_mode(_args([tree(tmp_path / name, {"x.txt": texts[name]}) for name in order], tmp_path,
+                                   mappings=_mappings_file(tmp_path, known), preload=True), _Logger())
+    with open(str(tmp_path / "in_mappings.json")) as f:
+        learned = json.load(f)
+    assert learned["state"]["kept_sids"] == ["QX4"]
+    assert learned["user"].pop("jdoesmith") and learned["user"] == known.get("user", {})
+
+
+def test_a_system_id_that_stays_is_no_host_and_no_login(tmp_path, monkeypatch):
+    """Not for a line that has it where one can stand."""
+    text = "/usr/sap/QX4/D00\nServer 'QX4', Line 9: up\n{\"--host\": \"QX4\"}\nAccepted password for QX4 from 198.16.0.7 port 22 ssh2\n"
+    assert in_mode("folder", tmp_path, monkeypatch, "x.txt", text).endswith(text)
+
+
+@pytest.mark.parametrize("line, stays", [
+    ("dm-3 alias KIM_D01 size=10G", False), ("LUN KIM_G01", False), ("KIM_J00 KIM_W02", False),
+    ("KIM_HDB00", True), ("/usr/sap/KIM/D01", True), ("SAPKIM_00.service", True), ("KIM_D01 rsc_SAP_KIM_ERS10", True)])
+def test_a_login_stays_only_beside_what_nothing_but_sap_has(tmp_path, monkeypatch, line, stays):
+    out = in_mode("file", tmp_path, monkeypatch, "x.log", "Accepted password for kimadm from 192.0.2.7 port 22 ssh2\n" + line + "\n")
+    assert ("for kimadm from" in out) == stays and out.endswith(line + "\n")
 
 
 @pytest.mark.parametrize("mode", ["file", "folder", "stdin"])

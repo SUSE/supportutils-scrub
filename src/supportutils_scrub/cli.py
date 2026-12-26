@@ -138,7 +138,7 @@ def parse_args():
              "A name first seen later is replaced from the line on that shows it for certain; "
              "declare known ones with --hostname/--domain/--username.")
     parser.add_argument("--preload", action="store_true",
-        help="Learn names (hostnames, domains, users, serials, SIDs) from EVERY "
+        help="Learn names (hostnames, domains, users, serials, SIDs when they are switched on) from EVERY "
              "input, write the mapping (in place with --mappings), and scrub "
              "nothing. Run it over all captures of a case first, so each "
              "per-capture scrub starts with the complete name set.")

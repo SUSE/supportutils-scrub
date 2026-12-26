@@ -351,7 +351,8 @@ def extract_hostnames(report_files, additional_hostnames, mappings, config=None,
     # files, so without this they are never learned and survive into the
     # scrubbed output.
     found = found or Names(_text_segments(report_files))
-    all_hostnames.extend(found.hosts)
+    kept = kept_sids(found, mappings, config)
+    all_hostnames.extend(h for h in found.hosts if h not in kept)
     all_hostnames.extend(sorted(HostnameScrubber.syslog_hosts_from_counts(found.stamped)))
     found.own_domains(all_hostnames)
     all_hostnames.extend(additional_hostnames)
@@ -477,8 +478,17 @@ def _package_words(report_files, suse=False):
     return words
 
 
-def sap_admins(found, mappings):
-    return {sid.lower() + 'adm' for sid in (*found.sids, *found.agents, *(mappings.get('sid') or ())) if _valid(sid)}
+def kept_sids(found, mappings, config):
+    """The SAP systems that keep their names, in this run and in those before it."""
+    if config is None or getattr(config, 'obfuscate_sap_sid', False):
+        return set()
+    return {*filter(_valid, (*found.systems, *found.agents)), *((mappings.get('state') or {}).get('kept_sids') or ())}
+
+
+def without_admins(users, sids):
+    """The users that are not the account of one of these SAP systems."""
+    admins = {sid.lower() + 'adm' for sid in sids}
+    return [u for u in users if UsernameScrubber.account(u.rsplit('/', 1)[-1]).lower() not in admins]
 
 
 def extract_usernames(report_files, additional_usernames, mappings, found=None, config=None):
@@ -519,8 +529,10 @@ def extract_usernames(report_files, additional_usernames, mappings, found=None, 
         words = _package_words(report_files)
         all_usernames.extend(n for n in found.samba if '\\' in n or not ordinary(n))
     # prdadm goes with PRD: the SID scrubber's, or it stays like the SID
-    sids = sap_admins(found, mappings)
-    all_usernames = [u for u in all_usernames if UsernameScrubber.account(u.rsplit('/', 1)[-1]).lower() not in sids]
+    sids = kept = kept_sids(found, mappings, config)
+    if config is None or getattr(config, 'obfuscate_sap_sid', False):
+        sids = filter(_valid, (*found.sids, *found.agents, *(mappings.get('sid') or ())))
+    all_usernames = [u for u in without_admins(all_usernames, sids) if u not in kept]
     all_usernames.extend(additional_usernames)
     if found.taken:
         # an address is learned without its domain from a home directory
@@ -686,6 +698,7 @@ def _learn_paths(found, files, roots):
     whole = Names([('', '\n'.join(sorted(folders | {f for f in files if os.path.basename(f)[0] == '.'})))])
     found.users += whole.users
     found.sids.update(whole.sids)
+    found.systems |= whole.systems
     found.agents |= whole.agents
     found.samba += Names([('', '\n'.join(sorted(f[max(f.find('/var/'), f.find('/run/'), 0):] for f in files)))]).samba
     hosts, parts = {h.lower() for h in found.hosts}, {part for path in folders | files for part in path.split('/')}
@@ -753,8 +766,9 @@ def learn_names(report_files, args, mappings, config=None, roots=(), found=None)
     # verify looks for mueller when mueller@corp.example.com was replaced
     state = mappings.get('state') or {}
     mappings['state'] = dict(state, own_domains=sorted(found.own.union(state.get('own_domains') or ())))
-    if not getattr(config, 'obfuscate_sap_sid', False):
-        mappings['state']['sap_admins'] = sorted(sap_admins(found, mappings).union(state.get('sap_admins') or ()))
+    kept = kept_sids(found, mappings, config)
+    if kept:
+        mappings['state']['kept_sids'] = sorted(kept)
     return domain_dict, tld_map, username_dict, hostname_dict
 
 

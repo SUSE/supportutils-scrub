@@ -108,6 +108,15 @@ def sids_in(text, base='', loose=True):
     return (), ()
 
 
+# KIM_D01 may be a disk as well; a login must not stay readable for that
+_SYSTEM = [*_SCAN[:-1], re.compile(r'_(?<=\b(' + _SID + r')_)(?:ASCS|ERS|SCS|HDB)\d\d\b')]
+
+
+def systems_in(text, sids):
+    """Those of the sids that text names in a form that only SAP has."""
+    return set(sids).intersection(_discovered(text, _SYSTEM)) if sids else set()
+
+
 FAKE_SID_RE = re.compile(r'HA[1-9]|H\d\d')
 
 

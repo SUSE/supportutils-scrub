@@ -26,7 +26,9 @@ from supportutils_scrub.ip_scrubber import IPScrubber
 from supportutils_scrub.learn import Names
 from supportutils_scrub.mac_scrubber import MACScrubber
 from supportutils_scrub.main import EXIT_ERROR, EXIT_WARNING
-from supportutils_scrub.pipeline import dataset_paths, learn_mappings, load_keywords, read_names
+from supportutils_scrub.pipeline import (
+    dataset_paths, kept_sids, learn_mappings, load_keywords, read_names, without_admins,
+)
 
 
 def _nested_archives(folder, tmp):
@@ -79,6 +81,7 @@ def run_preload_mode(args, logger):
     for kind in ('hostname', 'domain', 'user', 'serial', 'sid'):
         mappings.setdefault(kind, {})
 
+    given = set(mappings['user'])
     unread, found = [], Names()
     for path in args.supportconfig_path:
         try:
@@ -86,6 +89,9 @@ def run_preload_mode(args, logger):
         except Exception as e:
             logger.warning(f"preload: cannot read {path}: {e}")
             unread.append(path)
+    # nor did the first input know the system that only the last one names
+    stay = given.union(without_admins(mappings['user'], kept_sids(found, mappings, config)))
+    mappings['user'] = {u: fake for u, fake in mappings['user'].items() if u in stay}
     # a domain only the last input declares has hosts in the first one
     learn_mappings([], args, mappings, config, found)
     networks = IPScrubber(config, mappings=mappings)
