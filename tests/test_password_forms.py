@@ -435,7 +435,7 @@ def test_the_keys_of_snmp_users():
     ("smbpasswd -a bob '%s'", "&geheim"), ("smbpasswd -a bob %s 2>&1", "geheim"), ("bindpw %s", ">geheim"),
     ("password=%s", r"ab\ncd9"), ('"password": "%s"', r"ab\ncd"),
     ("password=%s", "(abc12X"), ("wifi-sec.psk %s", "(abc12X"), ("cib.psk %s", "geheim"), ("/etc/x.conf: psk %s", "(abc12X"),
-    ("password = %s", "0x1234567890"), ("password: %s", "0x12345678"), ("psk=%s", "0x12345678"), ("lib_token= %s", "0x" + "1a2b3c4d5e" * 2),
+    ("password = %s", "0x1234567890"), ("password: %s", "0x12345678"), ("psk=%s", "0x12345678"), ("lib_token= %s", "0x" + "1a2b3c4d5e" * 2), ("token = %s", "0x0x" + "1a2b3c4d5e" * 2),
     ("psk=%s", "0x" + "1a2b3c4d5e" * 4), ("x --token %s", "123456"), ("token = %s", "0x1a2bgeheim"), ("password=%s", "0x%xgeheim"), ("password=%s", "%d,geheim"), ("password=%s", "%geheim"),
     ("password = %s", "geheim 0x%x"), ("mount -o x,credentials=%s", "geheim"), ("https://example.com/?x=0&amp;password=%s", "geheim"), ("a;credentials=%s", "geheim"),
     ("x password=%s %%d tries", "Sommerwind:"), ("x password=%s 0x%%x", "Sommerwind:"), ('psk = "%s"', "%d Geheim99xQ zz"), ("password: %s", "%i Geheim88"),
@@ -756,7 +756,7 @@ def test_keys_in_a_notation_of_their_own(text):
     # formats, and the addresses they print behind token
     r'drivers/x.c:12 [mod]f =_ "x password = 0x%04x\012"', r'"  lib_token= 0x%x class id=%hd"', r'"Address of the context token:  0x%x \n"', "psk = addr: 0x%04x",
     "password = addr: 0x%04x", 'password="0x%lx"', "x password=0x%x, flags=0x%x", r'"token = %d\n"', "password = %08x", "token: %p", "token 0x%x:0x%x",
-    "lib_token= 0x1a2b3c4d5e class id=1", "Creating, token = 0x12345678", "\tChange Token: 0x12345678", "token=0xffff8881a2b3c4d5, x", "(token: 0x12345678)",
+    "lib_token= 0x1a2b3c4d5e class id=1", "lib_token=0x0x1a2b3c4d5e1 class id=1", "library token = 0x0x1a2b3c4d5e1f, class id = 0x12.", "Creating, token = 0x12345678", "\tChange Token: 0x12345678", "token=0xffff8881a2b3c4d5, x", "(token: 0x12345678)",
     r'drivers/x.c:13 [mod]f =_ "x token = %pK\012"', r'"x token = %pI4:%d\n"', "token = %px", "token = %pM", "token = %pISpc", "token = %*ph", "token = %5.2f",
     "token = %c%c", "token = 0x%x%s", "token = %d%s", "token = [0x%x]", "token = (%x)", "token = 0x%x!", "password = %.*s", "token = %d, id=%d",
     "x psk = addr: 0x%04x", "lib_token= 0x%x class id=%hd", "psk = 0x%x (%s)",

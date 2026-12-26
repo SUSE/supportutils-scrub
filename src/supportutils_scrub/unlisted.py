@@ -49,7 +49,7 @@ _CORP = r'(?:[A-Z][A-Z0-9-]+[+/])?'                          # CORP\jdoe is foun
 # initrd-%c.service of mdmon@initrd-%c.service, a template of systemd. A ':' in it is a bus address's, not scp's.
 _IN_UNIT = (r'(?:[\w.\\${}%-]|:(?=\d|[\da-f]{2}[:.]\d)){1,255}?\.(?:service|socket|target|timer|mount|automount|path|slice|scope'
             r'|device|swap)(?!\w|-\w|\.(?!d/)\w)')
-_NO_UNIT = r'(?<!\bunit=)'                                   # audit writes it without the ending
+_NO_UNIT = r"(?<!\bmsg='unit=)"                                   # audit writes it without the ending
 # Only a name can stand here, but it may be an ordinary word, so a scrub does
 # not learn from these: a person has to say which of them are confidential.
 # The places of the hosts are in learn.py.
@@ -83,7 +83,7 @@ _PLACES = _compiled({
         r'(?m)^[\w.+-]*@[\w.-]+[ \t]+([A-Za-z][\w.-]*)[ \t]*$', r'(?m)^(?!(?:kinit|mailx?|ssh|sftp)[ \t])([A-Za-z][\w.-]*)[ \t]+email_\w+@[\w.-]+(?!\S)',
         r'\bsu(?:\[\d+\])?: \(to ([\w.-]+)\)',
         r'(?:802-1x\.identity:|connection\.permissions:[ \t]+user:)[ \t]*([\w.-]+)',
-        r'(?m)^([^\s:]+):[^\s:]{0,200}:\d{4,}:\d+:[^:\n]*:/',
+        r'(?m)^([^\s:]+):[^\s:]{0,200}:\d{4,}:\d+:[^:\n]*:/(?!\d{1,3}(?!\S))',      # no 3fff:1:2345:6::/64
         # in front of a replaced host (stonith_admin.12@host-1 is a process) or an address
         r'(?<![^/]/)' + START + _NO_UNIT + r'(?![\w.+-]*\.\d+@)([A-Za-z_][\w.+-]*)["\'`]?' + AT + '(?!' + _IN_UNIT + ')'
         r'["\'`]?(?:(?:[\w-]+\.){0,6}(?:host-|hostname_|dom(?:ain_)?)\d+(?![^\W_])|\[?(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|\[[\da-f:]+\])',
@@ -167,7 +167,7 @@ _SECRETS = tuple(map(re.compile, (
     r'(?i:passw(?:or)?[dt]|passphrase|passcode|(?<![a-z])(?:pass|pwd?)(?![a-z]|=/)|secret|credential|community|psk|token(?!" (?:content|value)="))'
     r'(?=[^\n]{0,143}?\d)(?=[^\n]{0,143}?[A-Z])[^\n]{0,80}?(?:(?<=\\)[nrt]|(?<![\w./+=@$%#\\-]))' + _MIXED,
     # but not the option behind /etc/vnc/tls.key
-    r'(?i:key|auth|login|(?<![a-z])pin)["\']?[ \t=:]{1,3}(?!(?<=\.key )-)["\']?(?:0x)?' + _MIXED,
+    r'(?i:key|auth|login|(?<![a-z])pin)["\']?[ \t=:]{1,3}(?!(?<=\.key )-[A-Za-z\d]+ /)["\']?(?:0x)?' + _MIXED,
     r'(?<![\w-])--?(?:[kKwWxXz]|ap|xp|pw)[ \t=]+["\']?' + _MIXED, r'(?<![\w`|-])-(?:hp|[pP])[ \t=]*["\']?' + _MIXED,
     r'(?:<<<|<\([ \t]*echo[ \t])[ \t]*["\']?' + _MIXED,
     r'(?i:passw(?:or)?d|passphrase|secret|psk|community)["\']?[ \t]+["\']?' + _PLAIN)))
@@ -256,9 +256,9 @@ _SAMPLE_CONTACT_RE = re.compile(r'(?:unknown|server room|sysadmin|root|me|right 
 _NOTICE_RE = re.compile(r'(?i)copyright|\(c\)|\bauthor|written by')
 
 # The path that supportconfig and systemctl cat write above a file
-_HEADING_RE = re.compile(r'\n#(?:==\[| (/\S+)(?=\n))')
-_ABOVE_RE = re.compile(r'#==\[|# (?:/\S*/)?systemctl |\Z')
-_PACKAGED_RE = re.compile(r'/(?:usr/)?lib/(?:systemd|(udev/rules\.d))/')
+_HEADING_RE = re.compile(r'\n#(?:==\[| (/[^\n]+)(?=\n))')
+_ABOVE_RE = re.compile(r'#==\[|# (?:/\S*/)?(systemctl) ')
+_PACKAGED_RE = re.compile(r'/(?:usr/)?lib/(?:systemd|(udev/rules\.d))/\S*\Z')
 _AS_SHIPPED_RE = re.compile(r'\n(?:[ \t]*[#;]|User[ \t]*=)([^\n]*)')
 _FONTS_END_RE, _TARGET_RE = re.compile('</fontconfig>'), re.compile(r'\btarget="([^"\n]*)"')
 
@@ -267,9 +267,16 @@ def _of_packages(text):
     """The spans of what a package has written: the rules of udev, the comments and the accounts
     of units below /usr/lib. An administrator's are in /etc, also those of a copy."""
     heads = [*fastsub.giter(_HEADING_RE, text)]
+    listed, ours = False, True          # by systemctl cat, with an empty line between the files; below one of a package
     for m, after in zip(heads, heads[1:] + [None]):
-        packaged = m.group(1) and _PACKAGED_RE.match(m.group(1))
-        if packaged and _ABOVE_RE.match(_line_before(text, m.start())):
+        if not m.group(1):
+            listed = ours = False
+            continue
+        line = _line_before(text, m.start())
+        above, packaged = _ABOVE_RE.match(line), _PACKAGED_RE.match(m.group(1))
+        listed = listed or above is not None and above.group(1) is not None
+        ours = packaged is not None and (above is not None or not line and (listed or ours))
+        if ours:
             end = after.start() if after else len(text)
             if packaged.group(1):
                 yield m.end(), end

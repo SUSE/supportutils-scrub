@@ -439,8 +439,8 @@ _FORMAT_RE = re.compile(
     r'|' + _FORMAT + r'(?:[ \t]+' + _NEXT_FORMAT + r')*)(?:\\(?:[nrt]|0\d\d)?|["\'\s])*\Z')
 #: psk = addr: 0x%x, where the value may end with the label
 _LABELLED_RE = re.compile(_ADDR + _FORMAT + r'(?:[\s"\'\\]|\Z)')
-#: The address of a token, or a number on a board; a key has more digits
-_ADDRESS_RE = re.compile(r'0[xX][0-9a-fA-F]{1,16}[.,;:)\]}]*(?:[\s"\'\\]|\Z)')
+#: The address of a token (some print 0x twice), or a number on a board; a key has more digits
+_ADDRESS_RE = re.compile(r'(?:0[xX]){1,2}[0-9a-fA-F]{1,16}[.,;:)\]}]*(?:[\s"\'\\]|\Z)')
 _NOT_SECRET = frozenset((
     'none null nil yes no y n on off 0 1 all true false bearer basic string required optional expired invalid missing disabled enabled'
     ' unset empty unknown undefined unchanged unauthorized eof always on_create str bytes bool int').split())

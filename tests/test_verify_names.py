@@ -1234,7 +1234,7 @@ def test_the_name_of_a_template_unit_is_no_login(line):
 @pytest.mark.parametrize('line, names', [
     ('ask jdoesmith@db21.', {'jdoesmith', 'db21'}), ('scp x.service jdoesmith@db21:x.service', {'jdoesmith', 'db21'}),
     ('scp x.service jdoesmith@host-1:db.service', {'jdoesmith'}), ('jdoesmith@host-1:/srv/x.service', {'jdoesmith'}),
-    ('jdoesmith@host-1.service-desk', {'jdoesmith'}), ('jdoesmith@host-1 runs x.service', {'jdoesmith'}), ('unit x, jdoesmith@db21 comm', {'jdoesmith', 'db21'}),
+    ('jdoesmith@host-1.service-desk', {'jdoesmith'}), ('jdoesmith@host-1 runs x.service', {'jdoesmith'}), ('unit x, jdoesmith@db21 comm', {'jdoesmith', 'db21'}), ('level=info unit=jdoesmith@db21 msg=login', {'jdoesmith', 'db21'}),
     ('# jdoesmith@db21 did this', {'jdoesmith', 'db21'}), ('ENV{SYSTEMD_WANTS}+="x@%k.service", RUN+="/usr/bin/ssh jdoesmith@db21"', {'jdoesmith', 'db21'})])
 def test_a_login_beside_a_unit_is_one(line, names):
     assert {name for _, name in _found(line + '\n')} == names
@@ -1245,11 +1245,17 @@ def test_the_account_in_a_unit_that_a_package_brings():
     for head in CAT, CONF, '%.0s\n# ' + UNIT + '\n':
         assert _found(head % UNIT + user) == set()
     assert _found('# ' + UNIT + '\n' + user) == set()
+    for first in UNIT, '/etc/systemd/system/x.service':
+        assert _found(CAT % first + '[Unit]\n\n# ' + UNIT + '.d/a.conf\n' + user) == set()
     # in what an administrator adds to it or copies
     jdoe = '[Service]\nUser=jdoesmith\n'
     for text in (CAT % '/etc/systemd/system/x.service' + jdoe, CAT % UNIT + user + '\n# /etc/systemd/system/x.service.d/a.conf\n' + jdoe,
                  CAT % UNIT + user + '# /etc/systemd/system/x.service.d/a.conf\n' + jdoe, CAT % UNIT + user + '\n' + CONF % '/etc/x.conf' + jdoe,
                  CONF % '/etc/systemd/system/x.service' + '# ' + UNIT + '\n' + jdoe, CONF % '/etc/x.service' + '# like\n# ' + UNIT + '\n' + jdoe,
+                 CAT % UNIT + user + '\n# /etc/systemd/system/x.service.d/our settings.conf\n' + jdoe,
+                 # what an administrator writes below an empty line
+                 CONF % '/etc/systemd/system/x.service' + '\n# ' + UNIT + '\n' + jdoe, CONF % '/etc/init.d/boot.local' + '\n# ' + UNIT + '\n' + jdoe,
+                 '# /etc/x.service\n\n# ' + UNIT + '\n' + jdoe, CONF % '/usr/lib/systemd/systemd-x --all' + jdoe,
                  CAT % '/usr/local/lib/systemd/system/x.service' + jdoe, jdoe):
         assert _found(text) == {(USER, 'jdoesmith')}, text
     assert _found(CAT % UNIT + 'ExecStart=/usr/bin/ssh jdoesmith@db21\n') == {(USER, 'jdoesmith'), (HOST, 'db21')}
@@ -1294,7 +1300,7 @@ def test_a_comment_that_a_package_brings(line):
 def test_an_option_behind_a_key_file_is_no_password():
     assert _found('ExecStart=/usr/bin/x11vnc -X509Key /etc/vnc/tls.key -X509Cert /etc/vnc/tls.cert\n') == set()
     assert _found('x11vnc -inetd -sslkey /etc/vnc/tls.key -x509cert /etc/vnc/tls.cert\n') == set()
-    for line in 'db.key Qx7vB2mK9pLd', 'db.key = -Qx7vB2mK9pLd', 'the key -Qx7vB2mK9pLd':
+    for line in 'tool -i id.key -tQx7vB2mK9pLd', 'tool --key /etc/r.key -aQx7vB2mK9pLd ping', 'db.key Qx7vB2mK9pLd', 'db.key = -Qx7vB2mK9pLd', 'the key -Qx7vB2mK9pLd':
         assert [category for category, _ in _found(line + '\n')] == [SECRET], line
 
 
@@ -1321,3 +1327,8 @@ def test_a_text_is_not_read_once_for_each_of_thousands_of_addresses(monkeypatch)
     assert unlisted_names('etc.txt', text, (), (), persons) == {
         (USER, 'jroe0042'): [9001, 1], (USER, 'JROE2999'): [9001, 1]}
     assert len(looked_for) < 300
+
+
+def test_the_route_of_an_ipv6_network_is_no_account():
+    assert _found('3fff:cf0:1234:12::/64 dev eth0 proto kernel\n2001:db8:1234:12::/64\n') == set()
+    assert _found('jdoesmith:x:1000:100::/home/x:/bin/sh\nkarlottab:x:1001:100::/:/bin/sh\n') == {(USER, 'jdoesmith'), (USER, 'karlottab')}
