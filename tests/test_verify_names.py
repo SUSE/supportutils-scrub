@@ -1304,6 +1304,13 @@ def test_an_option_behind_a_key_file_is_no_password():
         assert [category for category, _ in _found(line + '\n')] == [SECRET], line
 
 
+@pytest.mark.parametrize('ours', ['scrubbed_pass_4b210a3bc123', 'SCRUBBED_SECRET_1', 'SCRUBBED_TOKEN_1', 'SCRUBBED_AWS_SECRET_1'])
+def test_our_own_name_does_not_speak_of_a_password(ours):
+    assert _found('Device ID [%s] was connected to [0a1b2c3d-1e2f-41a2-83b4-445566a7788b.Prod]\n' % ours) == set()
+    for line in 'the pass is [Qx7vB2mK9pLd]', '%s, the secret is Qx7vB2mK9pLd' % ours, 'my_aws_secret then Qx7vB2mK9pLd':
+        assert _found(line + '\n') == {(SECRET, 'Qx7vB2mK9pLd')}, line
+
+
 def test_the_name_a_run_gave_to_an_sap_system(tmp_path):
     text = 'su - HA1\n/opt/run --sid HA1 --app --user HA1 --host HA1\n'
     assert _verify(tmp_path, {'a.txt': text}, {'sid': {'S01': 'HA1'}}) == []

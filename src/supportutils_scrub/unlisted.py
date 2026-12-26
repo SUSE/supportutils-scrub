@@ -164,7 +164,8 @@ _CHAR, _END = r'[^\s"\'<>(){}\[\],;|\\`/=%s]', r'(?![^\s"\',;)}\]|<\\`])'
 _MIXED, _PLAIN = (''.join('(?=%s{0,63}?%s)' % (char, kind) for kind in kinds) + '(' + char + '{8,64})' + _END
                   for char, kinds in ((_CHAR % '', (r'\d', '[A-Z]', '[a-z]')), (_CHAR % '-', (r'\d', '[A-Za-z]'))))
 _SECRETS = tuple(map(re.compile, (
-    r'(?i:passw(?:or)?[dt]|passphrase|passcode|(?<![a-z])(?:pass|pwd?)(?![a-z]|=/)|secret|credential|community|psk|token(?!" (?:content|value)="))'
+    r'(?i:(?<!scrubbed_)(?<!scrubbed_aws_)(?:passw(?:or)?[dt]|passphrase|passcode|(?<![a-z])(?:pass|pwd?)(?![a-z]|=/)|secret|credential|community|psk'
+    r'|token(?!" (?:content|value)=")))'
     r'(?=[^\n]{0,143}?\d)(?=[^\n]{0,143}?[A-Z])[^\n]{0,80}?(?:(?<=\\)[nrt]|(?<![\w./+=@$%#\\-]))' + _MIXED,
     # but not the option behind /etc/vnc/tls.key
     r'(?i:key|auth|login|(?<![a-z])pin)["\']?[ \t=:]{1,3}(?!(?<=\.key )-[A-Za-z\d]+ /)["\']?(?:0x)?' + _MIXED,
