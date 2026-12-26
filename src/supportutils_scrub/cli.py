@@ -2,16 +2,23 @@ import sys
 import os
 import json
 import argparse
+import contextlib
+import glob
+import multiprocessing.util
 import shlex
+import signal
+import tempfile
+import threading
+import time
 
 from supportutils_scrub.main import SCRIPT_VERSION, SCRIPT_DATE, EXIT_ERROR
 from supportutils_scrub.config import DEFAULT_CONFIG_PATH
 from supportutils_scrub.config_reader import ConfigReader
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
-from supportutils_scrub.audit import get_encryption_passphrase, load_mappings_file
-from supportutils_scrub.pcap_rewrite import rewrite_pcaps_with_tcprewrite, PcapRewriteError
-from supportutils_scrub.extractor import is_archive_path
+from supportutils_scrub.audit import get_encryption_passphrase, get_secure_tmp_base, load_mappings_file
+from supportutils_scrub.extractor import is_archive_path, remove_unfinished, unfinished
 from supportutils_scrub.pipeline import is_pcap
+from supportutils_scrub.processor import append_scrubbed
 
 
 def print_header(file=None):
@@ -44,10 +51,16 @@ def print_footer(file=None):
     print("=" * 77 + "\n", file=file)
 
 
+class _Parser(argparse.ArgumentParser):
+    def exit(self, status=0, message=None):
+        # argparse's 2 for a wrong option means "the output is valid" here
+        super().exit(status and EXIT_ERROR, message)
+
+
 def parse_args():
     # allow_abbrev=False: a prefix such as --host would otherwise reach the
     # audit log verbatim, since its redaction matches full option names
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         description="Obfuscate SUSE supportconfig archives by masking sensitive data.",
         allow_abbrev=False,
     )
@@ -64,7 +77,8 @@ def parse_args():
     parser.add_argument("--keyword-file", help="File containing keywords to obfuscate")
     parser.add_argument("--keywords", help="Additional keywords to obfuscate")
     parser.add_argument("--rewrite-pcap", action="store_true",
-               help="Rewrite one or more pcap files using mappings (IPv4/IPv6 subnet-aware).")
+               help="Rewrite one or more pcap files using mappings (IPv4 headers only: IPv6 and "
+                    "MAC addresses and the payload stay).")
     parser.add_argument("--pcap-in", nargs="+", metavar="PCAP",
                help="Input pcap(s) to rewrite (requires --rewrite-pcap).")
     parser.add_argument("--pcap-out-dir", default=None, metavar="DIR",
@@ -85,7 +99,8 @@ def parse_args():
     parser.add_argument("--quiet", action="store_true",
         help="Suppress banner and per-file listing. Errors still go to stderr.")
     parser.add_argument("--output-dir", metavar="DIR",
-        help="Directory for scrubbed output archives. Default: same directory as input.")
+        help="Directory for scrubbed archives, files and captures. Default: same directory as "
+             "input, where the output of a folder always goes.")
     parser.add_argument("--report", action="store_true",
         help="Write a JSON coverage/verify report. Path auto-generated next to the mapping file unless --report-file is given.")
     parser.add_argument("--report-file", metavar="FILE", default=None,
@@ -94,32 +109,33 @@ def parse_args():
         help="After scrubbing, re-scan the output for remaining sensitive data. "
              "Checks: mapping values, IP/MAC allowlists, emails, secrets/keys, "
              "LDAP DNs, Kerberos principals, and (in folder mode) system identity "
-             "from the original. Exit 3 if leaks found. Implies --report: every "
-             "finding is in the JSON report (not with --no-mappings or "
-             "encrypted mappings).")
+             "from the original. Exit 3 if leaks are found, 2 if only names or "
+             "passwords the run did not know. Implies --report: every finding is in the JSON "
+             "report (not with --no-mappings or encrypted mappings).")
     parser.add_argument("--verify-output", metavar="PATH", default=None,
         help="Scrub nothing: check an already scrubbed folder or archive, of this "
              "tool or another one, against --mappings (the mapping a run of this "
              "tool saved for the same original). An original folder given as input "
-             "adds the system identity check. Exit 3 if leaks found.")
+             "adds the system identity check. Exits as --verify does.")
     parser.add_argument("--verify-mapping-only", action="store_true",
         help="With --verify-output: only look for the mapping's real values. The "
              "address allowlists and pattern checks expect this tool's own "
              "pseudonyms and would report another tool's.")
-    parser.add_argument("--jobs", "-j", metavar="N", default="1",
+    parser.add_argument("--jobs", "-j", metavar="N",
         help="Scrub files across N worker processes (use 'auto' for all CPUs). "
-             "Default 1 (serial). Parallel mode uses deterministic hash-based "
+             "By default one process scrubs, and up to four search for names and "
+             "verify; 1 does all in one. Parallel mode uses deterministic hash-based "
              "fake values, so obfuscated values differ from serial mode but stay "
              "consistent across the archive.")
     parser.add_argument("--profile", action="store_true",
         help="Measure and print where scrub time is spent (per-scrubber totals, "
              "throughput, and the slowest files). Use to find bottlenecks.")
     parser.add_argument("--stream", action="store_true",
-        help="Streaming stdin mode: buffer the first 500 lines to build entity maps, "
-             "then scrub and flush each subsequent line immediately. "
+        help="Streaming stdin mode: read the first 500 lines, or those of the first 3 seconds, "
+             "to learn the names in them, then scrub and flush the lines as they come. "
              "Use for live pipes such as: journalctl -f | supportutils-scrub --stream. "
-             "Hostnames, domains, users and SIDs first seen after the bootstrap "
-             "window are not learned; declare them with --hostname/--domain/--username.")
+             "A name first seen later is replaced from the line on that shows it for certain; "
+             "declare known ones with --hostname/--domain/--username.")
     parser.add_argument("--preload", action="store_true",
         help="Learn names (hostnames, domains, users, serials, SIDs) from EVERY "
              "input, write the mapping (in place with --mappings), and scrub "
@@ -133,19 +149,98 @@ def parse_args():
     return parser.parse_args()
 
 
+def _on_signals(handler):
+    """Returns the handlers there were."""
+    old = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGXCPU):
+        if signal.getsignal(sig) != signal.SIG_IGN:             # nohup
+            old[sig] = signal.signal(sig, handler)
+    return old
+
+
+def _children():
+    """The pids of the workers. A fork that has only just happened is in the
+    kernel's list alone, and that worker would wait for work for ever."""
+    pids = {child.pid for child in multiprocessing.active_children()}
+    for path in glob.glob('/proc/self/task/*/children'):
+        with contextlib.suppress(OSError), open(path) as f:
+            pids.update(map(int, f.read().split()))
+    return pids
+
+
+def _clean_up_on_signals():
+    owner = os.getpid()
+
+    def stop(signum, frame):
+        # A worker has this handler too, and is terminated when another one
+        # dies: what the run has made is not its to remove.
+        if os.getpid() != owner:
+            os._exit(EXIT_ERROR)
+        workers = _children()
+        if not unfinished and not workers:
+            raise KeyboardInterrupt
+        _on_signals(signal.SIG_IGN)     # a second Ctrl-C must not end this
+        try:
+            for pid in workers:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.write(2, b"\n[!] Interrupted" + b": removing the partial output" * bool(unfinished) + b"\n")
+            remove_unfinished()
+        finally:
+            os._exit(EXIT_ERROR)
+    _on_signals(stop)
+
+    def watch():
+        while os.getppid() == owner:
+            time.sleep(1)
+        os._exit(EXIT_ERROR)
+    # a worker waits for its next task for ever when the run was killed, and
+    # holds the lock on the folder
+    multiprocessing.util.register_after_fork(
+        stop, lambda _: threading.Thread(target=watch, daemon=True).start())
+
+
+def _inputs(paths):
+    """Each input once, whatever it is called: logs and logs/, and . from
+    inside it. A folder's last output (logs*) is made anew from the folder."""
+    once = {}
+    for path in paths:
+        if os.path.basename(path.rstrip('/')) in ('.', '..'):
+            path = os.path.abspath(path)
+        once.setdefault(os.path.realpath(path), path)
+    for path in list(once.values()):
+        out = os.path.realpath(append_scrubbed(path.rstrip('/')))
+        if os.path.isdir(path) and once.get(out, path) != path:
+            print(f"[!] {once.pop(out)} is the output of {path}: skipped", file=sys.stderr)
+    return list(once.values())
+
+
+def _cpus():
+    """How many CPUs this process may use."""
+    return len(os.sched_getaffinity(0))
+
+
 def main():
     env_opts = os.environ.get('SUPPORTUTILS_SCRUB_OPTS', '')
     if env_opts:
         try:
             sys.argv[1:1] = shlex.split(env_opts)
         except ValueError:
-            print('[!] Warning: could not parse SUPPORTUTILS_SCRUB_OPTS', file=sys.stderr)
+            print('[!] Could not parse SUPPORTUTILS_SCRUB_OPTS', file=sys.stderr)
+            sys.exit(EXIT_ERROR)
 
     args = parse_args()
 
+    _clean_up_on_signals()
+    args.supportconfig_path = _inputs(args.supportconfig_path)
+
     if args.report_file:
         args.report = True
-    if str(args.jobs).lower() == 'auto':
+    args.readers = min(4, _cpus()) if args.jobs is None else None
+    if args.jobs is None:
+        args.jobs = 1
+    elif str(args.jobs).lower() == 'auto':
         args.jobs = os.cpu_count() or 1
     else:
         try:
@@ -186,18 +281,21 @@ def main():
 
     if args.config and not os.path.isfile(args.config):
         print(f"[!] Configuration file not found: {args.config}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_ERROR)
     _early_config_reader = ConfigReader(DEFAULT_CONFIG_PATH)
     _early_config = _early_config_reader.read_config(args.config)
     args.secure_tmp       = args.secure_tmp       or _early_config.secure_tmp
     args.encrypt_mappings = args.encrypt_mappings or _early_config.encrypt_mappings
     args._preloaded_config = _early_config
+    if args.secure_tmp:                 # for the files of the workers too
+        tempfile.tempdir = get_secure_tmp_base()
     if args.encrypt_mappings and args.no_mappings:
         print("[!] --encrypt-mappings and --no-mappings are mutually exclusive.", file=sys.stderr)
         sys.exit(1)
 
-    # preload rewrites --mappings in place: an encrypted one stays encrypted
-    if args.preload and args.mappings and args.mappings.endswith('.enc'):
+    # what is written holds all of it: an encrypted one stays encrypted
+    writes_mapping = not (args.no_mappings or args.verify_output or args.rewrite_pcap and not args.supportconfig_path)
+    if writes_mapping and args.mappings and args.mappings.endswith('.enc'):
         args.encrypt_mappings = True
 
     # the screen shows 20 findings; the report has all of them. It holds the
@@ -206,7 +304,7 @@ def main():
     if args.verify and not args.no_mappings and not args.encrypt_mappings:
         args.report = True
 
-    if args.encrypt_mappings and not args.no_mappings:
+    if args.encrypt_mappings and writes_mapping:
         # checked before any scrubbing: finding out after the run would
         # leave only a choice between no mapping and a plaintext one
         try:
@@ -215,7 +313,7 @@ def main():
             print("[!] --encrypt-mappings needs the Python 'cryptography' package.\n"
                   "    Install it (zypper in python3-cryptography, or pip install "
                   "cryptography) or drop the option.", file=sys.stderr)
-            sys.exit(2)
+            sys.exit(EXIT_ERROR)
         try:
             args._enc_passphrase = get_encryption_passphrase()
         except RuntimeError as e:
@@ -234,7 +332,7 @@ def main():
     if getattr(args, 'preload', False):
         if not paths:
             print("[!] --preload needs at least one input", file=sys.stderr)
-            sys.exit(2)
+            sys.exit(EXIT_ERROR)
         from supportutils_scrub.modes.preload import run_preload_mode
         run_preload_mode(args, logger)
         return
@@ -244,20 +342,14 @@ def main():
     if args.rewrite_pcap and not paths:
         if not args.mappings or not args.pcap_in:
             print("[!] For --rewrite-pcap without a supportconfig, provide --mappings and --pcap-in", file=sys.stderr)
-            sys.exit(2)
+            sys.exit(EXIT_ERROR)
         if not getattr(args, 'quiet', False):
             print_header()
         mappings = load_mappings_file(args.mappings)
-        try:
-            rewrite_pcaps_with_tcprewrite(
-                mappings, args.pcap_in, args.pcap_out_dir or '.',
-                tcprewrite=args.tcprewrite_path,
-                print_cmd=args.print_tcprewrite,
-                logger=logger,
-            )
-        except PcapRewriteError as e:
-            print(f"[!] {e}", file=sys.stderr)
-            sys.exit(2)
+        from supportutils_scrub.modes.archive import rewrite_only
+        code = rewrite_only(mappings, args, logger)
+        if code:
+            sys.exit(code)
         print_footer()
         return
 
@@ -275,7 +367,11 @@ def main():
         print("[!] --rewrite-pcap is not supported with stdin, a folder or a single "
               "plain file. Scrub first, then run: --rewrite-pcap --mappings MAP "
               "--pcap-in PCAP...", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_ERROR)
+
+    if args.output_dir and any(os.path.isdir(p) for p in paths):
+        print("[!] --output-dir is not for folders: the output of a folder is written next to it",
+              file=sys.stderr)
 
     if is_stdin:
         from supportutils_scrub.modes.stdin import run_stdin_mode
@@ -305,7 +401,7 @@ def main():
 
     if not paths:
         print("[!] No input specified. Provide a .txz/.tgz archive, folder, plain file, or '-' for stdin.", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(EXIT_ERROR)
 
     from supportutils_scrub.modes.archive import run_archive_mode
     run_archive_mode(paths, args, logger)

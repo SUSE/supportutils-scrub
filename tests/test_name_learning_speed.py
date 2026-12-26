@@ -8,13 +8,20 @@ form it replaced, on text built to hit the edges and on seeded random text.
 
 import random
 import re
+import signal
 
 import pytest
 
 from supportutils_scrub import domain_scrubber as D
 from supportutils_scrub import hostname_scrubber as H
+from supportutils_scrub import username_scrubber as U
 from supportutils_scrub.domain_scrubber import DomainScrubber
-from supportutils_scrub.username_scrubber import UsernameScrubber
+from supportutils_scrub.learn import Names
+from supportutils_scrub.unlisted import unlisted_names
+
+from test_fastsub import takes_linear_time
+from test_username_scrubber import LOGIN_LINES, LOGIN_LOG_LINES
+from test_verify_names import LEFT
 
 
 # --- the plain forms, as they were -----------------------------------------
@@ -54,8 +61,10 @@ def _plain_valid(d, trusted=False):
             return False
         if p.startswith("-") or p.endswith("-"):
             return False
-        if not re.fullmatch(r"[a-zA-Z0-9-]+", p):
+        if not re.fullmatch(r"([^\W_]|-)+" if trusted else r"[a-zA-Z0-9-]+", p):
             return False
+    if parts[-1].isdigit():
+        return False
     if not trusted and parts[-1].lower() not in D._VALID_TLDS:
         return False
     if not trusted and len(parts) == 2 and parts[-1].lower() in D._EXTENSION_TLDS:
@@ -63,30 +72,14 @@ def _plain_valid(d, trusted=False):
     return True
 
 
-_PLAIN_SYSLOG = re.compile(r'^\d{4}-\d{2}-\d{2}T[\d:.+-]+\s+([\w][\w-]*)\b',
-                           re.MULTILINE)
+_USER_RULES = U._LOGIN_LINES + U._LOGIN_LOG_LINES
+_PLAIN_SYSLOG = re.compile('^' + H._SYSLOG_STAMP, re.MULTILINE)
 
 
 def _plain_users(text):
-    lower = text.lower()
-    seen, lines = set(), []
-    for trigger in UsernameScrubber._LOG_TRIGGERS:
-        pos = lower.find(trigger)
-        while pos != -1:
-            start = lower.rfind('\n', 0, pos) + 1
-            if start not in seen:
-                seen.add(start)
-                end = lower.find('\n', pos)
-                lines.append(text[start:end if end != -1 else len(text)])
-            pos = lower.find(trigger, pos + 1)
-    order = []
-    for line in lines:
-        for pat in UsernameScrubber._LOG_PATTERNS:
-            for m in pat.finditer(line):
-                name = m.group(1).rstrip('.')
-                if not UsernameScrubber._is_excluded(name):
-                    order.append(name)
-    return order
+    return {m.group(1) for line in text.split('\n') for needs, rx in _USER_RULES
+            if any(n in line for n in needs) and 'list' not in rx.groupindex
+            for m in rx.finditer(line)}
 
 
 # --- text -------------------------------------------------------------------
@@ -166,6 +159,11 @@ def test_a_window_is_never_cut_inside_a_name(monkeypatch):
     assert DomainScrubber.extract_domains_from_text(text) == _plain_domains(text)
 
 
+def test_a_run_longer_than_a_dns_name_is_no_domain():
+    # each parent of a 30 KB run was a name of its own: minutes, not seconds
+    assert DomainScrubber.extract_domains_from_text('www.example.com.' * 20 + 'org') == []
+
+
 def test_validity_is_the_same_with_the_tld_test_first():
     rnd = random.Random(7)
     labels = ['example', 'com', 'so', 'py', 'la', 'co', 'uk', 'local', 'rz', '', '-a', 'a-', 'a_b',
@@ -212,7 +210,7 @@ def test_syslog_hosts_on_the_edges(text):
 
 
 def test_host_counts_add_up_over_segments():
-    seg = '2026-11-16T07:20:01+01:00 nodeA one\n2026-11-16T07:20:02+01:00 nodeB two\n'
+    seg = '2026-11-16T07:20:01+01:00 nodeA one[1]: x\n2026-11-16T07:20:02+01:00 nodeB kernel: x\n'
     counts = {}
     assert H.HostnameScrubber.extract_hostnames_from_text(seg, syslog_counts=counts) == []
     H.HostnameScrubber.extract_hostnames_from_text(seg + seg, syslog_counts=counts)
@@ -223,35 +221,11 @@ def test_host_counts_add_up_over_segments():
 # --- users ------------------------------------------------------------------
 
 @pytest.mark.parametrize('seed', _SEEDS)
-def test_users_come_out_the_same_and_in_the_same_order(seed, monkeypatch):
+def test_users_equal_the_patterns_on_every_line(seed):
     text = _random_text(seed)
-    order = []
-    real = UsernameScrubber._is_excluded
-
-    def spy(name):
-        excluded = real(name)
-        if not excluded:
-            order.append(name)
-        return excluded
-    monkeypatch.setattr(UsernameScrubber, '_is_excluded', staticmethod(spy))
-    got = UsernameScrubber.extract_usernames_from_text(text)
-    monkeypatch.setattr(UsernameScrubber, '_is_excluded', staticmethod(real))
-    plain = _plain_users(text)
-    assert order == plain                  # the order names reach the set
-    assert sorted(got) == sorted(set(plain))
-
-
-def test_every_pattern_has_its_needs_and_a_match_holds_one():
-    assert len(UsernameScrubber._LOG_NEEDS) == len(UsernameScrubber._LOG_PATTERNS)
-    hit = [0] * len(UsernameScrubber._LOG_PATTERNS)
-    for seed in _SEEDS:
-        for line in _random_text(seed).splitlines():
-            for i, (pat, needs) in enumerate(zip(UsernameScrubber._LOG_PATTERNS,
-                                                 UsernameScrubber._LOG_NEEDS)):
-                for m in pat.finditer(line):
-                    hit[i] += 1
-                    assert needs is None or any(n in m.group(0) for n in needs), (pat.pattern, m.group(0))
-    assert all(hit), hit                   # the text exercised every pattern
+    got = U._logins(text, _USER_RULES)
+    assert set(got) == _plain_users(text)
+    assert got                             # the text does hold logins
 
 
 # --- SAP system IDs ----------------------------------------------------------
@@ -332,3 +306,40 @@ def test_the_agent_scan_finds_the_agent_patterns_matches(seed):
         assert got == want, rx.pattern
     assert S._agents(text) == {m.group(1) for rx in S._AGENT for m in rx.finditer(text)}
     assert 'DAA' in S._agents(text) or 'DAA_SMDA98' not in text
+
+
+# --- lines with many words ---------------------------------------------------
+
+def _late(*_):
+    raise AssertionError('not done after 5 seconds')
+
+
+@pytest.mark.parametrize('line', sorted({line for _, line, _, _ in LEFT} | set((LOGIN_LINES + LOGIN_LOG_LINES).splitlines())))
+def test_a_row_of_many_words_with_another_end(line):
+    """A pattern that can match a word in several ways, inside a repetition,
+    tries them all for a line it does not match in the end: ten times the
+    time for each further word."""
+    words = line.split(' ')
+    text = ''.join(' '.join(words[:i] + [word] * 40 + words[i + 1:]) + ' x !\n' for i, word in enumerate(words) if word)
+    signal.signal(signal.SIGALRM, _late)
+    signal.alarm(5)
+    try:
+        Names([('messages.txt', text)], loose=True)
+        unlisted_names('messages.txt', text, set())
+    finally:
+        signal.alarm(0)
+
+
+@pytest.mark.parametrize('line', ['cache_peer' + '\t' * 40000 + '!', 'pool' + ' ' * 40000 + '!', 'x [' + ':' * 40000, 'uname: Linux x 1.1.' + '1' * 40000,
+                                  'Dec 22 10:00:01 x' + ' ' * 15000 + '!', '\n' * 40000, 'proctitle=' * 9000, 'x=ssh -i ' * 5000,
+                                  'xrdp: x for user ' * 6000 + 'xrdp-' * 9000, 'ouid=1000 OUID="' * 6000, 'ansible-user: Invoked with x name=' * 3000,
+                                  ' a opened file' * 15000, "login query for 'a' port " * 12000, 'pam_unix(a): [' * 6000, 'openvpn-a@' * 8000,
+                                  'ruser=a/' * 12000, 'a x:' + '/users' * 16000, 'ssh ' + '\\' * 40000, '"a:ssh-' * 12000,
+                                  'check.' * 9000 + ' -h ;', '_ldap_' * 9000 + ' -h ;', 'crm -.' * 12000 + ' node online', 'DHCPACK(a;' * 10000,
+                                  'SAPHOSTa' * 9000 + ' , string, a', 'Total Memory: ' * 20000, 'Host clone_state ' * 18000],
+                         ids=['blanks', 'pool', 'colons', 'digits', 'log', 'lines', 'titles', 'options', 'xrdp', 'ouid', 'ansible', 'smbd', 'tacacs',
+                              'pam', 'openvpn', 'ruser', 'homes', 'backslashes', 'keys',
+                              'checks', 'ldap', 'crm', 'dhcp', 'sap', 'memory', 'clones'])
+def test_one_text_many_times_takes_linear_time(line):
+    assert takes_linear_time(lambda text: Names([('messages.txt', text)], loose=True), line)
+    assert takes_linear_time(H.BIND_ZONE_RE.findall, line)

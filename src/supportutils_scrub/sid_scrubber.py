@@ -11,7 +11,7 @@
 # skip SAP's reserved words; then we substitute the discovered SID everywhere it appears.
 import re
 from supportutils_scrub.fastsub import gsub, literals
-from supportutils_scrub.scrubber import Scrubber
+from supportutils_scrub.scrubber import Scrubber, in_pseudonym
 
 _SID = r'[A-Z][A-Z0-9]{2}'
 
@@ -25,14 +25,21 @@ _RESERVED = frozenset({
     'SUM', 'SYS', 'TMP', 'TOP', 'UID', 'USE', 'USR', 'VAR', 'ADM', 'ALT', 'TBD',
 })
 
+# Files that show the systems, by their name or a part of it. In others the
+# last form of _DISCOVERY can be anything (ABC_D00).
+_SAP_FILES = ('basic-environment.txt', 'ha.txt', 'systemd.txt', 'ps.txt', 'fs-diskio.txt',
+              'open-files.txt', 'cib.xml')
+_SAP_NAMES = ('sap', 'crm', 'hana', 'pacemaker')
+
 # Strong, SAP-specific discovery contexts. A 3-char token must appear in one of these
-# to be treated as a real SID (deliberately conservative).
+# to be treated as a real SID (deliberately conservative). SAPCAR_721, SAPJVM_8,
+# SAPGUI_7 and SAPEXE_100 are programs.
 _DISCOVERY = [
     re.compile(r'/usr/sap/(' + _SID + r')(?![A-Za-z0-9])'),
     re.compile(r'/sapmnt/(' + _SID + r')(?![A-Za-z0-9])'),
     re.compile(r'SAPSYSTEMNAME\s*[=:]\s*(' + _SID + r')'),
     re.compile(r'\brsc_[A-Za-z]*SAP[A-Za-z]*_(' + _SID + r')_'),
-    re.compile(r'\bSAP(' + _SID + r')_'),
+    re.compile(r'\bSAP(?!(?:CAR|EXE|GUI|JVM)_)(' + _SID + r')_'),
     re.compile(r'\b(' + _SID + r')_(?:D|ASCS|ERS|SCS|HDB|J|W|G)\d\d\b'),
 ]
 
@@ -49,16 +56,16 @@ _SCAN = [
     _DISCOVERY[1],
     _DISCOVERY[2],
     re.compile(r'rsc_(?<!\wrsc_)[A-Za-z]*SAP[A-Za-z]*_(' + _SID + r')_'),
-    re.compile(r'SAP(?<!\wSAP)(' + _SID + r')_'),
+    re.compile(r'SAP(?<!\wSAP)(?!(?:CAR|EXE|GUI|JVM)_)(' + _SID + r')_'),
     re.compile(r'_(?<=\b(' + _SID + r')_)(?:D|ASCS|ERS|SCS|HDB|J|W|G)\d\d\b'),
 ]
 
 
-def _discovered(text):
+def _discovered(text, scan=_SCAN):
     """The SIDs the _DISCOVERY patterns find in text, without the repeats:
     per pattern in first-seen order, the patterns in their order."""
     found = []
-    for rx in _SCAN:
+    for rx in scan:
         found += dict.fromkeys(rx.findall(text))
     return found
 
@@ -89,6 +96,20 @@ def _agents(text: str) -> set:
     return {sid for rx in _AGENT_SCAN for sid in rx.findall(text)}
 
 
+def sids_in(text, base='', loose=True):
+    """(the SIDs, those of a Diagnostics Agent) in the text of the file base;
+    loose: it came without the files around it."""
+    low = base.lower()
+    if loose or low in _SAP_FILES or any(part in low for part in _SAP_NAMES):
+        return _discovered(text), _agents(text)
+    if 'SAP' in text or '/sapmnt/' in text or '/usr/sap/' in text:
+        return _discovered(text, _SCAN[:-1]), _agents(text)
+    return (), ()
+
+
+FAKE_SID_RE = re.compile(r'HA[1-9]|H\d\d')
+
+
 def _valid(sid: str) -> bool:
     return sid.upper() not in _RESERVED
 
@@ -114,14 +135,17 @@ class SIDScrubber(Scrubber):
         return f'HA{idx + 1}' if idx < 9 else f'H{idx + 1:02d}'
 
     def pre_scan(self, text: str) -> None:
-        for sid in _agents(text):
+        self.take(*sids_in(text))
+
+    def take(self, sids, agents, used=()) -> None:
+        for sid in agents:
             if sid not in self._kept:
                 self.sid_dict[sid] = sid
-        found = [sid.upper() for sid in _discovered(text)]
+        found = [sid.upper() for sid in sids]
         found = [s for s in dict.fromkeys(found) if _valid(s)]
         # a fake is never a real SID nor one already handed out, or two
         # systems would read as one
-        taken = set(self.sid_dict) | set(self.sid_dict.values()) | set(found)
+        taken = set(self.sid_dict).union(self.sid_dict.values(), found, used)
         for sid in found:
             if sid in self.sid_dict:
                 continue
@@ -149,15 +173,22 @@ class SIDScrubber(Scrubber):
             alt = '|'.join(re.escape(s) for s in sorted(sids, key=len, reverse=True))
             rx = re.compile(r'SAP(?P<sap>' + alt + r')(?![A-Za-z0-9])'
                             r'|(?<![A-Za-z0-9])(?:(?P<adm>' + alt.lower() + r')adm'
-                            r'|(?P<sid>' + alt + r'))(?![A-Za-z0-9])')
+                            r'|(?P<sid>' + alt + r'))(?![A-Za-z0-9])'
+                            # hana_prx_roles, lpa_prx_lpt and a database's account
+                            r'|(?:(?<=hana_)|(?<=lpa_)|(?<=(?<![A-Za-z0-9])ora)(?!cle)|(?<=(?<![A-Za-z0-9])db2)'
+                            r'|(?<=(?<![A-Za-z0-9])syb)(?!ase))(?P<low>' + alt.lower() + r')(?![A-Za-z0-9])')
             # a match starts with SAP<SID> or with the SID in either case
             self._compiled[key] = (rx, literals(
                 [s for s in sids] + ['sap' + s for s in sids]))
         rx, first = self._compiled[key]
 
         def _sub(m):
+            if in_pseudonym(m.string, *m.span()):
+                return m.group()
             if m.group('sap'):
                 return 'SAP' + self.sid_dict[m.group('sap')]
+            if m.group('low'):
+                return self.sid_dict[m.group('low').upper()].lower()
             if m.group('adm'):
                 return self.sid_dict[m.group('adm').upper()].lower() + 'adm'
             return self.sid_dict[m.group('sid')]

@@ -28,6 +28,11 @@ class TestScrubConfig:
         cfg = ScrubConfig.from_dict({'default_infer_prefixlen': '16'})
         assert cfg.default_infer_prefixlen == 16
 
+    def test_an_unknown_key_is_named(self, capsys):
+        ScrubConfig.from_dict({'keywords_file': '/x', 'secure_tmp': 'yes'})
+        err = capsys.readouterr().err
+        assert "'keywords_file'" in err and err.count('\n') == 1
+
     def test_unknown_keys_ignored(self):
         cfg = ScrubConfig.from_dict({'unknown_key': 'value'})
         assert not hasattr(cfg, 'unknown_key') or cfg.dataset_dir == '/var/tmp'

@@ -7,6 +7,7 @@ idled; and the chunks of the biggest files (the critical path) were queued
 behind every small-file batch.
 """
 
+import base64
 import logging
 
 from supportutils_scrub import parallel
@@ -86,3 +87,18 @@ def test_big_file_chunks_are_submitted_before_small_batches(
                    if n in ("_scrub_chunk", "_scrub_batch")]
     assert apply_phase, _Inline.submitted
     assert apply_phase[0] == "_scrub_chunk"
+
+
+def test_a_chunk_is_searched_for_addresses_like_a_small_file(tmp_path):
+    """The workers give an address nobody found before a fake of their own,
+    and two of them the same one to different addresses."""
+    log = tmp_path / "trace.log"
+    log.write_text(
+        "begin-base64 644 x.json\n%s\n====\n" % base64.b64encode(b'{"db": "192.0.2.7"}\n').decode()
+        + "<= Recv SSL data, 5 bytes (0x5)\n0000: ....z\n"
+        + "<= Recv data, 90 bytes (0x5a)\n0000: %s203.0.1\n0040: 13.9 ok\n" % ("." * 57)
+        + "type=PROCTITLE msg=audit(1.2:3): proctitle=%s\n" % b"ping\x00198.51.100.8".hex().upper())
+    config = ScrubConfig()
+    small = parallel._discover_batch(([str(log)], config, False))[str(log)]
+    assert [ip for ip, _pfx in small[1]] == ["192.0.2.7", "203.0.113.9", "198.51.100.8"]
+    assert parallel._discover_chunk((str(log), 0, log.stat().st_size, config)) == small

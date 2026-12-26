@@ -17,7 +17,7 @@ A configuration file given with \fB\-\-config\fR must exist; when the default fi
 
 .TP
 .B obfuscate_private_ip
-Determines whether private IP addresses (e.g., 10.x.x.x, 192.168.x.x) should be obfuscated. 
+Determines whether private IP addresses (e.g., 10.x.x.x, 192.168.x.x, and the IPv6 prefixes fc00::/7 and fe80::/10) should be obfuscated. The host part of a link\-local IPv6 address and a MAC address inside any IPv6 address name one machine: they are replaced whatever this option says, as long as \fBobfuscate_ipv6\fR is on. fe80::1 and the like stay.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: no)
@@ -38,7 +38,7 @@ Indicates whether domain names should be obfuscated.
 .PD
 .TP
 .B obfuscate_username
-Specifies whether usernames should be obfuscated.
+Specifies whether usernames should be obfuscated, with the full name, room and phone in the passwd row of an account, the company and contact given to supportconfig, and names that someone only tried to log in with.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
@@ -66,49 +66,50 @@ Specifies whether MAC addresses should be obfuscated.
 .PD
 .TP
 .B obfuscate_serial
-Specifies whether hardware serial numbers and system UUIDs (from dmidecode output) should be obfuscated.
+Specifies whether hardware serial numbers and system UUIDs (from dmidecode output), the serial numbers printed by hwinfo, udevadm, smartctl, nvme, ipmitool, lspci, multipath, the tools of RAID controllers and the kernel log, those of virtual machines and storage targets, the machine ID, and the number of a Windows domain (\fIS\-1\-5\-21\-...\fR) should be obfuscated. An asset tag that may be an ordinary word or number and a serial number like 00000001 are replaced behind their label only, and \fB\-\-verify\fR does not look for them.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_email
-Specifies whether email addresses and Kerberos principals (\fIuser@REALM\fR) should be obfuscated. The author of a module built with the kernel (\fImodinfo\fR, \fBintree: Y\fR) is a published address and is kept either way.
+Specifies whether email addresses and Kerberos principals (\fIuser@REALM\fR) should be obfuscated. The author of a module built with the kernel (\fImodinfo\fR, \fBintree: Y\fR) is a published address and is kept either way, unless the run replaces its domain.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_password
-Specifies whether secrets written as a key and a value, the key naming a secret (\fBpassword=\fR, \fB<password>\fR, \fBbindpw\fR, \fBsecret=\fR, \fBapi_key=\fR, \fBpsk\fR and the like), should be obfuscated. A secret that \fBobfuscate_token\fR or \fBobfuscate_http_auth\fR also recognises is kept only when those are off too.
+Specifies whether secrets written as a key and a value, the key naming a secret (\fBpassword=\fR, \fB<password>\fR, \fBbindpw\fR, \fBsecret=\fR, \fBapi_key=\fR, \fBpsk\fR and the like), or given to a command as an option or argument (\fBmysql \-p\fR\fIsecret\fR), should be obfuscated. A secret that \fBobfuscate_token\fR or \fBobfuscate_http_auth\fR also recognises is kept only when those are off too.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_token
-Specifies whether tokens known by their shape (AWS keys and secrets, JWTs, GCP private keys, \fBBearer\fR and \fBX-Auth-Token\fR values) and SSH key comments should be obfuscated.
+Specifies whether tokens known by their shape (AWS keys and secrets, JWTs, GCP private keys, \fBBearer\fR and \fBX-Auth-Token\fR values, tokens of GitHub, GitLab, npm, PyPI, Docker Hub, Vault, Slack, Google, Dynatrace, Grafana, Stripe, Rancher, RKE2, k3s and others), the numbers of AWS accounts, Azure subscriptions and tenants, the comments and fingerprints of SSH keys, and the body of private keys and certificates should be obfuscated.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_http_auth
-Specifies whether HTTP credentials (\fBAuthorization: Basic\fR and \fBBearer\fR headers, \fIuser:password@\fR in URLs) and SCC registration credentials should be obfuscated.
+Specifies whether HTTP credentials (\fBAuthorization:\fR headers, session cookies, session ids in addresses, \fIuser:password@\fR in URLs, the login of \fBcurl \-u\fR) and SCC registration credentials should be obfuscated.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_ldap
-Specifies whether LDAP distinguished names (\fBcn=\fR, \fBou=\fR) should be obfuscated. Their \fBdc=\fR parts are a domain and follow \fBobfuscate_domain\fR.
+Specifies whether LDAP distinguished names (\fBcn=\fR, \fBou=\fR, \fBo=\fR), also those of certificates, should be obfuscated. Their \fBdc=\fR parts are a domain and follow \fBobfuscate_domain\fR. The names OpenLDAP gives its own configuration (\fBcn=config\fR, \fBcn=schema\fR) stay.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
 .PD
 .TP
 .B obfuscate_sap_sid
-Specifies whether SAP system IDs (SID) should be obfuscated.
+Specifies whether SAP system IDs (SID) should be obfuscated. When they are not,
+the account \fIsid\fRadm is replaced like any other login.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
@@ -128,20 +129,6 @@ Directory where mapping files, audit logs, and reports are written.
 \fBDefault\fR: \fI/var/tmp\fR
 .PD
 .TP
-.B verbose
-Enables or disables verbose output during the obfuscation process. When enabled, more detailed logging information is provided.
-.PD 0
-.IP * 2
-\fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)
-.PD
-.TP
-.B log_level
-Specifies the logging level for the application. This setting determines the amount of detail included in the logs.
-.PD 0
-.IP * 2
-\fBValues\fR: \fInormal\fR or \fIverbose\fR (default: verbose)
-.PD
-.TP
 .B use_key_words_file
 Determines whether a file containing specific keywords should be used for obfuscation. If enabled, keywords found in the specified file will be obfuscated according to the configuration.
 .PD 0
@@ -150,7 +137,7 @@ Determines whether a file containing specific keywords should be used for obfusc
 .PD
 .TP
 .B key_words_file
-Specifies the path to the file containing keywords to be obfuscated. Each keyword should be listed on a separate line.
+Specifies the path to the file containing keywords to be obfuscated. Each keyword should be listed on a separate line. A # followed by a blank starts a comment; #Falke and Summer#2026 are keywords. A file that exists but cannot be read ends the run.
 .PD 0
 .IP * 2
 \fBDefault\fR: \fI/var/lib/supportutils-scrub-keywords.txt\fR
@@ -175,7 +162,7 @@ When set to \fIyes\fR, the obfuscation mapping file is encrypted with a user-sup
 .B /etc/supportutils-scrub/supportutils-scrub.conf
 Default configuration file for \fBsupportutils-scrub\fR.
 .TP
-.B /etc/supportutils-scrub/supportutils-scrub-keywords.txt
+.B /var/lib/supportutils-scrub-keywords.txt
 Default file containing keywords to be obfuscated, if \fBuse_key_words_file\fR is set to \fIyes\fR.
 
 .SH AUTHOR

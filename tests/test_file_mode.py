@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from supportutils_scrub.scrub_config import ScrubConfig
+from supportutils_scrub import pipeline
 from supportutils_scrub import processor as processor_mod
 from supportutils_scrub.modes import file as file_mode
 from supportutils_scrub.processor import _SCRUB_INFO_HEADER, compression_magic_ok
@@ -57,10 +58,9 @@ def test_plain_file(tmp_path):
 
 
 def test_compressed_multi_segment_round_trip(tmp_path, monkeypatch):
-    # _SEG_BYTES is imported by value in modes/file.py, so both bindings are
-    # shrunk to force the multi-segment paths (pre-scan and scrub).
+    # both are shrunk to force the multi-segment paths (pre-scan and scrub)
     monkeypatch.setattr(processor_mod, '_SEG_BYTES', 256)
-    monkeypatch.setattr(file_mode, '_SEG_BYTES', 256)
+    monkeypatch.setattr(pipeline, '_PRESCAN_SEG_BYTES', 256)
 
     lines = "".join(f"198.51.{i % 4}.{(i % 250) + 1} - - \"GET /page/{i}\"\n"
                     for i in range(300))
@@ -85,7 +85,7 @@ def test_syslog_hostname_learned_across_segments(tmp_path, monkeypatch):
     # >=3-occurrences threshold must count across the whole document, or the
     # hostname ships unscrubbed.
     monkeypatch.setattr(processor_mod, '_SEG_BYTES', 256)
-    monkeypatch.setattr(file_mode, '_SEG_BYTES', 256)
+    monkeypatch.setattr(pipeline, '_PRESCAN_SEG_BYTES', 256)
 
     filler = "nothing sensitive on this line of the log at all\n" * 10
     mention = "2026-08-07T12:00:00+02:00 buildhost77 systemd[1]: Started unit\n"

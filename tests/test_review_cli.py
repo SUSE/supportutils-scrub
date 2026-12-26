@@ -52,7 +52,7 @@ def test_section_header_and_bad_line_do_not_drop_later_keys(tmp_path, capsys):
 
 def test_explicit_missing_config_is_an_error(monkeypatch, tmp_path):
     assert _main(monkeypatch, ['--config', str(tmp_path / 'typo.conf'),
-                               str(tmp_path)]) == 2
+                               str(tmp_path)]) == 1
 
 
 def test_option_prefixes_are_rejected(monkeypatch):
@@ -70,7 +70,7 @@ def test_audit_argv_redacts_both_forms():
 
 def test_encrypt_without_cryptography_stops_before_scrubbing(monkeypatch, tmp_path, conf):
     monkeypatch.setitem(sys.modules, 'cryptography', None)
-    assert _main(monkeypatch, conf + ['--encrypt-mappings', str(tmp_path)]) == 2
+    assert _main(monkeypatch, conf + ['--encrypt-mappings', str(tmp_path)]) == 1
 
 
 def _save_args(**kw):
@@ -109,14 +109,15 @@ def test_mapping_is_created_private(tmp_path):
 
 def test_pcap_only_run_with_piped_stdin_rewrites_the_pcap(monkeypatch, tmp_path, conf):
     import io
+    from supportutils_scrub.modes import archive
     m = tmp_path / 'm.json'
     m.write_text('{}')
     calls = []
-    monkeypatch.setattr(cli, 'rewrite_pcaps_with_tcprewrite',
-                        lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(archive, 'rewrite_pcaps_with_tcprewrite',
+                        lambda *a, **k: calls.append(a) or open(k['output'], 'wb').close())
     monkeypatch.setattr(sys, 'stdin', io.StringIO(''))
     monkeypatch.setattr(sys, 'argv', ['supportutils-scrub', *conf, '--rewrite-pcap', '--quiet',
-                                      '--mappings', str(m), '--pcap-in', 'a.pcap'])
+                                      '--mappings', str(m), '--pcap-in', 'a.pcap', '--output-dir', str(tmp_path)])
     monkeypatch.delenv('SUPPORTUTILS_SCRUB_OPTS', raising=False)
     cli.main()
     assert calls and calls[0][1] == ['a.pcap']
@@ -124,7 +125,7 @@ def test_pcap_only_run_with_piped_stdin_rewrites_the_pcap(monkeypatch, tmp_path,
 
 def test_pcap_rewrite_with_a_folder_is_refused(monkeypatch, tmp_path, conf, capsys):
     assert _main(monkeypatch, conf + [str(tmp_path), '--rewrite-pcap',
-                                      '--pcap-in', 'a.pcap']) == 2
+                                      '--pcap-in', 'a.pcap']) == 1
     assert 'not supported' in capsys.readouterr().err
 
 
@@ -257,6 +258,38 @@ def test_preload_keeps_an_encrypted_mapping_encrypted(monkeypatch, tmp_path):
     assert 'peer1' in audit.load_mappings_file(str(enc))['hostname']
 
 
+def test_a_scrub_with_an_encrypted_mapping_encrypts_its_own(monkeypatch, tmp_path, conf):
+    pytest.importorskip('cryptography')
+    import getpass
+    pw = 'example-passphrase'
+    Translator.save_datasets_encrypted(str(tmp_path / 'case.json'), {'user': {'jdoesmith': 'user1'}}, pw)
+    monkeypatch.setattr(getpass, 'getpass', lambda *a: pw)
+    (tmp_path / 'empty.conf').write_text('dataset_dir = %s\n' % (tmp_path / 'ds'))
+    (tmp_path / 'x.log').write_text('nothing\n')
+    monkeypatch.setattr(sys, 'argv', ['x', *conf, '--mappings', str(tmp_path / 'case.json.enc'), str(tmp_path / 'x.log')])
+    monkeypatch.delenv('SUPPORTUTILS_SCRUB_OPTS', raising=False)
+    cli.main()
+    assert [p.suffix for p in (tmp_path / 'ds').glob('*_mappings*')] == ['.enc']
+
+
+@pytest.mark.parametrize('conf_line, mapping', [('', 'case.json.enc'), ('encrypt_mappings = yes\n', 'case.json')])
+def test_a_run_that_writes_no_mapping_asks_for_no_new_passphrase(monkeypatch, tmp_path, conf_line, mapping):
+    pytest.importorskip('cryptography')
+    import getpass
+    from supportutils_scrub.modes import archive
+    asked = []
+    Translator.save_datasets(str(tmp_path / 'case.json'), {})
+    Translator.save_datasets_encrypted(str(tmp_path / 'case.json'), {}, 'example-passphrase')
+    monkeypatch.setattr(getpass, 'getpass', lambda *a: asked.append(a) or 'example-passphrase')
+    monkeypatch.setattr(archive, 'rewrite_pcaps_with_tcprewrite', lambda *a, **k: open(k['output'], 'wb').close())
+    (tmp_path / 'x.conf').write_text('dataset_dir = %s\n' % tmp_path + conf_line)
+    monkeypatch.setattr(sys, 'argv', ['x', '--config', str(tmp_path / 'x.conf'), '--mappings', str(tmp_path / mapping),
+                                      '--rewrite-pcap', '--pcap-in', 'a.pcap', '--output-dir', str(tmp_path)])
+    monkeypatch.delenv('SUPPORTUTILS_SCRUB_OPTS', raising=False)
+    cli.main()
+    assert len(asked) == mapping.endswith('.enc')
+
+
 def test_relative_mapping_path_is_saved(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     Translator.save_datasets('rel.json', {})
@@ -292,3 +325,123 @@ def test_a_positional_pcap_goes_to_archive_mode(monkeypatch, tmp_path, conf, ord
     monkeypatch.setattr(sys, 'stdin', io.StringIO(''))
     assert _main(monkeypatch, conf + paths) == 0
     assert seen == [paths]
+
+
+def _stream(monkeypatch, tmp_path, capsysbinary, *pieces, gap=.2, **opts):
+    """What --stream makes of pieces that arrive one after the other."""
+    import threading
+    import time
+    from supportutils_scrub.modes import stdin as stdin_mode
+    monkeypatch.setattr(stdin_mode, '_STREAM_BOOTSTRAP_SECS', 0.05)
+    w = _feed(monkeypatch, pieces[0], close=False)
+
+    def feed():
+        for piece in pieces[1:]:
+            time.sleep(gap)
+            os.write(w, piece)
+        os.close(w)
+    threading.Thread(target=feed).start()
+    stdin_mode.run_stdin_mode(_stdin_args(tmp_path, stream=True, **opts), _Logger())
+    return capsysbinary.readouterr().out.decode()
+
+
+_SSH = 'Dec 21 14:52:06 dbalpha sshd[7]: Accepted publickey for %s from %s port 22 ssh2\n'
+
+
+def test_a_stream_goes_on_learning(monkeypatch, tmp_path, capsysbinary):
+    lines = [_SSH % who for who in (('aberg', '203.0.113.9'), ('kpetrov', '203.0.113.70'),
+                                    ('aberg', '203.0.113.9'), ('kpetrov', '203.0.113.70'))]
+    mail = 'mail from %s\n'
+    lines[0] += mail % 'one@corp.example.com'
+    lines[1] += mail % 'two@corp.example.com'
+    lines[2] += 'kpetrov left\n' + mail % 'one@corp.example.com'
+    out = _stream(monkeypatch, tmp_path, capsysbinary, *(line.encode() for line in lines)).split('\n')
+    assert out[0] == out[4] and out[2] == out[7] and out[0] != out[2]
+    assert out[5] == 'user2 left' and out[1] == out[6] != out[3]
+    assert not [line for line in out if 'aberg' in line or 'kpetrov' in line or 'corp.example' in line]
+    assert {line.split()[3] for line in out if 'sshd' in line} == {'host-1'}
+    saved = _saved(tmp_path)
+    assert saved['user'] == {'aberg': 'user1', 'kpetrov': 'user2'} and len(saved['ip']) == 2
+
+
+def test_a_stream_learns_a_name_it_has_only_seen_before(monkeypatch, tmp_path, capsysbinary):
+    out = _stream(monkeypatch, tmp_path, capsysbinary, b'lost db.sapnet\n', b'search db.sapnet\n', b'lost db.sapnet\n')
+    assert out.split('\n')[1:3] == ['search dom1.aaa', 'lost dom1.aaa']
+
+
+@pytest.mark.parametrize('pieces', [
+    ['one\nHEAD\n', 'BODY\n' * 3, 'BODY\n' * 3 + 'END\ntwo\n'],
+    ['one\nHEAD\n' + 'BODY\n' * 3 + 'END', '\ntwo\n']])         # server.key without a last newline
+def test_a_stream_keeps_a_key_block_together(monkeypatch, tmp_path, capsysbinary, pieces):
+    key = {'HEAD': '-----BEGIN RSA PRIVATE KEY-----', 'BODY': 'MIIEQx7vB2mK9pLd', 'END': '-----END RSA PRIVATE KEY-----'}
+    for name, line in key.items():
+        pieces = [piece.replace(name, line) for piece in pieces]
+    out = _stream(monkeypatch, tmp_path, capsysbinary, b'up\n', *(piece.encode() for piece in pieces))
+    assert 'MIIE' not in out and out.startswith('up\none\n') and out.endswith('two\n')
+
+
+@pytest.mark.parametrize('left, pieces', [
+    ('525400a1b2c3', ['card 52:54:00:a1:b2:c3 up\n', 'port 525400a1b2c3 seen\n']),
+    ('525400a1b2c3', ['card 52:54:00:a1:b2:c3 is port 525400a1b2c3\n']),
+    ('203_0_113_7', ['peer 203.0.113.7 up\n', 'wrote 203_0_113_7.log\n']),
+    ('203_0_113_7', [_SSH % ('kpetrov', '203.0.113.7'), _SSH % ('aberg', '198.51.100.4'), 'wrote 203_0_113_7.log\n']),
+    ('jdoesmith', ['workgroup = NORDWIND\n', 'opened /home/NORDWIND/jdoesmith/.profile\n', 'quota of jdoesmith exceeded\n']),
+    ('dbnode7', ['lost dbnode7.prod.sapnet\n', 'search prod.sapnet\n', 'lost dbnode7.prod.sapnet\n', 'dbnode7 is back\n']),
+    ('app36', ['search corp.rzx\n', 'lost app36.prod.rzx\n', 'app36 is back\n']),
+    ('Xq00001Zw7k', ['- name: DB_PASSWORD\n', '  value: Xq00001Zw7k\n'])])
+def test_a_stream_remembers_the_pieces_before(monkeypatch, tmp_path, capsysbinary, left, pieces):
+    out = _stream(monkeypatch, tmp_path, capsysbinary, b'up\n', *(piece.encode() for piece in pieces)).split('\n')
+    assert left not in out[-2] and len(out) == len(pieces) + 2
+
+
+@pytest.mark.parametrize('limit, pieces', [
+    (('_KEY_SECS', .05), ['up\n', 'no -----BEGIN x\n', 'a\n', 'b\n', 'c\n']),
+    (('_KEY_LINES', 2), ['up\n', 'no -----BEGIN x\na\n', 'b\n', 'c\n']),
+    (('_KEY_LINES', 9), ['up\n'] + ['no -----BEGIN x\n%d\n' % i for i in range(4)])])
+def test_a_stream_does_not_wait_for_a_key_without_an_end(monkeypatch, tmp_path, capsysbinary, limit, pieces):
+    from supportutils_scrub.modes import stdin as stdin_mode
+    monkeypatch.setattr(stdin_mode, *limit)
+    seen = _emitted(monkeypatch)
+    _stream(monkeypatch, tmp_path, capsysbinary, *(line.encode() for line in ''.join(pieces).splitlines(True)))
+    assert [text for text in seen if text] == pieces
+
+
+def _emitted(monkeypatch):
+    from supportutils_scrub.modes import stdin as stdin_mode
+    seen, emit = [], stdin_mode._emit
+    monkeypatch.setattr(stdin_mode, '_emit', lambda text: seen.append(text) or emit(text))
+    return seen
+
+
+def test_the_first_window_of_a_stream_ends_in_time(monkeypatch, tmp_path, capsysbinary):
+    seen = _emitted(monkeypatch)
+    _stream(monkeypatch, tmp_path, capsysbinary, *[b'up\n'] * 40, gap=.01)
+    assert len([text for text in seen if text]) > 1
+
+
+def test_a_write_that_takes_a_part_loses_nothing(monkeypatch):
+    from supportutils_scrub.modes import stdin as stdin_mode
+    got = []
+    out = SimpleNamespace(write=lambda data: got.append(bytes(data[:3])) or len(got[-1]), flush=lambda: None)
+    with monkeypatch.context() as m:
+        m.setattr(sys, 'stdout', SimpleNamespace(buffer=out))
+        stdin_mode._emit('J\u00fcrg is up\n')
+    assert b''.join(got).decode() == 'J\u00fcrg is up\n'
+
+
+@pytest.mark.parametrize('head', [b'%PDF-1.7\n', b'\x1f\x9d\x90', b'\x1f\x8b\x08', b'\xff\xfeu\0p\0'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_a_binary_file_on_stdin_is_refused(monkeypatch, tmp_path, capsysbinary, head, stream):
+    from supportutils_scrub.modes import stdin as stdin_mode
+    monkeypatch.setattr(stdin_mode, '_STREAM_BOOTSTRAP_SECS', 0.05)
+    _feed(monkeypatch, head + b'jdoesmith\n')
+    with pytest.raises(SystemExit) as e:
+        stdin_mode.run_stdin_mode(_stdin_args(tmp_path, stream=stream), _Logger())
+    assert e.value.code == 1 and capsysbinary.readouterr().out == b''
+
+
+def test_a_stream_warns_once(monkeypatch, tmp_path, capsysbinary, caplog):
+    with caplog.at_level('WARNING'):
+        _stream(monkeypatch, tmp_path, capsysbinary, *([(_SSH % (n, '203.0.113.9')).encode() for n in ('aberg', 'kpetrov')]),
+                username='admin', domain='suse.com', hostname='localhost')
+    assert caplog.text.count('--username') == caplog.text.count('--domain') == caplog.text.count('--hostname') == 1

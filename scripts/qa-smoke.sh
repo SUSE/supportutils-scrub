@@ -16,7 +16,8 @@ echo "work folder: $W"
 # 1. the package is installed whole
 rpm -V supportutils-scrub && ok "rpm -V $(rpm -q supportutils-scrub)" || bad "rpm -V"
 rpm -qd supportutils-scrub | grep -q 'man8/supportutils-scrub.8' && ok "man page listed" || bad "man page"
-test -f /etc/supportutils-scrub/supportutils-scrub.conf && ok "config file" || bad "no /etc/supportutils-scrub/supportutils-scrub.conf"
+CONF=$(rpm -ql supportutils-scrub | grep '/supportutils-scrub\.conf$')      # in /usr/etc from SLES 16 on
+test -f "$CONF" && ok "config file $CONF" || bad "no config file"
 
 # 2. it starts on the system Python (bsc#1269784: 1.5 needed Python 3.7)
 supportutils-scrub -h > help.log 2>&1; rc=$?

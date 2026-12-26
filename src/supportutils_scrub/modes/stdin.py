@@ -1,79 +1,99 @@
+import io
 import os
-import sys
 import re
+import select
+import signal
+import sys
 import json
 import time
 from datetime import datetime
+from types import SimpleNamespace
 
-from supportutils_scrub.main import SCRIPT_VERSION, EXIT_ERROR
-from supportutils_scrub.domain_scrubber import DomainScrubber
-from supportutils_scrub.hostname_scrubber import HostnameScrubber
-from supportutils_scrub.username_scrubber import UsernameScrubber
-from supportutils_scrub.email_scrubber import EmailScrubber
-from supportutils_scrub.auth_scrubber import AuthScrubber
-from supportutils_scrub.password_scrubber import PasswordScrubber
-from supportutils_scrub.cloud_token_scrubber import CloudTokenScrubber
-from supportutils_scrub.ldap_dn_scrubber import LdapDnScrubber
-from supportutils_scrub.serial_scrubber import SerialScrubber
-from supportutils_scrub.sid_scrubber import SIDScrubber
-from supportutils_scrub.processor import FileProcessor, ScrubError
+from supportutils_scrub.cli import _on_signals
+from supportutils_scrub.main import SCRIPT_VERSION, EXIT_ERROR, EXIT_WARNING
+from supportutils_scrub.learn import Names
+from supportutils_scrub.processor import FileProcessor, ScrubError, is_binary_head, plain_text, text_probe
 from supportutils_scrub.pipeline import (
-    warn_private_ip, init_scrubbers,
-    extract_and_map_domains, extract_hostnames, extract_usernames,
-    dataset_paths,
+    warn_private_ip, init_scrubbers, build_chain, chain_mappings, chain_seed,
+    learn_mappings, dataset_paths,
 )
 from supportutils_scrub.audit import (
-    save_mappings, print_enc_note, audit_record, write_audit_log,
+    save_mappings, print_enc_note, audit_record, write_audit_log, own_path,
 )
-
-
-def _build_processor(config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_scrubber,
-                     domain_dict, username_dict, hostname_dict, mappings, logger,
-                     serial_scrubber, sid_scrubber):
-    email_scrubber = EmailScrubber(
-        mappings=mappings,
-        keep_url_passwords=not getattr(config, 'obfuscate_http_auth', True))
-    username_scrubber = UsernameScrubber(username_dict)
-    scrubbers = [
-        ip_scrubber, ipv6_scrubber, mac_scrubber, keyword_scrubber,
-        # Ahead of the email scrubber on purpose: in a URL the userinfo and
-        # host together (user@host) match an email address exactly, so if
-        # email ran first it would swallow both and the login would stop
-        # being distinguishable from the host it authenticates against.
-        AuthScrubber(mappings=mappings,
-                     email_scrubber=email_scrubber if getattr(config, 'obfuscate_email', True) else None,
-                     username_scrubber=username_scrubber),
-        email_scrubber,
-        HostnameScrubber(hostname_dict, config=config), DomainScrubber(domain_dict),
-        LdapDnScrubber(mappings=mappings),
-        username_scrubber,
-        PasswordScrubber(mappings=mappings), CloudTokenScrubber(mappings=mappings),
-        serial_scrubber, sid_scrubber,
-    ]
-    scrubbers = [s for s in scrubbers if s is not None]
-    try:
-        return FileProcessor(config, scrubbers)
-    except Exception as e:
-        logger.error(f"Error initializing FileProcessor: {e}")
-        sys.exit(1)
 
 
 _STREAM_BOOTSTRAP      = 500
 _STREAM_BOOTSTRAP_SECS = 3.0
+_KEY_LINES             = 200        # of a private key
+_KEY_SECS              = 1.0        # between two of them
+_PIECE                 = 1 << 20
+_LEARNED               = ('hostname', 'domain', 'user', 'serial', 'sid')
+_KEY_END_RE            = re.compile(rb'-----END [^\n-]*-----')
 
 
-def _split_lines(buf):
-    parts = buf.split(b'\n')
-    return [p + b'\n' for p in parts[:-1]], parts[-1]
+def _open_key(buf):
+    """Where the line starts that opens a key block without its end, or -1."""
+    begin = buf.rfind(b'-----BEGIN ')
+    if begin < 0 or _KEY_END_RE.search(buf, begin) or buf.count(b'\n', begin) >= _KEY_LINES:
+        return -1
+    start = buf.rfind(b'\n', 0, begin) + 1
+    return begin if b'-----END ' in buf[start:begin] else start
 
 
-def _decode(lines):
-    return b''.join(lines).decode('utf-8', 'surrogateescape')
+def _pieces(fd):
+    """The lines of a stream as they come, in pieces: first what fills the
+    window, then what each read brings. A key block stays in one piece."""
+    # os.read on the fd, never sys.stdin: a buffered readline would pull the
+    # whole burst into Python's buffer and select() on the fd would then see
+    # nothing left to read
+    buf, lines, secs, wait = b'', _STREAM_BOOTSTRAP, _STREAM_BOOTSTRAP_SECS, _STREAM_BOOTSTRAP_SECS
+    while True:
+        chunk = os.read(fd, 65536)
+        until = time.time() + secs
+        while chunk:
+            buf += chunk
+            key = _open_key(buf)
+            if time.time() >= until or buf.count(b'\n') >= lines or len(buf) > _PIECE:
+                if key < 0:
+                    break
+                if key:                 # what stands before a key does not wait for its end
+                    yield buf[:key]
+                    buf, lines, key = buf[key:], 0, 0
+            left = max(0, until - time.time())
+            if not select.select([fd], [], [], _KEY_SECS if key >= 0 else min(left, wait))[0]:
+                break
+            chunk = os.read(fd, 65536)
+        if not chunk:
+            yield buf
+            return
+        cut = buf.rfind(b'\n') + 1
+        end = _KEY_END_RE.search(buf, cut)      # of a key; its newline is still to come
+        if end and b'-----BEGIN ' not in buf[cut:end.start()]:
+            cut = end.end()
+        start = time.time()
+        yield buf[:cut]
+        # what came while a piece was worked on is the next one
+        buf, lines, secs, wait = buf[cut:], float('inf'), time.time() - start, .02
+
+
+def _decode(data):
+    return data.decode('utf-8', 'surrogateescape')
+
+
+def _checked(data):
+    """data, unless it is the UTF-16 text or the binary file that is refused
+    when it is given by name: it would pass as it is."""
+    head = text_probe(io.BytesIO(data).read)
+    if is_binary_head(head):
+        raise ScrubError('binary content, not text')
+    return data
 
 
 def _emit(text):
     out = sys.stdout.buffer
-    out.write(text.encode('utf-8', 'surrogateescape'))
+    data = memoryview(text.encode('utf-8', 'surrogateescape'))
+    while data:         # with PYTHONUNBUFFERED=1 one write may take only a part
+        data = data[out.write(data):]
     out.flush()
 
 
@@ -87,36 +107,40 @@ def _drop_stdout():
         pass
 
 
-def _prepare(args, config, text, mappings, ip_scrubber, mac_scrubber,
-             ipv6_scrubber, keyword_scrubber, logger):
-    additional_domains   = list(re.split(r'[,\s;]+', args.domain)   if args.domain   else [])
-    additional_domains   += DomainScrubber.extract_domains_from_text(text)
-    additional_usernames = list(re.split(r'[,\s;]+', args.username) if args.username else [])
-    additional_usernames += UsernameScrubber.extract_usernames_from_text(text)
-    additional_hostnames = list(re.split(r'[,\s;]+', args.hostname) if args.hostname else [])
-    additional_hostnames += HostnameScrubber.extract_hostnames_from_text(text)
+def _prepare(args, config, text, mappings, keyword_scrubber, found=None, processor=None):
+    """The processor for the names of text or found: the one there is, unless
+    they say a name it does not know."""
+    size = [len(mappings.get(k) or ()) for k in _LEARNED]
+    learn_mappings([], args, mappings, config, found or Names([('stdin', plain_text(text))], loose=True))
+    if processor and size == [len(mappings[k]) for k in _LEARNED]:
+        return processor
+    re.purge()                          # the patterns of the names known before
+    seed = chain_seed(mappings, *(mappings[k] for k in _LEARNED), keyword_scrubber)
+    return FileProcessor(config, build_chain(seed, config))
 
-    domain_dict, tld_map  = extract_and_map_domains([], additional_domains,   mappings)
-    username_dict         = extract_usernames([],       additional_usernames,  mappings)
-    hostname_dict         = extract_hostnames([],       additional_hostnames,  mappings,
-                                              config=config)
-    # stdin has no file name to pick the serial and SID sources by, so
-    # learn from the buffered text itself
-    serial_scrubber = sid_scrubber = None
-    if getattr(config, 'obfuscate_serial', True):
-        serial_scrubber = SerialScrubber(mappings=mappings)
-        serial_scrubber.pre_scan(text)
-    if getattr(config, 'obfuscate_sap_sid', True):
-        sid_scrubber = SIDScrubber(mappings=mappings)
-        sid_scrubber.pre_scan(text)
 
-    file_processor = _build_processor(
-        config, ip_scrubber, mac_scrubber, ipv6_scrubber, keyword_scrubber,
-        domain_dict, username_dict, hostname_dict, mappings, logger,
-        serial_scrubber, sid_scrubber)
-    # a section a switch kept from running is saved as it was loaded
-    file_processor.kept = {k: mappings[k] for k in ('serial', 'sid') if k in mappings}
-    return file_processor, tld_map
+def _live(fd, args, config, mappings, keyword_scrubber):
+    """The pieces of a stream, each with its processor: a name is learned
+    from the piece that says it first, before that piece is scrubbed."""
+    heard, processor, known = set(), None, Names(loose=True)
+    for piece in _pieces(fd):
+        text = _decode(piece if processor else _checked(piece))
+        found = Names([('stdin', plain_text(text))], loose=True)
+        said = {(kind, name) for kind, names in vars(found).items()
+                if kind not in ('loose', 'addresses', 'macs', 'stamped', 'alike') for name in names}
+        known.add(found)
+        known.users, known.samba = (list(dict.fromkeys(names)) for names in (known.users, known.samba))
+        if processor:                           # their other spellings are replaced as well
+            processor['ip'].see()
+            processor['mac'].see(found.macs)
+        if processor is None or not said <= heard:
+            if processor:
+                mappings.update(chain_mappings(processor.scrubbers, mappings))
+            processor = _prepare(args, config, text, mappings, keyword_scrubber, known, processor)
+            # --hostname and the like are known now, and warned about
+            args = SimpleNamespace(**dict(vars(args), hostname=None, domain=None, username=None))
+            heard |= said
+        yield text, processor
 
 
 def run_stdin_mode(args, logger):
@@ -129,18 +153,17 @@ def run_stdin_mode(args, logger):
     dataset_dir = config.dataset_dir
     dataset_path, audit_path, _ = dataset_paths(dataset_dir, timestamp)
     warn_private_ip(config, file=err)
+    unchecked = getattr(args, 'verify', False) or getattr(args, 'report', False)
+    if unchecked:
+        print("[!] --verify and --report need a file or a folder: save the output and check it "
+              "with --verify-output", file=err)
 
-    mappings, keyword_scrubber, ip_scrubber, mac_scrubber, ipv6_scrubber = \
-        init_scrubbers(args, config, logger)
+    mappings, keyword_scrubber, _ip, _mac, _ipv6 = init_scrubbers(args, config, logger)
 
     if args.mappings:
         print(f"[✓] Dataset mapping loaded from: {args.mappings} ", file=err)
     if keyword_scrubber is None and (args.keywords or args.keyword_file):
         print("[!] Keyword obfuscation disabled (no keywords loaded)", file=err)
-
-    def prepare(text):
-        return _prepare(args, config, text, mappings, ip_scrubber, mac_scrubber,
-                        ipv6_scrubber, keyword_scrubber, logger)
 
     # Fakes already written to stdout can only be reversed with the mapping,
     # so it is saved however the input ends: EOF, Ctrl-C or a closed pipe.
@@ -149,49 +172,18 @@ def run_stdin_mode(args, logger):
     failed = False
     try:
         if getattr(args, 'stream', False):
-            import select
             print(f"[i] Stream mode: collecting bootstrap (up to {_STREAM_BOOTSTRAP} lines "
                   f"or {_STREAM_BOOTSTRAP_SECS:.0f}s)...", file=err)
-            # os.read on the fd, never sys.stdin: a buffered readline would
-            # pull the whole burst into Python's buffer and select() on the
-            # fd would then see nothing left to read
-            fd = sys.stdin.fileno()
-            bootstrap_lines, pending, eof = [], b'', False
-            deadline = time.time() + _STREAM_BOOTSTRAP_SECS
-            while len(bootstrap_lines) < _STREAM_BOOTSTRAP:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    break
-                ready, _, _ = select.select([fd], [], [], remaining)
-                if not ready:
-                    break
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    eof = True
-                    break
-                lines, pending = _split_lines(pending + chunk)
-                bootstrap_lines += lines
-            if eof and pending:
-                bootstrap_lines.append(pending)
-                pending = b''
-            bootstrap_text = _decode(bootstrap_lines)
-
-            file_processor, tld_map = prepare(bootstrap_text)
-            _emit(file_processor.process_text(bootstrap_text, logger, verbose_flag))
-
-            while not eof:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    break
-                lines, pending = _split_lines(pending + chunk)
-                if lines:
-                    _emit(file_processor.process_text(_decode(lines), logger, False))
-            if pending:
-                _emit(file_processor.process_text(_decode([pending]), logger, False))
+            last = ''       # a value may stand on the line behind its name
+            for text, file_processor in _live(sys.stdin.fileno(), args, config, mappings, keyword_scrubber):
+                seen = file_processor.process_text(last, logger, False)
+                out = file_processor.process_text(last + text, logger, False)
+                _emit(out[len(seen):] if out.startswith(seen) else file_processor.process_text(text, logger, False))
+                last = text[text.rfind('\n', 0, -1) + 1:] if text.endswith('\n') else ''
 
         else:
-            text = sys.stdin.buffer.read().decode('utf-8', 'surrogateescape')
-            file_processor, tld_map = prepare(text)
+            text = _decode(_checked(sys.stdin.buffer.read()))
+            file_processor = _prepare(args, config, text, mappings, keyword_scrubber)
             _emit(file_processor.process_text(text, logger, verbose_flag))
     except KeyboardInterrupt:
         interrupted = True
@@ -203,33 +195,27 @@ def run_stdin_mode(args, logger):
         failed = True
     finally:
         if file_processor is not None:
-            _finish(args, file_processor, tld_map, keyword_scrubber,
+            held = _on_signals(signal.SIG_IGN)          # a second Ctrl-C would take the mapping
+            _finish(args, file_processor, mappings, keyword_scrubber,
                     dataset_path, audit_path, verbose_flag)
+            for sig, handler in held.items():
+                signal.signal(sig, handler)
     if interrupted:
         sys.exit(130)
     if failed:
         sys.exit(EXIT_ERROR)
+    if unchecked:
+        sys.exit(EXIT_WARNING)
 
 
-def _finish(args, file_processor, tld_map, keyword_scrubber,
+def _finish(args, file_processor, mappings, keyword_scrubber,
             dataset_path, audit_path, verbose_flag):
     err = sys.stderr
-    ip_s = file_processor['ip']
-    ipv6_s = file_processor['ipv6']
-
-    dataset_dict = dict(getattr(file_processor, 'kept', {}))
-    dataset_dict.update({s.name: dict(s.mapping) for s in file_processor.scrubbers})
-    dataset_dict['subnet'] = ip_s.subnet_dict if ip_s else {}
-    dataset_dict['state'] = {**(ip_s.state if ip_s else {}),
-                             **(getattr(ipv6_s, 'state', None) or {})}
-    dataset_dict['ipv6_subnet'] = ipv6_s.subnet_map if ipv6_s else {}
-    dataset_dict['tld_map'] = tld_map
-    from supportutils_scrub import det as _det
-    if _det.current_key():
-        dataset_dict[_det.KEY_FIELD] = _det.current_key()
+    dataset_dict = chain_mappings(file_processor.scrubbers, mappings)
 
     try:
         saved_mapping_path = save_mappings(args, dataset_path, dataset_dict)
+        audit_path = own_path(audit_path)
     except Exception as e:
         print(f"[!] Mapping file not saved: {e}", file=err)
         sys.exit(EXIT_ERROR)

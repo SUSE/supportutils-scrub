@@ -1,5 +1,7 @@
 #!/usr/bin/python3
 
+import codecs
+import io
 import sys
 import os
 
@@ -12,25 +14,40 @@ try:
     if os.path.isdir(os.path.join(_src, 'supportutils_scrub')):
         sys.path.insert(0, _src)
     sys.path.insert(1, '/usr/lib/supportutils-scrub/')
-    from supportutils_scrub.main import main
+    from supportutils_scrub.main import main, EXIT_ERROR
 except KeyboardInterrupt:
-    raise SystemExit()
+    sys.exit(3 if '--quiet' in sys.argv else 1)       # as main.EXIT_ERROR
 except ImportError as e:
-    print(f"Error importing the main module: {e}")
-    sys.exit(1)
+    print(f"Error importing the main module: {e}", file=sys.stderr)
+    sys.exit(3 if '--quiet' in sys.argv else 1)
 
 if __name__ == '__main__':
     _exit_code = 0
+    # Started with 2>&-, print() would put every message into the scrubbed text.
+    sys.stdout = sys.stdout or open(os.devnull, 'w')
+    sys.stderr = sys.stderr or open(os.devnull, 'w')
+
+    # A file name the terminal cannot show must not end the run: its
+    # bytes are written as they are.
+    def _unprintable(e):
+        try:
+            return codecs.lookup_error('surrogateescape')(e)
+        except UnicodeError:
+            return codecs.lookup_error('backslashreplace')(e)
+    codecs.register_error('unprintable', _unprintable)
+    _encoding, _lines = sys.stdout.encoding, sys.stdout.line_buffering
+    sys.stdout = io.TextIOWrapper(sys.stdout.detach(), _encoding, 'unprintable',
+                                  line_buffering=_lines)
     try:
         main()
     except KeyboardInterrupt:
         print("\n[!] Interrupted.", file=sys.stderr)
-        _exit_code = 1
+        _exit_code = EXIT_ERROR
     except SystemExit as e:
-        _exit_code = e.code if isinstance(e.code, int) else 1
+        _exit_code = e.code if isinstance(e.code, int) and e.code != 1 else EXIT_ERROR
     except Exception as e:
         print(f"An error occurred during execution: {e}", file=sys.stderr)
-        _exit_code = 1
+        _exit_code = EXIT_ERROR
     finally:
         sys.stdout.flush()
         sys.stderr.flush()

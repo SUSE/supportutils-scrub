@@ -1,23 +1,37 @@
 # pipeline.py — shared extraction, mapping, and scrubber-init helpers
 
 from supportutils_scrub import fastsub
-from supportutils_scrub.processor import _iter_line_segments, compressed_opener
+from supportutils_scrub.processor import (
+    _iter_line_segments, compressed_opener, compression_magic_ok,
+    is_binary_head, looks_binary, plain_text, single_file_compression,
+    text_probe, _CONFIG_GATES, _SCRUB_INFO_HEADER,
+)
+import glob
 import os
 import sys
 import re
 import time
 import logging
 import shutil
+from itertools import count
 from supportutils_scrub.config import _CANDIDATES as _CONFIG_PATHS
+from supportutils_scrub.extractor import unfinished
 from supportutils_scrub.scrub_config import ScrubConfig
-from supportutils_scrub.ip_scrubber import IPScrubber
-from supportutils_scrub.domain_scrubber import DomainScrubber, is_preserved_domain
-from supportutils_scrub.hostname_scrubber import HostnameScrubber
+from supportutils_scrub.ip_scrubber import IN_NAME_RE, IPScrubber
+from supportutils_scrub.domain_scrubber import (
+    DOMAIN_RE, DomainScrubber, _is_valid_domain, is_preserved_domain, is_windows_domain, spellings,
+)
+from supportutils_scrub.hostname_scrubber import (
+    SERVICE_WORDS, HostnameScrubber, is_host_label, preserved_hostnames,
+)
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
+from supportutils_scrub.scrubber import FAKE_RE, is_pseudonym
+from supportutils_scrub.learn import HOMES_RE, Names, apart, etc_path, name_parts
 from supportutils_scrub.username_scrubber import UsernameScrubber
 from supportutils_scrub.mac_scrubber import MACScrubber
 from supportutils_scrub.ipv6_scrubber import IPv6Scrubber
 from supportutils_scrub.serial_scrubber import SerialScrubber
+from supportutils_scrub.sid_scrubber import SIDScrubber, _valid
 from supportutils_scrub.audit import load_mappings_file, save_mappings
 
 
@@ -26,7 +40,7 @@ def warn_private_ip(config, file=None):
     if not config.obfuscate_private_ip:
         print("[!] WARNING: Private IP obfuscation is DISABLED.", file=out)
         print("    Only public IP addresses will be obfuscated.", file=out)
-        print(f"    To also obfuscate private IPs (10.x, 172.16.x, 192.168.x),", file=out)
+        print("    To also obfuscate private IPs (10.x, 172.16.x, 192.168.x),", file=out)
         # the admin override, never the vendor file under /usr/etc
         print(f"    set 'obfuscate_private_ip = yes' in {_CONFIG_PATHS[0]}", file=out)
         print(file=out)
@@ -53,6 +67,9 @@ def _known(mappings):
                 # dom1.aab would read as the same domain there
                 if name == 'domain':
                     out.add(str(v).split('.', 1)[0].lower())
+                # home/user3 took the number 3
+                elif name == 'user':
+                    out.add(str(v).rsplit('/', 1)[-1].lower())
     return out
 
 
@@ -96,7 +113,10 @@ def _next_fake_tld(counter):
     return letters[a] + letters[b] + letters[c]
 
 
-def build_hierarchical_domain_map(all_domains, existing_mappings):
+def build_hierarchical_domain_map(all_domains, existing_mappings, taken=()):
+    """taken: the pseudonyms a capture scrubbed before holds; they stay."""
+    if taken:
+        all_domains = {d for d in all_domains if not is_pseudonym(d)}
     valid_domains = {d for d in all_domains
                      if '.' in d and not is_preserved_domain(d)}
     # label count first (parents before children), then the name: a tie
@@ -106,7 +126,7 @@ def build_hierarchical_domain_map(all_domains, existing_mappings):
     domain_dict = existing_mappings.get('domain', {})
     tld_map = existing_mappings.get('tld_map', {})
     names = _Pseudonyms('domain', domain_dict, existing_mappings)
-    names.reserve(sorted_domains)
+    names.reserve([*sorted_domains, *taken])
     # sub-domain pseudonyms continue past those the mapping holds: a fresh
     # count per run gave two sub-domains one pseudonym
     used_subs = {str(v).lower() for v in domain_dict.values()}
@@ -131,31 +151,51 @@ def build_hierarchical_domain_map(all_domains, existing_mappings):
         else:
             real_tld = parts[-1].lower()
             if real_tld not in tld_map:
-                tld_map[real_tld] = _next_fake_tld(len(tld_map))
+                used = {*taken, *tld_map.values()}
+                tld_map[real_tld] = next(t for t in map(_next_fake_tld, count(len(tld_map))) if t not in used)
             fake_tld = tld_map[real_tld]
             domain_dict[domain] = f"{names.next('.' + fake_tld)}.{fake_tld}"
+
+    # EXAMPLE is what Windows calls example.com
+    for word in sorted({d.lower() for d in all_domains if is_windows_domain(d)} - set(domain_dict)):
+        end = '\\' if word.endswith('\\') else ''
+        full = min((d for d in domain_dict if d.startswith(word.rstrip('\\') + '.')),
+                   key=lambda d: (d.count('.'), d), default=None)
+        short = domain_dict[full].split('.', 1)[0] if full else None
+        domain_dict[word] = (short if short and short not in domain_dict.values() else names.next()) + end
 
     return domain_dict, tld_map
 
 
-def extract_and_map_domains(report_files, additional_domains, mappings):
-    all_domains = set()
+def extract_and_map_domains(report_files, additional_domains, mappings, found=None):
+    found = found or Names(_text_segments(report_files))
+    own = set()
     for domain in additional_domains:
+        # *.example.com and @example.com mean the domain
+        domain = domain.lstrip('*.@')
         if is_preserved_domain(domain):
             logging.warning(f"--domain {domain}: a SUSE or cloud metadata "
                             "domain is never scrubbed; use --keywords to "
                             "scrub it anyway")
-        DomainScrubber._add_domain_and_parents(domain, all_domains)
+        elif not (_is_valid_domain(domain, trusted=True) or is_windows_domain(domain)):
+            logging.warning(f"--domain {domain}: not a domain name, so it is "
+                            "not replaced; use --keywords to replace it as "
+                            "it stands")
+        for name in spellings(domain):
+            DomainScrubber._add_domain_and_parents(name, own)
+    all_domains = found.domains | own
 
     files_to_scan = {
-        'network.txt': ['# /etc/hosts', '# /etc/resolv.conf', '# /bin/nmcli', '# /usr/bin/nmcli'],
+        'network.txt': ['# /etc/hosts', '# /etc/resolv.conf', '# /etc/HOSTNAME', '# /bin/hostname',
+                        '# /bin/nmcli', '# /usr/bin/nmcli'],
         'nfs.txt': ['# /bin/egrep'],
         'ntp.txt': ['# /etc/ntp.conf', '# /etc/chrony.conf'],
         'sssd.txt': ['# /etc/sssd/sssd.conf'],
     }
     # Authoritative domain declarations: exempt from the public-TLD whitelist
     # so internal TLDs (e.g. .rz) are learned too.
-    trusted_sections = {'# /etc/hosts', '# /etc/resolv.conf'}
+    trusted_sections = {'# /etc/hosts', '# /etc/resolv.conf', '# /etc/HOSTNAME',
+                        '# /bin/hostname'}
     for file_path in report_files:
         basename = os.path.basename(file_path)
         if basename in files_to_scan:
@@ -165,20 +205,109 @@ def extract_and_map_domains(report_files, additional_domains, mappings):
                         domains = DomainScrubber.extract_domains_from_file_section(
                             f, section, trusted=section in trusted_sections)
                         all_domains.update(domains)
+                        if section in trusted_sections:
+                            own.update(domains)
             except Exception as e:
                 logging.error(f"Error reading file {file_path}: {e}")
 
-    return build_hierarchical_domain_map(all_domains, mappings)
+    all_domains.discard('localhost.localdomain')
+    all_domains |= found.under_own_tlds(own)
+    return build_hierarchical_domain_map(all_domains, mappings, found.taken)
 
 
-def extract_hostnames(report_files, additional_hostnames, mappings, config=None):
+def _reader(f):
+    """f.read for a stream that may be cut off: what comes before the damage."""
+    read1 = getattr(f, 'read1', f.read)
+
+    def read(n):
+        parts = []
+        try:
+            while n > 0:
+                parts.append(read1(min(n, 1 << 20)))
+                if not parts[-1]:
+                    break
+                n -= len(parts[-1])
+        except MemoryError:
+            raise
+        except Exception:
+            pass
+        return b''.join(parts)
+    return read
+
+
+def _text_segments(report_files):
+    """(base name, text) of the text files, in line-aligned segments; a
+    compressed log is read as the log it is."""
+    for path in report_files:
+        base, opener = os.path.basename(path), open
+        comp = single_file_compression(base)
+        if comp and compression_magic_ok(path, comp[0]):
+            base, opener = base[:-len(comp[0])], comp[1]
+        elif looks_binary(path):
+            continue
+        try:
+            if opener is not open:
+                with opener(path, 'rb') as f:
+                    if is_binary_head(text_probe(_reader(f))):
+                        continue
+            with opener(path, 'rb') as f:
+                head = etc_path(path) and f'# {etc_path(path)}\n'
+                for seg in _iter_line_segments(_reader(f), _PRESCAN_SEG_BYTES):
+                    yield base, head + plain_text(seg.decode('utf-8', 'ignore'))
+                    fastsub.forget()
+                    if b'processed by supportutils-scrub' in seg[:1000]:
+                        head = _SCRUB_INFO_HEADER
+        except MemoryError:
+            raise
+        except Exception as e:
+            logging.error(f"Error reading file {path}: {e}")
+
+
+def learn_peers(report_files, domain_dict, tld_map, mappings, found=None):
+    """The hosts any file names in a learned domain, by their first label.
+    A label that would be a word elsewhere too (portal.corp.example.com) is
+    added to domain_dict instead and replaced in the full name only."""
+    known = {d for d in domain_dict if '.' in d}
+    if not known:
+        return []
+    names = {d for d in known if d.split('.', 1)[1] in known}
+    for run in (found or Names(_text_segments(report_files))).runs:
+        for name in DOMAIN_RE.findall(run):
+            if len(name) > 253:     # longer than a DNS name can be
+                continue
+            labels = name.lower().split('.')
+            # web01.corp.example.com.crt and web01.corp.example.com-server.crt end at the domain
+            while len(labels) > 2:
+                if any('.'.join(labels[i:]) in known for i in range(1, len(labels) - 1)):
+                    names.add('.'.join(labels))
+                    break
+                last, dash, _ = labels.pop().rpartition('-')
+                if dash:
+                    labels.append(last)
+    parents = {n.split('.', i)[i] for n in names | known for i in range(1, n.count('.'))}
+    hosts, subs = [], set()
+    for name in sorted(names):
+        label, rest = name.split('.', 1)
+        if name not in parents:
+            if is_host_label(label):
+                hosts.append(label)
+                name = rest
+            elif label in SERVICE_WORDS:
+                name = rest
+        while name not in known and '.' in name:
+            subs.add(name)
+            name = name.split('.', 1)[1]
+    build_hierarchical_domain_map(subs, dict(mappings, domain=domain_dict, tld_map=tld_map))
+    return hosts
+
+
+def extract_hostnames(report_files, additional_hostnames, mappings, config=None, found=None):
     # Preserved product strings (uyuni-server family, loopback names, the
     # cloud metadata aliases) are dropped HERE, at the single source of the
     # working dict: a legacy mapping file recorded before the preserve rule
     # existed must not resurrect them, in text scrubbing OR in file/dir
     # renaming. The config carries the operator's own hostname_preserve
     # list, which is worth nothing if it does not reach this point.
-    from supportutils_scrub.hostname_scrubber import preserved_hostnames
     _preserved = preserved_hostnames(config)
     raw = mappings.get('hostname', {})
     hostname_dict = {k: v for k, v in raw.items()
@@ -190,17 +319,21 @@ def extract_hostnames(report_files, additional_hostnames, mappings, config=None)
         if 'network.txt' in f:
             all_hostnames.extend(HostnameScrubber.extract_hostnames_from_hosts(f))
             all_hostnames.extend(HostnameScrubber.extract_hostnames_from_hostname_section(f))
-        # A clustered system knows the names of hosts it did not capture. Those
-        # names appear nowhere in this node's own identity files, so without
-        # this they are never learned and survive into the scrubbed output.
-        base = os.path.basename(f)
-        if base.startswith(('ha.txt', 'cib.xml', 'crm_mon', 'members.txt',
-                            'corosync.conf')):
-            all_hostnames.extend(
-                HostnameScrubber.extract_hostnames_from_cluster(f))
+        if os.path.basename(f) == 'dns.txt':
+            all_hostnames.extend(HostnameScrubber.extract_hostnames_from_zones(f))
 
+    # A clustered system knows the names of hosts it did not capture, and a
+    # log its writer. Those names appear nowhere in this node's own identity
+    # files, so without this they are never learned and survive into the
+    # scrubbed output.
+    found = found or Names(_text_segments(report_files))
+    all_hostnames.extend(found.hosts)
+    all_hostnames.extend(sorted(HostnameScrubber.syslog_hosts_from_counts(found.stamped)))
+    found.own_domains(all_hostnames)
     all_hostnames.extend(additional_hostnames)
-    names.reserve(all_hostnames)
+    if found.taken:
+        all_hostnames = [h for h in all_hostnames if not is_pseudonym(h)]
+    names.reserve([*all_hostnames, *found.taken, *found.alike])
     # the scrub matches case-insensitively, so WEB01 is the host web01 is
     known = {k.lower(): v for k, v in hostname_dict.items()}
     for h in all_hostnames:
@@ -243,7 +376,6 @@ def extract_hostnames_from_adopted_paths(root, config=None):
     basename IS the node name), nested scc_<host>_<stamp> dirs, and every
     nested basic-environment.txt uname line. For dotted names the short first
     label is harvested too, so bare-shortname mentions map consistently."""
-    from supportutils_scrub.hostname_scrubber import preserved_hostnames
     preserved = preserved_hostnames(config)
     found = []
 
@@ -305,81 +437,240 @@ def capture_byte_order(report_files):
     return found.pop() if len(found) == 1 else None
 
 
-def extract_usernames(report_files, additional_usernames, mappings):
+def _package_words(report_files, suse=False):
+    """The words of the package and the module list: a domain has accounts
+    named sql, update or security. The author of a module is a person.
+    suse: of SUSE's packages alone, not of a customer's nordwind-config."""
+    lists = [f for f in report_files
+             if os.path.basename(f) in (('rpm.txt',) if suse else ('rpm.txt', 'modules.txt'))]
+    words = set()
+    for _base, text in _text_segments(lists):
+        if suse:
+            text = '\n'.join(re.findall(r'(?m)^(\S+)[ \t]+(?:open)?SUSE ', text))
+            for parts in (name.split('-') for name in text.lower().split()):
+                words.update('-'.join(parts[i:j]) for j in range(2, len(parts) + 1) for i in range(j - 1))
+        words.update(re.findall('[a-z0-9]+', re.sub(r'(?m)^author:.*', '', text).lower()))
+    return words
+
+
+def extract_usernames(report_files, additional_usernames, mappings, found=None, config=None):
+    for name in additional_usernames:
+        if name.lower() in UsernameScrubber.COMMON_WORDS:
+            logging.warning(f"--username {name}: an everyday word, so it is not "
+                            "replaced; use --keywords to replace it anyway")
+    additional_usernames = [n for n in additional_usernames if n.lower() not in UsernameScrubber.COMMON_WORDS]
     username_dict = mappings.get('user', {})
     for k in [k for k in username_dict if not k.strip()]:
         del username_dict[k]
     names = _Pseudonyms('user', username_dict, mappings)
-    all_usernames = []
+    all_usernames, words = [], set()
 
-    msg_files = {'messages.txt', 'security-apparmor.txt', 'sssd.txt'}
     for f in report_files:
-        base = os.path.basename(f)
         if 'pam.txt' in f:
             sections = ['# /usr/bin/getent passwd', '# /etc/passwd']
             all_usernames.extend(UsernameScrubber.extract_usernames_from_section(f, sections))
-        elif base in msg_files:
-            all_usernames.extend(UsernameScrubber.extract_usernames_from_messages(f))
+    found = found or Names(_text_segments(report_files))
+    # /home/CORP/jdoe is an account when CORP is a domain, else two folders
+    domains = {'home/' + d.lower() for d in (*found.domains, *found.words)}
+    for u in found.users:
+        top, _, name = u.rpartition('/')
+        if '/' in top and top != 'home/users':
+            if top.lower() in domains:
+                u = name
+            else:
+                all_usernames.append(top)
+        all_usernames.append(u)
+    if getattr(config, 'obfuscate_email', True):
+        all_usernames += found.mailboxes
 
+    def ordinary(name):
+        return all(w in words or UsernameScrubber._is_excluded(w)
+                   for w in re.split(r'[\s,]+', name.lower()))
+
+    if found.samba:
+        words = _package_words(report_files)
+        all_usernames.extend(n for n in found.samba if '\\' in n or not ordinary(n))
+    # prdadm is the SID scrubber's, once PRD is known and one it takes
+    sids = {sid.lower() + 'adm' for sid in (*found.sids, *found.agents, *(mappings.get('sid') or ()))
+            if _valid(sid) and getattr(config, 'obfuscate_sap_sid', True)}
+    all_usernames = [u for u in all_usernames if UsernameScrubber.account(u.rsplit('/', 1)[-1]).lower() not in sids]
     all_usernames.extend(additional_usernames)
-    names.reserve(all_usernames)
-    known = {k.lower() for k in username_dict}
-    for u in all_usernames:
-        if u.strip() and u.lower() not in known:
-            known.add(u.lower())
-            username_dict[u] = names.next()
+    if found.taken:
+        # an address is learned without its domain from a home directory
+        accounts = [(u, UsernameScrubber.account(u.rsplit('/', 1)[-1])) for u in all_usernames]
+        all_usernames = [u for u, name in accounts
+                         if not is_pseudonym(name) and not is_pseudonym(name + '@scrubbed.local')]
+    names.reserve([*all_usernames, *found.taken, *found.alike])
+    known = {k.lower(): v for k, v in username_dict.items()}
+
+    def add(name, fake):
+        if name.lower() not in known:
+            username_dict[name] = known[name.lower()] = fake
+
+    # whole names first: a cut one (svcback+) or a directory (home/jdoe) is
+    # an account of its own only when no line names it in full
+    for u in sorted(dict.fromkeys(all_usernames),
+                    key=lambda n: (n.startswith('home/'), n.endswith('+'))):
+        low = u.lower()
+        if not u.strip() or low in known:
+            continue
+        if low.startswith('home/'):
+            above = u[:u.rindex('/')]
+            if low.rsplit('/', 1)[1] not in known:
+                add(u, known.get(above.lower(), above) + '/' + names.next())
+        elif low.endswith('+'):
+            add(u, next((v for k, v in known.items() if k.startswith(low[:-1])), None)
+                or names.next())
+        else:
+            # CORP\jdoe, jdoe@corp.example.com and jdoe are one account
+            account = UsernameScrubber.account(u)
+            fake = known.get(account.lower()) or known.get('home/' + account.lower(), '')[5:] \
+                or names.next()
+            if account and (account == u or not ordinary(account)):
+                add(account, fake)
+            add(u, fake)
     return username_dict
 
 
-#: Pre-scans read in line-aligned segments of this size: every discovery
-#: pattern matches within one line, and a multi-hundred-MB pacemaker.log no
-#: longer lands whole in the parent's memory.
-_PRESCAN_SEG_BYTES = 32 * 1024 * 1024
+#: Pre-scans read in line-aligned segments of this size: nearly every
+#: discovery pattern matches within one line, and a multi-hundred-MB
+#: pacemaker.log no longer lands whole in the parent's memory.
+_PRESCAN_SEG_BYTES = 8 * 1024 * 1024
 
 
-def _pre_scan_file(scrubber, fpath):
-    try:
-        with open(fpath, 'rb') as f:
-            for seg in _iter_line_segments(f.read, _PRESCAN_SEG_BYTES):
-                scrubber.pre_scan(seg.decode('utf-8', 'ignore'))
-                fastsub.forget()        # the segment and its lowercase copy
-    except MemoryError:
-        raise
-    except Exception:
-        pass
-
-
-def extract_serials(report_files, mappings, config=None):
+def extract_serials(report_files, mappings, config=None, found=None):
     if config is not None and not getattr(config, 'obfuscate_serial', True):
         return dict(mappings.get('serial', {}))
     scrubber = SerialScrubber(mappings=mappings)
-    target_files = {'basic-environment.txt', 'boot.txt', 'hardware.txt'}
-    for fpath in report_files:
-        if os.path.basename(fpath) in target_files:
-            _pre_scan_file(scrubber, fpath)
+    scrubber.take((found or Names(_text_segments(report_files))).serials)
     return scrubber.serial_dict
 
 
-def extract_sids(report_files, mappings, reclaim_agent=False, config=None):
-    """Discover SAP System IDs from SAP/HA-relevant files. Discovery patterns are
-    SAP-specific so scanning a broad set is safe; the scrub pass then substitutes the
-    SID across ALL files. Not gated on is_sc -- crm_reports leak rsc_SAP_<SID> too.
+def extract_sids(report_files, mappings, reclaim_agent=False, config=None, found=None):
+    """The SAP System IDs the files name, crm_reports too: the scrub pass then
+    substitutes the SID across ALL files.
     reclaim_agent: the Diagnostics Agent takes its SID back from a fake the
     mapping holds (--preload, before anything is scrubbed)."""
     if config is not None and not getattr(config, 'obfuscate_sap_sid', True):
         return dict(mappings.get('sid', {}))
-    from supportutils_scrub.sid_scrubber import SIDScrubber
     scrubber = SIDScrubber(mappings=mappings, reclaim_agent=reclaim_agent)
-    named = {'basic-environment.txt', 'ha.txt', 'systemd.txt', 'ps.txt',
-             'fs-diskio.txt', 'open-files.txt', 'cib.xml', 'pacemaker.log'}
-
-    def _relevant(name):
-        n = name.lower()
-        return n in named or 'sap' in n or 'crm' in n or 'hana' in n or 'pacemaker' in n
-    for fpath in report_files:
-        if _relevant(os.path.basename(fpath)):
-            _pre_scan_file(scrubber, fpath)
+    found = found or Names(_text_segments(report_files))
+    scrubber.take(found.sids, found.agents, found.taken)
     return scrubber.sid_dict
+
+
+def with_readers(args, work):
+    """work(n) for what only reads and may be shared by n processes. When nobody
+    asked for --jobs and the system does not let them run, one does it."""
+    readers = getattr(args, 'readers', None)
+    if not readers:
+        return work(getattr(args, 'jobs', 1) or 1)
+    try:
+        return work(readers)
+    except (OSError, RuntimeError) as e:
+        logging.info(f"Going on in one process: {e}")
+        return work(1)
+
+
+def read_names(report_files, args, loose=False):
+    """What the texts of the files name; loose as in Names."""
+    if loose:       # a log may go on growing, and what comes later is not learned
+        vars(args).setdefault('_learned', {}).update((f, os.stat(f)) for f in report_files)
+
+    def read(jobs):
+        if jobs > 1 and len(report_files) > 1:
+            from supportutils_scrub.parallel import learn_in_parallel
+            return learn_in_parallel(report_files, jobs, loose)
+        return Names(_text_segments(report_files), loose)
+    return with_readers(args, read)
+
+
+def _learn_paths(found, files, roots):
+    """What the paths of the files and folders name, from the folder that was given
+    on: a log server names the logs of a machine after it."""
+    tops = {os.path.join(os.path.abspath(root), ''): len(os.path.dirname(os.path.abspath(root))) for root in roots}
+
+    def below(path):
+        start = next((n for top, n in tops.items() if path.startswith(top)), len(os.path.dirname(path)))
+        return re.sub('^(/[^/]+)_scrubbed(?=/)', r'\1', path[start:])
+
+    folders = {below(os.path.join(d, name)) for top in tops for d, names, _ in os.walk(top) for name in names}
+    files = {below(os.path.abspath(f)) for f in files}
+    # in /home an account has a folder, in /var/spool/mail a file
+    whole = Names([('', '\n'.join(sorted(folders | {f for f in files if os.path.basename(f)[0] == '.'})))])
+    found.users += whole.users
+    found.sids.update(whole.sids)
+    found.agents |= whole.agents
+    found.samba += Names([('', '\n'.join(sorted(f[max(f.find('/var/'), f.find('/run/'), 0):] for f in files)))]).samba
+    hosts, parts = {h.lower() for h in found.hosts}, {part for path in folders | files for part in path.split('/')}
+    found.add(Names([('', '\n'.join('# ' + apart(part, hosts) for part in sorted(parts)))]))
+
+
+def learn_names(report_files, args, mappings, config=None, roots=(), found=None):
+    """The domains, their TLDs, the users and the hosts of a run, each with
+    its pseudonym. Every mode learns here. roots: the trees the files are in;
+    found: what read_names() said, of these files or of more."""
+    found = found or read_names(report_files, args)
+    _learn_paths(found, report_files, roots)
+    if config is not None:
+        named = IN_NAME_RE.findall('\n'.join(report_files))
+        if found.taken:
+            found.taken.update(filter(FAKE_RE.fullmatch, named))
+        found.addresses.update(dict.fromkeys(ip for ip in named if ip not in found.taken))
+        config.seen_addresses = found.addresses
+        config.seen_macs = found.macs
+        config.taken = found.taken
+    given = split_names(args.domain)
+    hosts = split_names(args.hostname)
+    kept = preserved_hostnames(config)
+    for name in hosts:
+        if name.lower() in kept:
+            logging.warning(f"--hostname {name}: on the list of names that are never "
+                            "replaced; use --keywords to replace it anyway")
+    adopted = [h for root in roots for h in extract_hostnames_from_adopted_paths(root, config=config)]
+    for name in hosts + adopted:
+        if '.' in name:
+            found.place(name)
+    domain_dict, tld_map = extract_and_map_domains(report_files, given, mappings, found)
+    username_dict = extract_usernames(report_files, split_names(args.username), mappings, found, config)
+    hosts += learn_peers(report_files, domain_dict, tld_map, mappings, found) + adopted
+    # db7.example.com and db7.example.org: the domain says which one it is
+    for i, (short, _, rest) in enumerate(h.partition('.') for h in hosts):
+        if rest.lower() in domain_dict and _plausible_hostname(short, kept):
+            hosts[i] = short
+    # 192.0.2.11 web01.example web01: a host in a domain of one word
+    own = {h.lower() for f in report_files if 'network.txt' in f
+           for h in HostnameScrubber.extract_hostnames_from_hosts(f)}
+    for d in domain_dict:
+        host, _, rest = d.partition('.')
+        if rest and '.' not in rest and host in own:
+            found.words.setdefault(rest)
+    suse = _package_words(report_files, suse=True)
+    # nginx' upstream php-fpm, a guest called opensuse-leap
+    for host in [h for h in found.hosts if '-' in h and h.lower() in suse]:
+        del found.hosts[host]
+    words = found.windows_domains()
+    if words:
+        packages = _package_words(report_files)
+        words = [w for w in words if w.lower() not in (suse if found.words[w] else packages)]
+    given = [d for d in given if '.' not in d]
+    known = {w.lower() for w in (*given, *domain_dict)}
+    words += given + [w for w in found.short_domains() if w[:-1].lower() not in known]
+    build_hierarchical_domain_map(words, dict(mappings, domain=domain_dict, tld_map=tld_map),
+                                  found.taken)
+    hostname_dict = extract_hostnames(report_files, hosts, mappings, config, found)
+    # verify looks for mueller when mueller@corp.example.com was replaced
+    state = mappings.get('state') or {}
+    mappings['state'] = dict(state, own_domains=sorted(found.own.union(state.get('own_domains') or ())))
+    return domain_dict, tld_map, username_dict, hostname_dict
+
+
+def learn_mappings(report_files, args, mappings, config, found, roots=(), reclaim_agent=False):
+    """Adds all that the files name to the mappings, before any is scrubbed."""
+    mappings.update(zip(('domain', 'tld_map', 'user', 'hostname'),
+                        learn_names(report_files, args, mappings, config, roots, found)))
+    mappings['serial'] = extract_serials(report_files, mappings, config, found)
+    mappings['sid'] = extract_sids(report_files, mappings, reclaim_agent, config, found)
 
 
 def _keyword_file(args, config):
@@ -399,32 +690,34 @@ def _keyword_file(args, config):
     return None
 
 
-def init_scrubbers(args, config, logger):
-    mappings = {}
-    if args.mappings:
-        mappings = load_mappings_file(args.mappings)
-    from supportutils_scrub import det as _det
-    _det.ensure_key(mappings)
-
+def load_keywords(args, config, mappings, logger):
     cmd_keywords = []
     if args.keywords:
         cmd_keywords = [kw.strip() for kw in re.split(r'[,\s;]+', args.keywords.strip()) if kw.strip()]
 
     # The mapping's keywords keep their pseudonyms; only new ones are numbered.
     try:
-        keyword_scrubber = KeywordScrubber(keyword_file=_keyword_file(args, config),
-                                           cmd_keywords=list(dict.fromkeys(cmd_keywords)),
-                                           mappings=mappings)
-        if not keyword_scrubber.is_loaded():
-            keyword_scrubber = None
+        scrubber = KeywordScrubber(keyword_file=_keyword_file(args, config),
+                                   cmd_keywords=list(dict.fromkeys(cmd_keywords)),
+                                   mappings=mappings)
+        return scrubber if scrubber.is_loaded() else None
     except Exception as e:
-        logger.error(f"Failed to initialize KeywordScrubber: {e}")
-        keyword_scrubber = None
+        logger.error(f"Keywords cannot be read: {e}")
+        sys.exit(1)
+
+
+def init_scrubbers(args, config, logger):
+    mappings = {}
+    if args.mappings:
+        mappings = load_mappings_file(args.mappings)
+    from supportutils_scrub import det as _det
+    _det.ensure_key(mappings)
+    keyword_scrubber = load_keywords(args, config, mappings, logger)
 
     try:
         ip_scrubber = IPScrubber(config, mappings=mappings)
         mac_scrubber = MACScrubber(config, mappings=mappings)
-        ipv6_scrubber = IPv6Scrubber(config, mappings=mappings)
+        ipv6_scrubber = IPv6Scrubber(config, mappings=mappings, mac=mac_scrubber)
     except Exception as e:
         logger.error(f"Error initializing scrubbers: {e}")
         sys.exit(1)
@@ -432,12 +725,12 @@ def init_scrubbers(args, config, logger):
     return mappings, keyword_scrubber, ip_scrubber, mac_scrubber, ipv6_scrubber
 
 
-def save_mappings_or_exit(args, dataset_path, dataset_dict):
+def save_mappings_or_exit(args, dataset_path, dataset_dict, again=False):
     """save_mappings raises rather than fall back to plaintext; a run whose
     mapping was not written has failed."""
     from supportutils_scrub.main import EXIT_ERROR
     try:
-        return save_mappings(args, dataset_path, dataset_dict)
+        return save_mappings(args, dataset_path, dataset_dict, again)
     except Exception as e:
         print(f"[!] Mapping file could not be written: {e}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
@@ -457,15 +750,18 @@ def chain_seed(mappings, hostname_dict, domain_dict, username_dict,
     return seed
 
 
+_NUMBER_RE = re.compile(r'(?:email|pass|cn|ou|[A-Z])_(\d{1,6})(?=[@%]|$)')
+
+
 def build_chain(seed, config, deterministic=False, include_ldap=True):
     """The scrubber chain every mode runs, serial or --jobs, in this order."""
-    from supportutils_scrub.sid_scrubber import SIDScrubber
     from supportutils_scrub.email_scrubber import EmailScrubber
     from supportutils_scrub.auth_scrubber import AuthScrubber
     from supportutils_scrub.password_scrubber import PasswordScrubber
     from supportutils_scrub.cloud_token_scrubber import CloudTokenScrubber
     from supportutils_scrub.ldap_dn_scrubber import LdapDnScrubber
 
+    deterministic = deterministic or (seed.get('state') or {}).get('hashed', False)
     keyword = None
     if seed.get('keyword'):
         keyword = KeywordScrubber(mappings={'keyword': seed['keyword']})
@@ -492,32 +788,39 @@ def build_chain(seed, config, deterministic=False, include_ldap=True):
                         email_scrubber=email if getattr(config, 'obfuscate_email', True) else None,
                         username_scrubber=username)
 
+    mac = MACScrubber(config, mappings=seed, deterministic=deterministic)
     chain = [
         IPScrubber(config, mappings=seed),
-        IPv6Scrubber(config, mappings=seed, deterministic=deterministic),
-        MACScrubber(config, mappings=seed, deterministic=deterministic),
-        keyword,
+        IPv6Scrubber(config, mappings=seed, deterministic=deterministic, mac=mac),
+        mac,
         auth,
-        # Email must run before hostname/domain: once the domain part is
-        # rewritten the address no longer matches EMAIL_RE and the local
+        # Email must run before keyword/hostname/domain: once the domain part
+        # is rewritten the address no longer matches EMAIL_RE and the local
         # part (often firstname.lastname) would survive.
         email,
+        keyword,
         HostnameScrubber(dict(seed.get('hostname') or {}), config=config),
         DomainScrubber(dict(seed.get('domain') or {})),
     ]
     if include_ldap:
-        chain.append(LdapDnScrubber(mappings=seed, deterministic=deterministic))
-    chain += [
-        username,
-        PasswordScrubber(mappings=seed, deterministic=deterministic),
-        CloudTokenScrubber(mappings=seed, deterministic=deterministic),
-        serial, sid,
-    ]
+        chain.append(LdapDnScrubber(mappings=seed, deterministic=deterministic, username_scrubber=username))
+    password = PasswordScrubber(mappings=seed, deterministic=deterministic)
+    token = CloudTokenScrubber(mappings=seed, deterministic=deterministic,
+                               auth=auth if getattr(config, 'obfuscate_http_auth', True) else None)
+    for s in (auth, password, token):       # what a worker finds itself the others do not know
+        s.others = [dict(o.mapping) if deterministic else o.mapping for o in (auth, password, token)]
+    chain += [username, password, token, serial, sid]
+    # A number the mapping or an output scrubbed again holds is somebody's. The
+    # bearer tokens of an older mapping are not in the section of auth.
+    for s in chain if not deterministic else ():
+        if hasattr(s, '_counter'):
+            used = *s.mapping.values(), *(seed.get('cloud_token') or {}).values(), *getattr(config, 'taken', ())
+            s._counter = max([s._counter, *(int(n) for v in used for n in _NUMBER_RE.findall(v))])
     return [s for s in chain if s is not None]
 
 
 def merge_state(*states):
-    """Pool cursors: a later one wins, an empty one never wipes a loaded one."""
+    """Pool cursors and the like: a later one wins, an empty one never wipes a loaded one."""
     out = {}
     for st in states:
         out.update(st or {})
@@ -555,11 +858,13 @@ def drop_unscrubbed(failed, root, copied=True, file=None):
     if not failed:
         return True
     out = file or sys.stderr
-    ok = copied
-    if copied:
+    # an archive that could not be unpacked is gone already
+    ok = copied or not any(map(os.path.lexists, failed))
+    if ok:
         print(f"[!] {len(failed)} file(s) could not be scrubbed and were "
               f"removed from the output:", file=out)
     else:
+        failed = [path for path in failed if os.path.lexists(path)]
         print(f"[!] {len(failed)} file(s) could not be scrubbed; the input was "
               f"scrubbed in place, so they were left as they are - do not share it:",
               file=out)
@@ -673,34 +978,38 @@ def report_format_mismatches(root, file=None):
     return len(bad)
 
 
-def name_scrubber(hostname_dict, domain_dict=None, config=None):
+# What a name can hold. A password is only known by the text around it.
+_IN_NAMES = {'ip', 'ipv6', 'mac', 'email', 'keyword', 'hostname', 'domain', 'user', 'serial', 'sid'}
+
+
+def name_scrubber(chain, config):
     """The callable that renames one file or directory.
 
-    A name gets EXACTLY the rules the content gets: the same two scrubbers,
-    in the chain's order, so a name cannot be rewritten by something the
-    text would have left alone. The plain str.replace this used to do had no
+    A name gets EXACTLY the rules the content gets: the run's own chain, in
+    its order, so a name cannot be rewritten by something the text would
+    have left alone. The plain str.replace this used to do had no
     boundaries, so a host called 'work' turned network.txt into
     nethostname_9.txt, and it was case-sensitive, so MYHOST_logs kept a name
-    the content no longer used. Both scrubbers are built once per tree walk:
-    each compiles a regex, which is not something to repeat per file.
+    the content no longer used.
     """
-    from supportutils_scrub.hostname_scrubber import HostnameScrubber
-    from supportutils_scrub.domain_scrubber import DomainScrubber
-    hs = HostnameScrubber(hostname_dict or {}, config=config)
-    ds = DomainScrubber(domain_dict) if domain_dict else None
+    steps = [s for s in chain if s.name in _IN_NAMES
+             and _CONFIG_GATES.get(s.name, lambda cfg: True)(config)]
 
-    def scrub(name):
-        name = hs.scrub(name)
-        if ds is not None:
-            name = ds.scrub(name)
-        return name
+    def scrub(name, folder=''):
+        prefix, stem, ending = name_parts(name)
+        home = HOMES_RE.search(folder)      # an account may be known by its directory only
+        if home:
+            stem = f"/home{home.group(1) or ''}/{stem}"
+        for s in steps:
+            stem = s.scrub(stem)
+        return prefix + stem.rpartition('/')[2] + ending
 
     return scrub
 
 
-def scrub_name(name, hostname_dict, domain_dict=None, config=None):
+def scrub_name(name, chain, config):
     """One name, for callers that rename a single artifact."""
-    return name_scrubber(hostname_dict, domain_dict, config)(name)
+    return name_scrubber(chain, config)(name)
 
 
 def dataset_paths(dataset_dir, timestamp, hostname_dict=None, input_name=None, report=False):
@@ -712,15 +1021,33 @@ def dataset_paths(dataset_dir, timestamp, hostname_dict=None, input_name=None, r
                 host_tag = f"_{fake}"
                 break
     base = f"obfuscation{host_tag}_{timestamp}"
+    if glob.glob(glob.escape(os.path.join(dataset_dir, base)) + '_*.json*'):
+        base += f"_{os.getpid()}"           # an earlier run of the same second
     mapping_path = os.path.join(dataset_dir, f"{base}_mappings.json")
     audit_path   = os.path.join(dataset_dir, f"{base}_audit.json")
     report_path  = os.path.join(dataset_dir, f"{base}_report.json") if report else None
     return mapping_path, audit_path, report_path
 
 
-def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
-                            domain_dict=None, config=None, renames=None, live=()):
+def free_name(name, taken):
+    """name, or name_1 when that is taken: testhost.log and TESTHOST.log both
+    scrub to host-1.log, and one would replace the other."""
+    comp = compressed_opener(name)
+    tail = comp[0] if comp else ''
+    stem, ext = os.path.splitext(name[:len(name) - len(tail)])
+    if stem.lower().endswith('_scrubbed'):
+        stem, ext = stem[:-len('_scrubbed')], stem[-len('_scrubbed'):] + ext
+    n = 0
+    while taken(name):
+        n += 1
+        name = f"{stem}_{n}{ext}{tail}"
+    return name
+
+
+def rename_extraction_paths(clean_folder_path, chain, config, rename_top=True,
+                            renames=None, live=()):
     """Rename every path a scrubbed name changes, and record what changed.
+    Done after the scrub, which picks its rules for some files by name.
 
     `renames` is an optional list the caller passes in to receive (old, new)
     pairs, relative to the tree where that reads naturally: a rename that is
@@ -731,9 +1058,7 @@ def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
     of the top-level rename is a leftover and is removed, unless it is one
     of them: then the rename takes a free name.
     """
-    if not hostname_dict and not domain_dict:
-        return clean_folder_path
-    scrub_one = name_scrubber(hostname_dict, domain_dict, config)
+    scrub_one = name_scrubber(chain, config)
 
     def note(root, old, new):
         if renames is None:
@@ -743,61 +1068,64 @@ def rename_extraction_paths(clean_folder_path, hostname_dict, rename_top=True,
         renames.append((prefix + old, prefix + new))
 
     def free(root, name):
-        # testhost.log and TESTHOST.log both scrub to host-1.log; a plain
-        # rename would overwrite one with the other
-        if not os.path.lexists(os.path.join(root, name)):
-            return name
-        comp = compressed_opener(name)
-        tail = comp[0] if comp else ''
-        stem, ext = os.path.splitext(name[:len(name) - len(tail)])
-        n = 1
-        while os.path.lexists(os.path.join(root, f"{stem}_{n}{ext}{tail}")):
-            n += 1
-        return f"{stem}_{n}{ext}{tail}"
+        # A pseudonym may be longer than the name it stands for. The end of
+        # a file name says what it is.
+        name = os.fsdecode(os.fsencode(name)[-250:])
+        return free_name(name, lambda n: os.path.lexists(os.path.join(root, n)))
 
+    was = {clean_folder_path: clean_folder_path}        # the path before any name in it was replaced
     for root, dirs, files in os.walk(clean_folder_path, topdown=True):
         # dirs must be updated in place or the walk descends into the old
         # (renamed-away) path and silently skips everything below it.
         for i, d in enumerate(dirs):
-            scrubbed = scrub_one(d)
+            scrubbed = scrub_one(d, was[root])
             if scrubbed != d:
                 scrubbed = free(root, scrubbed)
-                try:
-                    os.rename(os.path.join(root, d), os.path.join(root, scrubbed))
-                    note(root, d, scrubbed)
-                    dirs[i] = scrubbed
-                except Exception as e:
-                    print(f"[!] Could not rename directory '{d}': {e}", file=sys.stderr)
+                os.rename(os.path.join(root, d), os.path.join(root, scrubbed))
+                note(root, d, scrubbed)
+                dirs[i] = scrubbed
+            was[os.path.join(root, dirs[i])] = os.path.join(was[root], d)
         for f in files:
-            scrubbed = scrub_one(f)
+            scrubbed = scrub_one(f, was[root])
             if scrubbed != f:
                 scrubbed = free(root, scrubbed)
-                try:
-                    os.rename(os.path.join(root, f), os.path.join(root, scrubbed))
-                    note(root, f, scrubbed)
-                except Exception as e:
-                    print(f"[!] Could not rename file '{f}': {e}", file=sys.stderr)
+                os.rename(os.path.join(root, f), os.path.join(root, scrubbed))
+                note(root, f, scrubbed)
     if not rename_top:
         return clean_folder_path
     parent   = os.path.dirname(clean_folder_path)
     basename = os.path.basename(clean_folder_path)
     scrubbed_basename = scrub_one(basename)
     if scrubbed_basename != basename:
-        new_path = os.path.join(parent, scrubbed_basename)
-        if os.path.abspath(new_path) in {os.path.abspath(p) for p in live}:
-            new_path = os.path.join(parent, free(parent, scrubbed_basename))
-        try:
-            if os.path.exists(new_path):
-                shutil.rmtree(new_path)
-            os.rename(clean_folder_path, new_path)
-            return new_path
-        except Exception as e:
-            print(f"[!] Could not rename extraction folder: {e}", file=sys.stderr)
+        others = {os.path.abspath(p) for p in live}
+        new_path = os.path.join(parent, free_name(
+            scrubbed_basename, lambda n: os.path.abspath(os.path.join(parent, n)) in others))
+        if os.path.exists(new_path):
+            print(f"[!] Replacing existing output: {new_path}", file=sys.stderr)
+            shutil.rmtree(new_path)
+        os.rename(clean_folder_path, new_path)
+        if clean_folder_path in unfinished:
+            unfinished.remove(clean_folder_path)
+            unfinished.add(new_path)
+        return new_path
     return clean_folder_path
 
 
 _CLUSTER_REPORT_FILES = {'cib.xml', 'ha-log.txt', 'crm_mon.txt', 'members.txt',
                          'sysinfo.txt', 'analysis.txt'}
+
+
+def coverage(hits, root, renames):
+    """{file of the output: what was replaced in it}, for --report."""
+    out = {}
+    for path in sorted(hits):
+        if path.startswith(root + os.sep):
+            now = ''
+            for part in os.path.relpath(path, root).split(os.sep):
+                now = os.path.join(now, part)
+                now = renames.get(now, now)
+            out[now] = sorted(hits[path])
+    return out
 
 
 def input_class(file_list):
@@ -808,8 +1136,3 @@ def input_class(file_list):
     if 'basic-environment.txt' in names:
         return 0
     return 1 if names & _CLUSTER_REPORT_FILES else 2
-
-
-def is_supportconfig_folder(file_list):
-    basenames = {os.path.basename(f) for f in file_list}
-    return 'basic-environment.txt' in basenames

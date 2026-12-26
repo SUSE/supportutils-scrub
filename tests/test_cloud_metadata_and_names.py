@@ -16,15 +16,16 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'src'))
 
 from supportutils_scrub.hostname_scrubber import HostnameScrubber
-from supportutils_scrub.pipeline import (extract_hostnames,
-                                         rename_extraction_paths, scrub_name)
+from supportutils_scrub import pipeline
+from supportutils_scrub.pipeline import (build_chain, extract_hostnames,
+                                         rename_extraction_paths)
+from supportutils_scrub.scrub_config import ScrubConfig
+
+CONFIG = ScrubConfig()
 
 
-class _Cfg:
-    """The one field preserved_hostnames() reads."""
-
-    def __init__(self, preserve=""):
-        self.hostname_preserve = preserve
+def scrub_name(name, hosts, domains=None):
+    return pipeline.scrub_name(name, build_chain({"hostname": hosts, "domain": domains}, CONFIG), CONFIG)
 
 
 def _hosts_file(tmp_path, body):
@@ -128,14 +129,14 @@ def test_a_name_in_another_case_is_renamed_like_the_text_is():
 
 
 def test_a_domain_is_not_matched_inside_a_longer_label():
-    assert scrub_name("notexample.com.txt", {}, domain_dict={"example.com": "domain_0.aaa"}) \
+    assert scrub_name("notexample.com.txt", {}, {"example.com": "domain_0.aaa"}) \
         == "notexample.com.txt"
 
 
 def test_the_preserve_list_from_the_config_reaches_the_rename(tmp_path):
     """hostname_preserve promised 'never obfuscated'. It was honoured in the
     parallel path only, so in a default run it renamed the file anyway."""
-    cfg = _Cfg("buildhost")
+    cfg = ScrubConfig(hostname_preserve="buildhost")
     tree = tmp_path / "sc"
     (tree / "sub").mkdir(parents=True)
     (tree / "sub" / "buildhost.txt").write_text("x")
@@ -143,8 +144,8 @@ def test_the_preserve_list_from_the_config_reaches_the_rename(tmp_path):
                            config=cfg)
     assert "buildhost" not in hd
     renames = []
-    rename_extraction_paths(str(tree), {"buildhost": "hostname_5"},
-                            rename_top=False, config=cfg, renames=renames)
+    rename_extraction_paths(str(tree), build_chain({"hostname": {"buildhost": "hostname_5"}}, cfg),
+                            cfg, rename_top=False, renames=renames)
     assert renames == []
     assert (tree / "sub" / "buildhost.txt").exists()
 
@@ -156,8 +157,8 @@ def test_a_rename_is_reported_with_both_names(tmp_path):
     (tree / "public_cloud").mkdir(parents=True)
     (tree / "public_cloud" / "myhost-notes.txt").write_text("x")
     renames = []
-    rename_extraction_paths(str(tree), {"myhost": "hostname_0"},
-                            rename_top=False, renames=renames)
+    rename_extraction_paths(str(tree), build_chain({"hostname": {"myhost": "hostname_0"}}, CONFIG),
+                            CONFIG, rename_top=False, renames=renames)
     assert renames == [(os.path.join("public_cloud", "myhost-notes.txt"),
                         os.path.join("public_cloud", "hostname_0-notes.txt"))]
 

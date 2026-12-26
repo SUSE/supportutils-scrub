@@ -1,5 +1,6 @@
 # audit.py — mapping I/O, audit trail, reports
 
+import contextlib
 import os
 import sys
 import json
@@ -73,13 +74,31 @@ def load_mappings_file(path):
         sys.exit(1)
 
 
-def save_mappings(args, dataset_path, dataset_dict):
+def own_path(path, ext=''):
+    """path, made for this run alone: a run that started in the same second
+    has the same name, and without its mapping no output can be read back."""
+    with contextlib.suppress(OSError):          # said by what writes it
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    try:
+        os.close(os.open(path + ext, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except FileExistsError:
+        base, kind = path.rsplit('_', 1)
+        path = f'{base}_{os.getpid()}_{kind}'
+    except OSError:
+        pass
+    return path
+
+
+def save_mappings(args, dataset_path, dataset_dict, again=False):
     if args.no_mappings:
         print("[!] Mapping file not written (--no-mappings).", file=_err)
         return None
+    encrypt = getattr(args, '_enc_passphrase', None)
+    if not getattr(args, 'preload', False) and not again:       # preload rewrites --mappings in place
+        dataset_path = own_path(dataset_path, '.enc' if encrypt else '')
     # Raises on failure: never fall back to a plaintext mapping, and never
     # report a mapping that was not written.
-    if getattr(args, '_enc_passphrase', None):
+    if encrypt:
         return Translator.save_datasets_encrypted(
             dataset_path, dataset_dict, args._enc_passphrase)
     Translator.save_datasets(dataset_path, dataset_dict)
@@ -158,15 +177,21 @@ def write_report(report_path, archives, version, verify_findings=None):
         'hostname':  socket.gethostname(),
         'archives':  archives,
     }
-    if verify_findings:
+    if verify_findings is not None:
         data['verify'] = {
             'total_findings': len(verify_findings),
             'findings': verify_findings,
         }
     try:
+        if os.path.isfile(report_path) and os.path.getsize(report_path):
+            with open(report_path, 'rb') as f:      # --report-file next.txz: the file name was left out
+                if not f.read(99).startswith(b'{\n  "tool": "supportutils-scrub"'):
+                    raise FileExistsError('it is not a report, so it is not overwritten')
         with open_private(report_path) as f:
             json.dump(data, f, indent=2)
         what = 'Report of every finding' if verify_findings else 'Coverage report'
         print(f"[✓] {what} written to:  {report_path}", file=_err)
+        return True
     except Exception as e:
         print(f"[!] Could not write report to {report_path}: {e}", file=sys.stderr)
+        return False

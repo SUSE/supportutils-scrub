@@ -1,4 +1,5 @@
-# parallel.py — opt-in (--jobs) process-parallel scrubbing.
+# parallel.py — process-parallel search for names (up to four processes
+# by default) and, opt-in (--jobs), scrubbing.
 #
 # Why processes and not threads: the scrub phase is CPU-bound regex and Python's
 # `re` holds the GIL, so threads give no speedup. Why this particular shape: the
@@ -25,29 +26,39 @@
 # per worker process (ProcessPoolExecutor has no initializer on Python 3.6),
 # instead of pickling the multi-MB dict into every task.
 #
-# The default serial path (--jobs 1) is unchanged and does not use this module.
+# Without --jobs the scrub itself is serial and does not use this module.
 
+import concurrent.futures
 import os
 import sys
 import time
 import pickle
+import itertools
+import multiprocessing
 import shutil
 import tempfile
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
+from supportutils_scrub.extractor import remove_unfinished, unfinished
 from supportutils_scrub.ip_scrubber import IPScrubber
-from supportutils_scrub.pipeline import build_chain, merge_state
+from supportutils_scrub.learn import Names
+from supportutils_scrub import pipeline
+from supportutils_scrub.pipeline import _text_segments, build_chain, merge_state
 import subprocess
 from supportutils_scrub.processor import (
     FileProcessor, BINARY_SA_PATTERN, BINARY_OBJ_PATTERN, _SCRUB_INFO_HEADER,
-    compressed_opener, compression_magic_ok, is_memory_dump, is_archive_name,
-    looks_binary, is_binary_head, _TEXT_PROBE, COMPRESS_LEVEL, open_compressed_out, writes_plain,
+    compressed_opener, compression_magic_ok,
+    looks_binary, is_binary_head, text_probe, _gzip_header_names, written, COMPRESS_LEVEL, open_compressed_out, writes_plain,
+    line_cut, single_file_compression, stop_if_disk_full,
 )
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
+from supportutils_scrub.translator import open_private
 
-_BATCHES_PER_WORKER = 8   # small-file tasks per worker (verify uses 4)
+_BATCHES_PER_WORKER = 8   # small-file tasks per worker
 _CHUNK_THRESHOLD = 32 * 1024 * 1024
 _CHUNK_MIN = 8 * 1024 * 1024
+_CHUNK_MAX = 64 * 1024 * 1024      # a worker takes about eight times its piece of memory
 # A compressed single-file log above this many bytes ON DISK is staged to a
 # plain temporary file and scrubbed across the pool like any big file. Below
 # it the in-worker streaming path (one task) is cheaper than the staging.
@@ -114,11 +125,13 @@ def _discover_chunk(payload):
     is stateless, so per-chunk results concatenated in order are equivalent
     to whole-file discovery (replay dedups repeats via its cache)."""
     path, start, end, config = payload
-    ip = IPScrubber(config, mappings={})
+    collector = _IPDiscoverCollector(config)
     with open(path, 'rb') as f:
         f.seek(start)
         data = f.read(end - start)
-    return ip.discover(data.decode('utf-8', errors='surrogateescape'))
+    FileProcessor(config, [collector], learn_only=True)._scrub_content(
+        data.decode('utf-8', errors='surrogateescape'), os.path.basename(path), None)
+    return collector.results.get(None, ([], []))
 
 
 # --- worker-side context ----------------------------------------------------
@@ -166,23 +179,20 @@ def _scrub_batch(payload):
     hits = {}
     times = []
     failed = []
-    # Per-file output from process_file is noisy when interleaved; silence it.
-    devnull = open(os.devnull, 'w')
+    # What process_file prints names a removed file. Standard output is the
+    # parent's, which prints nothing but the output folder there with --quiet.
     saved_stdout = sys.stdout
-    sys.stdout = devnull
+    sys.stdout = sys.stderr
     try:
         for path in batch:
-            before = {s.name: len(s.mapping) for s in fp.scrubbers}
             t0 = time.perf_counter()
             if not fp.process_file(path, logger, verbose):
                 failed.append(path)
             times.append((os.path.basename(path), time.perf_counter() - t0))
-            grew = [name for name, prev in before.items() if len(fp[name].mapping) > prev]
-            if grew:
-                hits[path] = grew
+            if fp.hits:
+                hits[path] = fp.hits
     finally:
         sys.stdout = saved_stdout
-        devnull.close()
 
     diffs, extra = _map_diffs(fp, base_keys)
     return diffs, hits, extra, times, failed
@@ -201,34 +211,34 @@ def _scrub_chunk(payload):
     # surrogateescape: bytes that are not UTF-8 go back out as they came in
     text = data.decode('utf-8', errors='surrogateescape')
 
-    before = {s.name: len(s.mapping) for s in fp.scrubbers}
+    fp.hits = set()
     scrubbed = fp._scrub_content(text, os.path.basename(path), logger)
-    grew = [name for name, prev in before.items() if len(fp[name].mapping) > prev]
 
     part_path = f"{path}.scrubpart{idx:05d}"
     with open(part_path, 'wb') as pf:
         pf.write(scrubbed.encode('utf-8', errors='surrogateescape'))
 
     diffs, extra = _map_diffs(fp, base_keys)
-    return (path, idx, part_path, scrubbed != text, diffs, extra, grew,
+    return (path, idx, part_path, scrubbed != text, diffs, extra, fp.hits,
             time.perf_counter() - t0)
 
 
 def _chunk_bounds(path, jobs):
-    """Split a file into line-aligned (start, end) byte ranges. Splitting only
-    at newlines keeps every scrubber's view intact — all patterns match within
-    a single line. Safe for UTF-8: no multi-byte sequence contains 0x0A."""
+    """Split a file into line-aligned (start, end) byte ranges."""
     size = os.path.getsize(path)
-    target = max(_CHUNK_MIN, size // (jobs * 2) + 1)
+    target = min(max(_CHUNK_MIN, size // (jobs * 2) + 1), _CHUNK_MAX)
     bounds = []
     with open(path, 'rb') as f:
         pos = 0
         while pos < size:
             end = min(pos + target, size)
             if end < size:
-                f.seek(end)
-                f.readline()
-                end = f.tell()
+                near = max(pos, end - (1 << 20))
+                f.seek(near)
+                cut = line_cut(f.read(end - near))
+                if not cut:
+                    f.readline()
+                end = near + cut if cut else f.tell()
             bounds.append((pos, end))
             pos = end
     return bounds
@@ -244,13 +254,9 @@ def _is_chunkable(path):
             return False
     except OSError:
         return False
-    # Only text is split and scrubbed in pieces. A dump, a core, an archive
-    # left whole for carrying one, or any other binary (a dump part with no
-    # header of its own, a packet capture, a database: NUL bytes in the head)
-    # would be rewritten as text; unchunked it reaches process_file, which
-    # leaves it unchanged and says so.
-    return not (is_archive_name(base) or is_memory_dump(path)
-                or looks_binary(path))
+    # Only text is split and scrubbed in pieces. A binary file would be
+    # rewritten as text; unchunked it reaches process_file, which removes it.
+    return not looks_binary(path)
 
 
 def _assemble_chunks(path, parts, changed):
@@ -287,13 +293,12 @@ def _stageable_compressed(path):
         return None
     if not compression_magic_ok(path, comp[0]):
         return None                     # misnamed: process_file handles it
-    # Only a text payload is staged: a compressed dump, core or other binary
-    # would be decompressed, scrubbed as text and recompressed over itself.
-    # Left to the in-worker stream path, which probes the same head and
-    # leaves it unchanged.
+    # Only a text payload is staged: a compressed binary file would be
+    # decompressed, scrubbed as text and recompressed over itself.
+    # Left to the in-worker stream path, which probes the same head.
     try:
         with comp[1](path, 'rb') as f:
-            head = f.read(_TEXT_PROBE)
+            head = text_probe(f.read)
     except MemoryError:
         raise
     except Exception:
@@ -321,8 +326,9 @@ def _stage_compressed(path, comp, logger):
     per core a 3.3 GB payload took 27 minutes and set every scrub's p99."""
     ext, opener = comp
     staged = path + _STAGE_SUFFIX
+    unfinished.add(staged)          # raw, and in place it stands in the user's folder
     try:
-        with opener(path, 'rb') as src, open(staged, 'wb') as out:
+        with opener(path, 'rb') as src, open_private(staged, 'wb') as out:
             n = 0
             while True:
                 block = src.read(_STAGE_BLOCK)
@@ -389,6 +395,7 @@ def _recompress(staged, path, ext, opener, logger):
             os.remove(tmp)
         except OSError:
             pass
+        stop_if_disk_full(e)
         return False
 
 
@@ -404,7 +411,7 @@ def _finish_staged(path, staged, ext, opener, changed, decompress, logger):
             os.replace(staged, plain_path)
             os.remove(path)
             return True
-        if changed:
+        if changed or _gzip_header_names(path, ext):
             return _recompress(staged, path, ext, opener, logger)
         return True
     finally:
@@ -414,8 +421,39 @@ def _finish_staged(path, staged, ext, opener, changed, decompress, logger):
             pass
 
 
+class ProcessPoolExecutor(concurrent.futures.ProcessPoolExecutor):
+    """Its processes are forks: they have what the run knows. Says in plain
+    words that a worker was killed, at whichever task it shows."""
+
+    def __init__(self, max_workers):
+        if sys.version_info < (3, 7):           # knows no other way
+            super().__init__(max_workers)
+        else:
+            super().__init__(max_workers, mp_context=multiprocessing.get_context('fork'))
+
+    def __exit__(self, kind, e, tb):
+        # when a fork fails, nobody would ever end those that were started
+        thread = getattr(self, '_executor_manager_thread', None) or getattr(self, '_queue_management_thread', None)
+        if not (thread and thread.is_alive()):
+            for worker in (self._processes or {}).values():
+                worker.terminate()
+                worker.join()
+        super().__exit__(kind, e, tb)
+        if isinstance(e, BrokenProcessPool):
+            raise RuntimeError("a worker process was killed, probably because the memory "
+                               "ran out: run it again with fewer --jobs") from e
+
+
 def _ready():
     return True
+
+
+def _stop_if_broken(e):
+    """Give up when the disk is full or a worker was killed: every task
+    behind that one fails too, and almost nothing would be left to ship."""
+    stop_if_disk_full(e)
+    if isinstance(e, BrokenProcessPool):
+        raise e
 
 
 def _stage_one(path, logger):
@@ -435,6 +473,7 @@ def _finish_big(path, parts, changed, staged, decompress, logger):
         _assemble_chunks(path, parts, changed)
     except Exception as e:
         logger.error(f"could not reassemble {path}: {e}")
+        stop_if_disk_full(e)
         return False
     if staged is None:
         return True
@@ -442,20 +481,49 @@ def _finish_big(path, parts, changed, staged, decompress, logger):
     return _finish_staged(orig, path, ext, opener, changed, decompress, logger)
 
 
-def _balanced_batches(files, n):
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _balanced_batches(files, n, size=_size):
     """Split files into n buckets balanced by size (largest-first round-robin)."""
-    def _size(p):
-        try:
-            return os.path.getsize(p)
-        except OSError:
-            return 0
     buckets = [[] for _ in range(n)]
     loads = [0] * n
-    for path in sorted(files, key=_size, reverse=True):
+    for path in sorted(files, key=size, reverse=True):
         i = loads.index(min(loads))
         buckets[i].append(path)
-        loads[i] += _size(path)
+        loads[i] += size(path)
     return [b for b in buckets if b]
+
+
+def _learn_batch(payload):
+    """(file, segment number, its names), for every parts-th segment."""
+    files, part, parts, loose = payload
+    return [(path, n, Names([segment], loose)) for path in files for n, segment in
+            itertools.islice(enumerate(_text_segments([path])), part, None, parts)]
+
+
+def learn_in_parallel(report_files, jobs, loose=False):
+    """Names(_text_segments(report_files), loose), read by several processes.
+    A big log is shared out by segment: each process unpacks it, which costs
+    little next to the search."""
+    big = [p for p in report_files if os.access(p, os.R_OK) and _size(p) > (
+        _COMPRESSED_CHUNK_THRESHOLD if single_file_compression(p) else pipeline._PRESCAN_SEG_BYTES)]
+    small = sorted(set(report_files) - set(big))
+    tasks = [([p], part, jobs, loose) for p in big for part in range(jobs)]
+    tasks += [(batch, 0, 1, loose)
+              for batch in _balanced_batches(small, jobs * _BATCHES_PER_WORKER)]
+    with ProcessPoolExecutor(max_workers=jobs) as pool:
+        found = [names for part in pool.map(_learn_batch, tasks) for names in part]
+    # in the order one process reads them, so the pseudonyms are the same
+    place = {path: i for i, path in enumerate(report_files)}
+    merged = Names(loose=loose)
+    for _path, _n, names in sorted(found, key=lambda f: (place[f[0]], f[1])):
+        merged.add(names)
+    return merged
 
 
 def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
@@ -473,7 +541,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         discover/replay pre-pass, then fans the full chain out to workers.
 
     Returns (merged_mappings, file_hits, file_times): file_hits is {path:
-    [scrubber names whose mapping grew]}, file_times [(basename, wall
+    {the scrubbers that changed it}}, file_times [(basename, wall
     seconds)] per scrubbed file (chunked files summed).
     """
     jobs = max(1, jobs)
@@ -559,6 +627,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         small_files = [p for p in report_files if p not in big_set]
 
         fd, ctx_path = tempfile.mkstemp(prefix='supportutils-scrub-ctx-', suffix='.pkl')
+        unfinished.add(ctx_path)
         # det_key and the other plain values travel too
         merged = {k: dict(v) if isinstance(v, dict) else v for k, v in frozen.items()}
         unscrubbed = []
@@ -580,6 +649,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
             chunk_futures = []
             for path in big_files:
                 for idx, (start, end) in enumerate(_chunk_bounds(path, jobs)):
+                    unfinished.add(f"{path}.scrubpart{idx:05d}")
                     chunk_futures.append(
                         (path, ex.submit(_scrub_chunk, (ctx_path, path, idx, start, end))))
 
@@ -603,6 +673,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
                 except Exception as e:
                     # the file stays unscrubbed: skip its assembly
                     logger.error(f"chunk scrub failed for {fut_path}: {e}")
+                    _stop_if_broken(e)
                     chunk_failed.add(fut_path)
                     continue
                 chunk_results.append(res)
@@ -627,6 +698,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
                 except Exception as e:
                     # how far the worker got is unknown: none of it ships
                     logger.error(f"scrub task failed for {len(batch)} file(s): {e}")
+                    _stop_if_broken(e)
                     unscrubbed.extend(batch)
                     continue
                 unscrubbed.extend(bad)
@@ -636,20 +708,21 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
                 file_hits.update(hits)
                 file_times.extend(times)
 
-            for path, idx, part_path, changed, diffs, extra, grew, secs in chunk_results:
+            for path, idx, part_path, changed, diffs, extra, hits, secs in chunk_results:
                 chunk_times[path] = chunk_times.get(path, 0.0) + secs
                 for name, d in diffs.items():
                     merged.setdefault(name, {}).update(d)
                 merged.setdefault('ipv6_subnet', {}).update(extra.get('ipv6_subnet', {}))
-                if grew:
+                if hits:
                     orig = staged_map[path][0] if path in staged_map else path
-                    file_hits[orig] = sorted(set(file_hits.get(orig, [])) | set(grew))
+                    file_hits.setdefault(orig, set()).update(hits)
 
             for path, fut in finishing:
                 try:
                     ok = fut.result() and path not in chunk_failed
                 except Exception as e:
                     logger.error(f"could not finish {path}: {e}")
+                    stop_if_disk_full(e)
                     ok = False
                 if not ok:
                     # on failure the original is left untouched, i.e. raw
@@ -660,10 +733,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
                     os.remove(st)
                 except OSError:
                     pass
-            try:
-                os.unlink(ctx_path)
-            except OSError:
-                pass
+            remove_unfinished(ctx_path)
 
     for path, secs in chunk_times.items():
         name = os.path.basename(staged_map[path][0] if path in staged_map else path)
@@ -675,4 +745,4 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
     merged['state'] = frozen['state']
     if failed is not None:
         failed.extend(unscrubbed)
-    return merged, file_hits, file_times
+    return merged, {written(p): h for p, h in file_hits.items() if p not in unscrubbed}, file_times

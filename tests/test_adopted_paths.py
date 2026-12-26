@@ -6,8 +6,9 @@ in its name while sibling content was scrubbed."""
 import os
 
 from supportutils_scrub.pipeline import (
-    extract_hostnames, extract_hostnames_from_adopted_paths,
+    build_chain, extract_hostnames, extract_hostnames_from_adopted_paths,
     rename_extraction_paths)
+from supportutils_scrub.scrub_config import ScrubConfig
 
 
 def _mk(p, content=""):
@@ -42,7 +43,9 @@ def test_end_to_end_rename_covers_adopted_dir(tmp_path):
     _mk(str(root / "crm_report" / "node2.customer.example" / "sysinfo.txt"))
     harvested = extract_hostnames_from_adopted_paths(str(root))
     hostname_dict = extract_hostnames([], harvested, {})
-    renamed = rename_extraction_paths(str(root), hostname_dict, rename_top=False)
+    config = ScrubConfig()
+    renamed = rename_extraction_paths(str(root), build_chain({"hostname": hostname_dict}, config),
+                                      config, rename_top=False)
     leftovers = []
     for base, dirs, files in os.walk(renamed):
         for n in dirs + files:

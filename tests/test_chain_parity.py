@@ -48,3 +48,17 @@ def test_auth_runs_before_email():
 def test_no_duplicate_scrubbers():
     names = _names()
     assert len(names) == len(set(names)), names
+
+
+def test_email_runs_before_keyword():
+    """jdoe@keyword_1.example.com is no address any more."""
+    names = [s.name for s in _build_chain({'keyword': {'acme': 'keyword_1'}}, ScrubConfig(),
+                                          deterministic=True, include_ldap=True)]
+    assert names.index('email') < names.index('keyword') < names.index('hostname')
+
+
+def test_a_keyword_leaves_the_pseudonyms_before_it_alone():
+    from supportutils_scrub.keyword_scrubber import KeywordScrubber
+    s = KeywordScrubber(cmd_keywords=["mail", "secret"])
+    assert s.scrub("mail email_1@scrubbed.local SCRUBBED_SECRET_2 Secret") == \
+        "keyword_1 email_1@scrubbed.local SCRUBBED_SECRET_2 keyword_2"

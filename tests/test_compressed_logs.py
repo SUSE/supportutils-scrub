@@ -4,6 +4,7 @@ content. Regression tests for rotated logs coming back as plain text under a
 
 import bz2
 import gzip
+import io
 import lzma
 import os
 
@@ -13,7 +14,7 @@ from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub import processor as processor_mod
 from supportutils_scrub.processor import (
     FileProcessor, compression_magic_ok, find_format_mismatches,
-    read_compressed_text, _SCRUB_INFO_HEADER,
+    _SCRUB_INFO_HEADER,
 )
 from supportutils_scrub.ip_scrubber import IPScrubber
 
@@ -88,17 +89,15 @@ def test_plain_text_under_xz_name_is_scrubbed_and_renamed(tmp_path):
     assert any("not a xz stream" in e for e in logger.errors)
 
 
-def test_misnamed_binary_is_left_alone_and_reported(tmp_path):
+def test_misnamed_binary_is_removed(tmp_path):
     # a zstd stream under an .xz name: not xz, not text either
     path = tmp_path / "logging.xz"
-    payload = b"\x28\xb5\x2f\xfd\x00\x58" + bytes(range(200))
-    path.write_bytes(payload)
-
-    logger = _scrub(path)
-
-    assert path.read_bytes() == payload
-    assert any("nor text" in e for e in logger.errors)
+    path.write_bytes(b"\x28\xb5\x2f\xfd\x00\x58" + bytes(range(200)))
     assert [ext for _p, ext in find_format_mismatches(str(tmp_path))] == ['.xz']
+
+    _scrub(path)
+
+    assert not path.exists()
 
 
 def test_misnamed_file_keeps_its_name_when_the_plain_name_is_taken(tmp_path):
@@ -112,17 +111,14 @@ def test_misnamed_file_keeps_its_name_when_the_plain_name_is_taken(tmp_path):
     assert (tmp_path / "reposync.log").read_text() == "other file\n"
 
 
-def test_binary_payload_is_left_alone(tmp_path):
-    payload = b"\x00\x01\x02" + b"8.8.8.8" + bytes(range(128, 200))
-    path = tmp_path / "core.xz"
+def test_binary_payload_is_removed(tmp_path):
+    path = tmp_path / "state.xz"
     with lzma.open(path, 'wb') as f:
-        f.write(payload)
+        f.write(b"\x00\x01\x02" + b"8.8.8.8" + bytes(range(128, 200)))
 
-    logger = _scrub(path)
+    _scrub(path)
 
-    with lzma.open(path, 'rb') as f:
-        assert f.read() == payload
-    assert any("not text" in e for e in logger.errors)
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("ext,opener", [('.gz', gzip.open), ('.xz', lzma.open)])
@@ -232,7 +228,7 @@ class TestSegmentedStreaming:
     def _small_segments(self, monkeypatch):
         monkeypatch.setattr(processor_mod, '_SEG_BYTES', 256)
 
-    @pytest.mark.parametrize("ext,opener", FORMATS)
+    @pytest.mark.parametrize("ext,opener", FORMATS + [('', open)])
     def test_round_trip_matches_the_whole_text_scrub(self, tmp_path, ext, opener):
         path = tmp_path / f"access_log{ext}"
         with opener(path, 'wt') as f:
@@ -240,7 +236,7 @@ class TestSegmentedStreaming:
 
         _scrub(path)
 
-        assert compression_magic_ok(str(path), ext)
+        assert compression_magic_ok(str(path))
         with opener(path, 'rt') as f:
             body = f.read()
         assert "198.51." not in body
@@ -248,7 +244,7 @@ class TestSegmentedStreaming:
                                                _FakeLogger())
         assert body == _SCRUB_INFO_HEADER + expected
 
-    @pytest.mark.parametrize("ext,opener", FORMATS)
+    @pytest.mark.parametrize("ext,opener", FORMATS + [('', open)])
     def test_nothing_to_scrub_is_not_rewritten(self, tmp_path, ext, opener):
         path = tmp_path / f"quiet.log{ext}"
         with opener(path, 'wt') as f:
@@ -336,6 +332,37 @@ class TestSegmentedStreaming:
         assert "8.8.8.8" not in body
         assert any("ends before its end-of-stream" in e for e in logger.errors)
 
+    def test_a_plain_log_of_many_segments_is_not_read_whole(self, tmp_path, monkeypatch):
+        sizes, scrub = [], FileProcessor._scrub_content
+        monkeypatch.setattr(FileProcessor, '_scrub_content',
+                            lambda self, text, *rest: sizes.append(len(text)) or scrub(self, text, *rest))
+        small, big = tmp_path / "small.log", tmp_path / ("n" * 251 + ".log")
+        small.write_text(self.LINES[:2000])
+        _scrub(small)
+        assert sizes == [2000]              # a listing cut in two loses its heading
+        big.write_text(self.LINES)
+        big.chmod(0o640)
+        _scrub(big)
+        assert max(sizes[1:]) < 512 and sum(sizes[1:]) == len(self.LINES)
+        assert "198.51." not in big.read_text() and big.stat().st_mode & 0o777 == 0o640
+        assert sorted(os.listdir(str(tmp_path))) == sorted([small.name, big.name])
+
+    def test_a_plain_log_that_cannot_be_read_to_its_end(self, tmp_path):
+        path = tmp_path / "big.log"
+        path.write_text(self.LINES)
+
+        class Failing(io.FileIO):
+            def read(self, n=-1):
+                if self.tell():
+                    raise OSError(5, "Input/output error")
+                return super().read(n)
+        logger = _FakeLogger()
+        fp = _processor()
+        assert fp._scrub_compressed_stream(str(path), path.name, '', Failing, logger, False, logger.error) == 'damaged'
+        fp._scrub_compressed_stream = lambda *_: 'damaged'
+        assert fp.process_file(str(path), logger, False) is False
+        assert path.read_text() == self.LINES and "NOT scrubbed" in logger.errors[-1]
+
     def test_no_scrubtmp_left_behind(self, tmp_path):
         path = tmp_path / "big.xz"
         with lzma.open(path, 'wt') as f:
@@ -347,10 +374,11 @@ class TestSegmentedStreaming:
 
 
 class TestMemoryErrorIsNotTruncation:
-    def test_read_compressed_text_reraises(self, tmp_path):
+    def test_a_healthy_stream_is_not_salvaged(self, tmp_path, monkeypatch):
         path = tmp_path / "a.xz"
         with lzma.open(path, 'wt') as f:
-            f.write("healthy stream\n")
+            f.write("8.8.8.8 healthy stream\n")
+        before = path.read_bytes()
 
         class _Boom:
             def __enter__(self):
@@ -362,29 +390,7 @@ class TestMemoryErrorIsNotTruncation:
             def read(self, n=-1):
                 raise MemoryError
 
-        with pytest.raises(MemoryError):
-            read_compressed_text(str(path), '.xz', lambda p, m: _Boom())
-
-
-class TestReadCompressedText:
-    def test_status_ok(self, tmp_path):
-        path = tmp_path / "a.xz"
-        with lzma.open(path, 'wt') as f:
-            f.write("hello\n")
-        assert read_compressed_text(str(path), '.xz', lzma.open) == ("hello\n", 'ok')
-
-    def test_status_not_a_stream(self, tmp_path):
-        path = tmp_path / "a.xz"
-        path.write_text("hello\n")
-        assert read_compressed_text(str(path), '.xz', lzma.open) == (None, 'not-a-stream')
-
-    def test_status_binary(self, tmp_path):
-        path = tmp_path / "a.gz"
-        with gzip.open(path, 'wb') as f:
-            f.write(b"\x00\x01\x02")
-        assert read_compressed_text(str(path), '.gz', gzip.open) == (None, 'binary')
-
-    def test_empty_file_is_not_a_stream(self, tmp_path):
-        path = tmp_path / "a.bz2"
-        path.write_bytes(b"")
-        assert read_compressed_text(str(path), '.bz2', bz2.open) == (None, 'not-a-stream')
+        once = iter([_Boom()])
+        monkeypatch.setitem(processor_mod._COMPRESS_OPENERS, '.xz', lambda p, m: next(once, None) or lzma.open(p, m))
+        assert _processor().process_file(str(path), _FakeLogger(), False) is False
+        assert path.read_bytes() == before

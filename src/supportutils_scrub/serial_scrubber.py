@@ -1,8 +1,8 @@
 # serial_scrubber.py
 import re
-from supportutils_scrub.fastsub import fold, gsub, iter_at, literals
-from supportutils_scrub.scrubber import Scrubber
-from supportutils_scrub.trie_re import build_trie_pattern
+from itertools import chain
+from supportutils_scrub.fastsub import ALNUM, WordList, _edited, fold, giter, iter_at, key
+from supportutils_scrub.scrubber import FAKE_RE, Scrubber
 
 _SKIP_VALUES = frozenset({
     '', 'not specified', 'not present', 'unknown', 'n/a', 'none',
@@ -16,8 +16,15 @@ _SKIP_VALUES = frozenset({
     'empty', 'oem', 'o.e.m.', '0123456789', '123456789',
 })
 
+# What a number may follow without a gap: IBM,02..., nvmexpress:12345678...,
+# and that of a disk its type: scsi-3600a..., wwn-0x600a..., in a unit scsi\\x2d3600a...
+_FRONT = (r'(?<=IBM,02)|(?<=nvmexpress:[0-9a-f]{8})'
+          r'|(?:(?<=(?<![a-z0-9])3)|(?<=\\x2d3)|(?<=(?<![a-z0-9])0x)|(?<=\\x2d0x))'
+          r'(?=(?:[0-9a-f]{16}){1,2}(?![a-z0-9]))')
+
 _NULL_UUID_RE = re.compile(r'^0{8}-0{4}-0{4}-0{4}-0{12}$')
 _UUID_RE      = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+_CERT_RE      = re.compile(r'\d+ \(0x[0-9a-f]+\)')      # Serial Number: 4096 (0x1000)
 
 # Serials are matched as SUBSTRINGS across the whole capture, so a short or
 # punctuation-only DMI placeholder is catastrophic: "Serial Number: -" (a common
@@ -28,12 +35,37 @@ _UUID_RE      = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a
 _MIN_SERIAL_ALNUM = 4
 
 _LABELED_RE = re.compile(
-    r'^(?P<prefix>\s*(?:Serial\s+Number|Asset\s+Tag|Part\s+Number|UUID)\s*:\s*)(?P<value>\S[^\n]*)$',
+    r'^(?P<prefix>\s*(?:Serial\s+Number|Hardware\s+Serial|Part\s+Number|(?:Product\s+)?(?:Asset\s+Tag|UUID))[ \t]*:[ \t]*)'
+    r'(?P<value>\S[^\n]*)$',
     re.IGNORECASE | re.MULTILINE,
 )
+# The same from hwinfo, ipmitool, ethtool, nvme, multipath, hdparm, lspci, lsusb,
+# udev, sysfs, the X server, the kernel, smartd, hostnamectl and the tools of the
+# RAID controllers. The one of a USB root hub is its PCI address, which stays.
+_OTHER_RE = re.compile(
+    r'(?i)(?:serial(?:(?: id)?:(?= ")|  +:|[ _]?n(?:umber|o)"?[. ]*[:=]|_short=|(?:_?num)? +=(?= ")|(?<=iserial) +[1-9]\d* )'
+    r'|: serial = (?:\d\d )?|_(?:scsi|ident)_serial=|machine id:|\nsn +[:=]|vendor sn +:| s/n:|\(sn:)'
+    r'[ \t]*"?(?P<value>(?!drive-)(?=[a-z-]*\d)[a-z0-9-]{7,})(?=["\s,)]|\Z)(?! \(0x)')
+
+# IBM Power in lscfg and lparcfg (behind 02) and in location codes, IBM Z in /proc/sysinfo
+_IBM_RE = re.compile(r'(?:Serial N(?:o|umber)\.{2,}|serial_number=IBM,(?:02)?|Sequence Code: +'
+                     r'|\bU(?:[5789]|E(?:MX|NZ|SL))\w{1,3}\.\w{3}\.(?=\w{7}\b))(?P<value>\w{5,})')
+# of a guest in its XML, on the command line of qemu, from libvirtd and in the
+# audit log; of a NetApp filer, an NVMe disk (behind which nvme list shows how full
+# it is, df and pvs something else) or host; the number of a Windows domain
+_NOTED_RE = re.compile(
+    r"(?:<serial>|<entry name='serial'>|:sn\.|<uuid>|nvmexpress:uuid:|\bS-1-5-21-"
+    r"|(?<![\w-])-uuid |,serial=|matching uuid '|name='[^'\n]{0,99}' uuid='?"
+    r'|"serial":"|\[VU\] Vendor specific: |vm="[^"\n]{0,99}" uuid='
+    r'|/dev/nvme\d+n\d+ +(?=[^\n]{0,120}B / )(?:/dev/ng\d+n\d+ +)?)'
+    r'(?P<value>(?<=-21-)\d{1,10}-\d{1,10}-\d{1,10}|(?=[A-Za-z-]*\d)[A-Za-z0-9-]{8,})')
+# hwinfo shows the SMBIOS table as bytes as well, with the serial number in it;
+# the UUID is in type 1, and what a vendor puts into its own types is unknown
+_SMBIOS_RE = re.compile(r'(----- SMBIOS Structure Table [^\n]{0,60}\n)(?:  [0-9a-f]+  [^\n]*\n)+')
+_SMBIOS_TYPE_RE = re.compile(r'(\n  type 0x(?:01|[89a-f][0-9a-f]) \[0x[0-9a-f]{4}\]:)(?: [0-9a-f]{2})+')
 
 # what a label of _LABELED_RE begins with, lowercase
-_LABEL_STARTS = ('serial', 'asset', 'part', 'uuid')
+_LABEL_STARTS = ('serial', 'asset', 'part', 'uuid', 'product', 'hardware')
 
 
 def _labeled(text):
@@ -74,7 +106,39 @@ def _is_skip(value: str) -> bool:
     # 00000000, FFFFFFFF: a blank field, and a run every UUID and hex dump has
     if len(set(alnum.lower())) == 1:
         return True
-    return False
+    return _CERT_RE.fullmatch(value.strip()) is not None
+
+
+def _places(text):
+    return chain(_labeled(text), giter(_OTHER_RE, text), giter(_IBM_RE, text), giter(_NOTED_RE, text))
+
+
+# Where "UUID:" is the machine's, not a file system's
+_UUID_FILES = {'basic-environment.txt', 'boot.txt', 'hardware.txt', 'systemd.txt', 'udev.txt',
+               'nvme.txt', 'fs-smartmon.txt', 'mpio.txt', 'lparcfg'}
+
+
+def serial_numbers(text, base='', loose=True):
+    """{serial number, asset tag or machine UUID: None} of the text of the
+    file base; loose: it came without the files around it."""
+    uuids = loose or base in _UUID_FILES or 'DMI type' in text
+    return {m.group('value').strip(): None for m in _places(text)
+            if not _is_skip(m.group('value'))
+            and (uuids or m.re is not _LABELED_RE or 'uuid' not in m.group('prefix').lower())}
+
+
+def stands_out(value):
+    """Whether value is a serial number wherever it stands. An asset tag may
+    be Dell, 10042 or Amazon EC2 as well, and the memory of a guest has the
+    number 00000001: those only go behind their label."""
+    chars = re.sub(r'[\W_]', '', value)
+    digits = len(re.findall(r'\d', chars))
+    if len(set(chars.lower())) < 5:
+        return False
+    if re.search(r'\s', value):
+        return digits > 5
+    return len(chars) > 5 and (0 < digits < len(chars) or digits > 6
+                               or not re.search('[AEIOUYaeiouy0-9]', chars))
 
 
 class SerialScrubber(Scrubber):
@@ -86,21 +150,26 @@ class SerialScrubber(Scrubber):
         if mappings:
             self.serial_dict = dict(mappings.get('serial', {}))
         self._counter = len(self.serial_dict)
-        self._re = None
-        self._re_size = -1
+        self._size = -1
 
     @property
     def mapping(self):
         return self.serial_dict
 
     def pre_scan(self, text: str) -> None:
-        for m in _labeled(text):
-            value = m.group('value').strip()
-            if _is_skip(value):
+        self.take(serial_numbers(text))
+
+    def take(self, values) -> None:
+        # an output scrubbed again keeps its pseudonyms
+        kept = {v for v in values if FAKE_RE.fullmatch(v)}
+        taken = kept.union(self.serial_dict.values())
+        for value in values:
+            if value in self.serial_dict or value in kept:
                 continue
-            if value not in self.serial_dict:
-                self.serial_dict[value] = self._make_fake(value, self._counter)
+            while self._make_fake(value, self._counter) in taken:
                 self._counter += 1
+            self.serial_dict[value] = self._make_fake(value, self._counter)
+            self._counter += 1
 
     def _make_fake(self, value: str, idx: int) -> str:
         if _UUID_RE.match(value.strip()):
@@ -108,17 +177,19 @@ class SerialScrubber(Scrubber):
         return f'SERIAL_{idx}'
 
     def scrub(self, text: str) -> str:
+        if 'SMBIOS Structure Table' in text:
+            text = _SMBIOS_RE.sub(r'\1  (removed)\n', text)
+            text = _SMBIOS_TYPE_RE.sub(r'\1 (removed)', text)
         if not self.serial_dict:
             return text
-        # Single trie-regex pass (greedy, so the longest serial wins at any
-        # position) instead of one str.replace full pass per serial. Rebuilt
-        # lazily because pre_scan keeps adding entries between scrubs.
-        if self._re is None or self._re_size != len(self.serial_dict):
-            trie = build_trie_pattern(self.serial_dict.keys())
-            if not trie:
-                return text
-            self._re = re.compile(r'(?<![A-Za-z0-9])(?:' + trie + r')(?![A-Za-z0-9])')
-            self._re_size = len(self.serial_dict)
-            self._first = literals(self.serial_dict)
-        return gsub(self._re, lambda m: self.serial_dict[m.group(0)], text,
-                    first=self._first)
+        # Rebuilt lazily because pre_scan keeps adding entries between scrubs.
+        if self._size != len(self.serial_dict):
+            self._size = len(self.serial_dict)
+            self._words = {k: v for k, v in self.serial_dict.items() if not stands_out(k)}
+            self._lookup = {key(k): v for k, v in self.serial_dict.items() if k not in self._words}
+            self._list = WordList(self._lookup, ALNUM, _FRONT)
+        if self._words:
+            found = {m.start('value'): m.group('value').strip() for m in _places(text)}
+            text = _edited(text, [(i, i + len(v), self._words[v])
+                                  for i, v in sorted(found.items()) if v in self._words])
+        return self._list.sub(lambda word, found: self._lookup[word], text)

@@ -1,24 +1,27 @@
 # processor.py
 
 import os
+import base64
 import bz2
+import errno
 import gzip
-import itertools
+import io
 import lzma
 import re
 import shutil
+import socket
 import stat
 import subprocess
-import tarfile
-import threading
 import time
 import zlib
-from supportutils_scrub import fastsub
+from supportutils_scrub import fastsub, listings
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 
 
-BINARY_SA_PATTERN = re.compile(r"^sa\d{8}(\.xz)?$")
+# sysstat names its data saDD, or saYYYYMMDD when HISTORY is above 28, and
+# compresses the older ones. The header holds the hostname.
+BINARY_SA_PATTERN = re.compile(r"^sa\d{2}(?:\d{6})?(?:\.(?:xz|gz|bz2))?$")
 BINARY_OBJ_PATTERN = re.compile(r"^.*\.obj$", re.IGNORECASE)
 # Dated text sar as sysstat compresses it (xz by default, gzip or bzip2 where
 # its ZIP setting says so). In a tree it is written back plain, as
@@ -26,7 +29,17 @@ BINARY_OBJ_PATTERN = re.compile(r"^.*\.obj$", re.IGNORECASE)
 # each sar file first bought nothing. Measured on 12 sar days (40 MB of
 # text) packed the way create_txz packs: 1.61 MB either way.
 SAR_COMPRESSED_PATTERN = re.compile(r'^sar\d{8}\.(xz|gz|bz2)$')
-SAR_PLAIN_PATTERN = re.compile(r'^sar\d{8}$')
+
+
+_DISK_FULL = {errno.ENOSPC, errno.EDQUOT, errno.EFBIG}
+
+
+def stop_if_disk_full(e):
+    """Raise e again when the disk is full. A run that went on would drop file
+    after file and still count as done: supportconfig then deletes the only
+    copy."""
+    if getattr(e, 'errno', None) in _DISK_FULL:
+        raise e
 
 
 def writes_plain(decompress, base_name):
@@ -71,7 +84,8 @@ def open_compressed_out(path, ext, opener):
 _TEXT_PROBE = 64 * 1024
 _READ_CHUNK = 1024 * 1024
 
-# Compressed payloads are scrubbed in line-aligned segments of this size, so
+# Compressed payloads, and plain files of more than eight segments, are
+# scrubbed in line-aligned segments of this size, so
 # peak memory is bounded by the segment (times the few copies re.sub makes),
 # not by the uncompressed size. Compression ratios on rotated logs reach 28:1
 # — a 120 MB salt master .xz held 3.3 GB, which as one str plus per-scrubber
@@ -79,25 +93,52 @@ _READ_CHUNK = 1024 * 1024
 _SEG_BYTES = 32 * 1024 * 1024
 
 
+def line_cut(block):
+    """Where to cut a text that goes on behind block: at a line end, for nearly
+    all patterns match within one line and no UTF-8 sequence is split. An empty
+    line near the end is the better place: a listing keeps its heading. A
+    private key stays whole. 0: nowhere in block."""
+    cut = (block.rfind(b'\n\n', len(block) // 8 * 7) + 1 or block.rfind(b'\n')) + 1
+    near = max(0, cut - 16384)
+    begin = block.rfind(b'-----BEGIN ', near, cut)
+    if begin > block.rfind(b'-----END ', near, cut):
+        cut = block.rfind(b'\n', 0, begin) + 1
+    return cut
+
+
 def _iter_line_segments(read, seg_bytes):
     """Yield decompressed bytes from read(n) in line-aligned segments of
-    roughly seg_bytes. Splitting only at newlines keeps every scrubber's view
-    intact (all patterns match within one line) and can never split a UTF-8
-    sequence; a single line longer than a segment is yielded whole."""
-    carry = b''
+    roughly seg_bytes; a single line longer than a segment is yielded whole.
+    The last block is short and needs no cut."""
+    carry = []
     while True:
         block = read(seg_bytes)
         if not block:
             break
-        buf = carry + block
-        cut = buf.rfind(b'\n')
-        if cut == -1:
-            carry = buf
-            continue
-        yield buf[:cut + 1]
-        carry = buf[cut + 1:]
-    if carry:
-        yield carry
+        cut = line_cut(block) if len(block) == seg_bytes else 0
+        if cut:
+            yield b''.join(carry) + block[:cut]
+            carry = []
+        carry.append(block[cut:])
+    if any(carry):
+        yield b''.join(carry)
+
+
+# logrotate's copytruncate leaves a hole as long as the old log where the
+# program goes on writing at its old position. A sparse lastlog has holes of
+# many gigabytes, so the search for the text behind one ends.
+_MAX_HOLE = 1024 * 1024 * 1024
+
+
+def text_probe(read):
+    """The bytes is_binary_head() decides on: the first _TEXT_PROBE of read(n),
+    or a zero and what stands behind the hole."""
+    head = read(_TEXT_PROBE)
+    hole = 0
+    while head and hole < _MAX_HOLE and not head.strip(b'\0'):
+        hole += len(head)
+        head = read(_TEXT_PROBE)
+    return b'\0' + head.lstrip(b'\0') + read(_TEXT_PROBE) if hole else head
 
 
 class _ZstdPipe:
@@ -206,7 +247,7 @@ def find_format_mismatches(root):
             if not comp:
                 continue
             path = os.path.join(dirpath, name)
-            if not compression_magic_ok(path, comp[0]):
+            if os.path.isfile(path) and not compression_magic_ok(path, comp[0]):
                 bad.append((path, comp[0]))
     return bad
 
@@ -265,17 +306,18 @@ def _salvage_decompressed(path, ext):
 # Heads that are never text, whatever else they hold: pcap (both byte orders,
 # micro and nano), pcapng, ELF, gzip, xz, zstd, bzip2, SQLite, zip, a tar
 # (ustar at offset 257), and a UTF-16 BOM: decoded as UTF-8 no scrubber would
-# match it, so it stays a reported leave rather than a silent one.
+# match it.
 _BINARY_MAGIC = (b'\xd4\xc3\xb2\xa1', b'\xa1\xb2\xc3\xd4', b'\x4d\x3c\xb2\xa1',
                  b'\xa1\xb2\x3c\x4d', b'\x0a\x0d\x0d\x0a', b'\x7fELF', b'\x1f\x8b',
                  b'\xfd7zXZ\x00', b'\x28\xb5\x2f\xfd', b'BZh', b'SQLite format 3\x00',
-                 b'PK\x03\x04', b'\xff\xfe', b'\xfe\xff')
+                 b'PK\x03\x04', b'%PDF', b'\x1f\x9d', b'\xff\xfe', b'\xfe\xff')
 _CONTROL_BYTES = bytes(b for b in range(32) if b not in b'\t\n\v\f\r\b\x1b') + b'\x7f'
 
 
-_NUL_RUN = re.compile(b'\x00+')
-# A crash leaves a zero block or two in a log; a binary format scatters its
-# NULs (padded integers, string terminators, UTF-16) all over the head.
+# A crash leaves a zero block or two in a log and a serial console a zero here
+# and there, a telnet session one per line; a binary format scatters its NULs
+# (padded integers, string terminators, UTF-16) all over the head.
+_NUL_RUN = re.compile(b'(?<![\\x00\r\n])\\x00+(?![\\x00\r\n])')
 _MAX_TEXT_NUL_RUNS = 4
 
 
@@ -285,67 +327,222 @@ def is_binary_head(head):
     A NUL alone does not decide it: a crash leaves runs of zero blocks in
     messages or boot.log, and that log must still be scrubbed. A head is
     binary by its magic, when it holds nothing but NULs, when its NULs come
-    in more than a few runs, or when one in twenty of the bytes between
-    them is another control byte or invalid UTF-8."""
+    in more than a few runs and one in a hundred bytes (behind a hole, as in
+    lastlog, in any), or when one in twenty of the bytes between them is
+    another control byte or invalid UTF-8. Lines without control bytes are
+    text in another encoding, and in lines of UTF-8 a control byte may stand
+    between two fields. Without a line end it is a value, like the six bytes
+    of a MAC address in /proc/device-tree.
+
+    A file supportconfig wrote is text whatever it embeds: it copies every
+    file under /var/lib/named into dns.txt, binary journals included, and
+    one of those kept the whole dns.txt from being scrubbed. ldap.txt and
+    fs-iscsi.txt open with a '#____[' banner. See drop_binary_lines."""
+    if head.startswith((b'#==[', b'#____', _SCRUB_INFO_HEADER.encode())):
+        return False
     if (head.startswith(_BINARY_MAGIC) or head[257:262] == b'ustar'
             or is_dump_head(head)):
         return True
-    if b'\x00' not in head:
-        return False
     rest = head.replace(b'\x00', b'')
-    if not rest or len(_NUL_RUN.findall(head)) > _MAX_TEXT_NUL_RUNS:
-        return True
-    odd = (len(rest) - len(rest.translate(None, _CONTROL_BYTES))
-           + rest.decode('utf-8', 'replace').count('\ufffd'))
-    return odd * 20 > len(rest)
+    if b'\x00' in head:
+        runs = len(_NUL_RUN.findall(head))
+        if not rest or (runs > (1 if head[:1] == b'\0' else _MAX_TEXT_NUL_RUNS)
+                        and runs * 100 > len(rest)):
+            return True
+    control = len(rest) - len(rest.translate(None, _CONTROL_BYTES))
+    broken = rest.decode('utf-8', 'replace').count('\ufffd')
+    if b'\n' in head and (control * 200 < len(rest)
+                          or b'\x00' not in head and min(control, broken) * 20 < len(rest)):
+        return False
+    return (control + broken) * 20 > len(rest)
+
+
+_CONTROL_RUN = re.compile('[%s]+' % re.escape(_CONTROL_BYTES.decode('latin-1')))
+_BINARY_REMOVED = '[binary data removed by supportutils-scrub]'
+
+
+def drop_binary_lines(text):
+    """text without the binary files supportconfig copied into it. A zone
+    journal in dns.txt or a gzipped targetcli backup in fs-iscsi.txt holds
+    names in a form no scrubber matches. Such a line has a run of control
+    bytes in every twenty characters, and so has what follows it: the length
+    byte of a 10-letter label is a newline. The zero block a crash leaves in
+    a log is a single run and stays, like strings with a zero between them."""
+    if '\0' not in text:
+        return text
+    out, done = [], 0
+    m = _CONTROL_RUN.search(text)
+    while m:
+        start = text.rfind('\n', 0, m.start()) + 1
+        end = text.find('\n', m.start())
+        if end == -1:
+            end = len(text)
+        line = text[start:end]
+        runs = sum(r != '\0' for r in _CONTROL_RUN.findall(line))
+        if done and start - done < 100 and '\n# ' not in text[done:start]:
+            done = end
+        elif '\0' in line and runs > 2 and runs * 20 > len(_CONTROL_RUN.sub('', line)):
+            out += [text[done:start], _BINARY_REMOVED]
+            done = end
+        m = _CONTROL_RUN.search(text, end)
+    return ''.join(out) + text[done:]
+
+
+# supportconfig writes an added file that file(1) does not call text, any JSON
+# among them, in base64 (uuencode -m): 60 characters a line. --jobs may cut
+# through such a file.
+_ENCODED_FILE_RE = re.compile(r'(?m)^begin-base64 \d+ [^\n]*\n((?:[A-Za-z0-9+/]{1,60}={0,2}\n)*)(?:====$|\Z)')
+_ENCODED_REST_RE = re.compile(r'((?:[A-Za-z0-9+/]{60}\n)+(?:[A-Za-z0-9+/]{1,60}={0,2}\n)?)(====(?=\n))?')
+
+
+def decode_files(text):
+    """text with the files it holds in base64 as they are, or without them."""
+    def plain(m):
+        try:
+            data = base64.b64decode(m.group(1))
+        except ValueError:
+            return _BINARY_REMOVED
+        return _BINARY_REMOVED if is_binary_head(data[:_TEXT_PROBE]) else data.decode('utf-8', 'surrogateescape')
+    rest = _ENCODED_REST_RE.match(text)
+    if rest and (rest.group(2) or rest.end() == len(text) > 9999):
+        text = plain(rest) + text[rest.end():]
+    return fastsub.gsub(_ENCODED_FILE_RE, plain, text)
+
+
+# curl --trace-ascii shows the TLS records as they are, certificates and all,
+# and cuts everything into rows of 64 characters. No scrubber finds a name
+# that goes on in the next row.
+_TLS_ROWS_RE = re.compile(
+    r'(?m)^((?:<=|=>) (?:Recv|Send) SSL data, [^\n]*\n)(?:[0-9a-f]{4,}: [^\n]*\n)+')
+_ROW_CUT_RE = re.compile(r'(?<=\n([0-9a-f]{4}): [^\n]{64})\n([0-9a-f]{4}): ')
+
+
+def join_trace_rows(text):
+    """text with the rows of a curl trace joined, without its TLS records."""
+    if ' SSL data, ' not in text:
+        return text
+    return _ROW_CUT_RE.sub(
+        lambda m: '' if int(m.group(2), 16) - int(m.group(1), 16) == 64 else m.group(),
+        _TLS_ROWS_RE.sub(r'\1', text))
+
+
+# Colours, window titles and cursor moves stand between the words of a recorded
+# session, where no rule expects them. rsyslog writes the escape as #033, JSON
+# as \u001b. In quotes of its own it is the value a program gives to a colour.
+_ESC = r'(?:\x1b|#033|\\{1,8}u001[bB])'
+_QUOTED = r'(["\'](?:\\{1,8}u001[bB]\[[\d;?]*[A-Za-z])+(?=["\']))|'
+_CODES_RE = re.compile(
+    _QUOTED + _ESC + r'\[(?:[0-?]*[@I-Za-ceg-z~]|\d* q|!p)'
+    r'|\x1b(?:\][^\x07\x1b\n]*(?:\x07|\x1b\\)|[Pk_^X][^\x07\x1b\n]*\x1b\\|[()*+][0-9A-Za-z]|[78=>cDEHMNOZ])')
+_MOVES_RE = re.compile(r'(?m)' + _QUOTED + r'(^)?(?:' + _ESC + r'\[[\d;]*[A-Hdf])+')
+
+
+def drop_codes(text):
+    """text without the codes a terminal takes for itself."""
+    if not any(esc in text for esc in ('\x1b', '#033[', 'u001b[', 'u001B[')):
+        return text
+    return _MOVES_RE.sub(lambda m: m.group(1) or (' ' if m.group(2) is None else ''),
+                         _CODES_RE.sub(lambda m: m.group(1) or '', text))
+
+
+# The audit system writes a value that holds a blank, a zero byte or a quote
+# in upper-case hex (proctitle=, sudo's cmd=, an argument of EXECVE), and a
+# socket address (saddr=) always.
+_AUDIT_RE = re.compile(r'audit')
+_AUDIT_HEX_RE = re.compile(r'=((?:[0-9A-F]{2}){4,})(?![0-9A-Za-z])')
+_ENCODED_FOR_RE = re.compile(r'[^!#-~]')
+# the family is little endian or, on s390x, big endian
+_SADDR_RE = re.compile(r'(?:0200|0002)[0-9A-F]{4}([0-9A-F]{8})[0-9A-F]{16}'
+                       r'|(?:0A00|000A)[0-9A-F]{12}([0-9A-F]{32})[0-9A-F]{8}')
+# A zero byte ends each argument of a command line. It becomes the tab, which
+# every scrubber takes for a blank, and a value stays on one line.
+_TO_LINE = str.maketrans('\0\t\n', '\t \v')
+_FROM_LINE = str.maketrans('\t\v', '\0\n')
+
+
+def _audit_spans(text):
+    """The lines of text that are audit records."""
+    return fastsub.line_spans(text, (m.start() for m in _AUDIT_RE.finditer(text)))
+
+
+def _audit_says(code):
+    """What a hex value of an audit record says; None for a plain number."""
+    m = _SADDR_RE.match(code)
+    if m:
+        raw = bytes.fromhex(m.group(1) or m.group(2))
+        return socket.inet_ntop(socket.AF_INET if m.group(1) else socket.AF_INET6, raw)
+    said = bytes.fromhex(code).decode('utf-8', 'surrogateescape')
+    return said.translate(_TO_LINE) if _ENCODED_FOR_RE.search(said) else None
+
+
+def _audit_code(code, said):
+    """The hex value that says said, in the form of code."""
+    m = _SADDR_RE.match(code)
+    if not m:
+        return said.translate(_FROM_LINE).encode('utf-8', 'surrogateescape').hex().upper()
+    group = m.lastindex
+    try:
+        raw = socket.inet_pton(socket.AF_INET if group == 1 else socket.AF_INET6, said)
+    except OSError:                     # a keyword took part of the address
+        raw = bytes(4 if group == 1 else 16)
+    return code[:m.start(group)] + raw.hex().upper() + code[m.end(group):]
+
+
+def audit_plain(text):
+    """text with the hex values of its audit records spelled out."""
+    return fastsub.sub_spans(
+        _AUDIT_HEX_RE, lambda m: '=' + (_audit_says(m.group(1)) or m.group(1)),
+        text, _audit_spans(text))
+
+
+def plain_text(text):
+    """text as the names in it are read: nothing encoded, cut up or coloured."""
+    return audit_plain(join_trace_rows(drop_codes(decode_files(text))))
+
+
+# udev makes the tag of a disk from its path, which stands on the line before
+_PATH_TAG_RE = re.compile(r'(?<=ID_PATH_TAG=)[^\n=]*\bip-.*')
+
+
+def _retag(text):
+    """text with the tags of iSCSI disks made anew of the scrubbed paths."""
+    def tag(m):
+        end = max(text.rfind('\n', 0, m.start()), 0)
+        path = text[text.rfind('\n', 0, end) + 1:end].partition('ID_PATH=')[2]
+        return re.sub('[^0-9A-Za-z-]+', '_', path).strip('_')
+    return fastsub.gsub(_PATH_TAG_RE, tag, text)
 
 
 def looks_binary(path):
     """True when a file's head is not text (is_binary_head)."""
     try:
         with open(path, 'rb') as f:
-            return is_binary_head(f.read(_TEXT_PROBE))
+            return is_binary_head(text_probe(f.read))
     except OSError:
         return False
 
 
-# A systemd journal file and the login records (utmp, wtmp, btmp, lastlog
-# and their rotated copies) are binary, so the scrub cannot rewrite them,
-# and they are made of what it is there to remove: account names, host
-# names, addresses. On one support case the journals and wtmp left in a
-# scrubbed tree held the real user names 30,000 times and the real addresses
-# 19,000 times, and lastlog the addresses of the last logins. Like binary sa
-# data they are removed from the output. A journal is known by
-# its header, whatever its name; a login record file by its name and by not
-# being text (an empty btmp, or a text file called wtmp.txt, is not one).
-_JOURNAL_MAGIC = b'LPKSHHRH'
-_LOGIN_RECORD_NAME = re.compile(r'^(?:[ubw]tmp|lastlog)(?:$|[-._])')
-
-
-def is_private_binary(head, base_name):
-    """True for content the scrub removes because it cannot rewrite it.
-    head: the first bytes of the file, or of its payload when compressed;
-    base_name: its name without a compression extension."""
-    if head.startswith(_JOURNAL_MAGIC):
-        return True
-    return bool(_LOGIN_RECORD_NAME.match(base_name)) and is_binary_head(head)
-
-
-def _private_binary_file(path, base_name):
+def _is_sa_data(path, base_name):
+    """sysstat's binary data, not a text log someone named sa01."""
+    if not BINARY_SA_PATTERN.match(base_name):
+        return False
     try:
         with open(path, 'rb') as f:
-            return is_private_binary(f.read(_TEXT_PROBE), base_name)
+            return bool(compressed_opener(base_name)) or b'\0' in f.read(_TEXT_PROBE)
     except OSError:
-        return False
+        return True
 
 
-# A kernel dump or an application core holds memory, not text: it is never
-# scrubbed, rewritten or deleted. The head says what it is: the flattened
-# makedumpfile format, the compressed kdump format, or an ELF core (a
-# /proc/vmcore copy or an application core), whose e_type is 4 in the
+# A kernel dump or an application core. The head says what it is: the
+# flattened makedumpfile format, the compressed kdump format, or an ELF core
+# (a /proc/vmcore copy or an application core), whose e_type is 4 in the
 # byte order its e_ident declares.
 _DUMP_HEAD_BYTES = 20
 _ELF_ET_CORE = 4
+# A dump also by its name: only the first part of a split one has the header,
+# and a core that systemd-coredump stored as lz4 cannot be read here.
+_DUMP_NAME_RE = re.compile(
+    r'vmcore(?:$|[.-])|core(?:$|\.\d+$|\..+\.[0-9a-f]{32}\.\d+\.\d+(?:\.\w+)?$)')
 
 
 def _is_elf_core_head(head):
@@ -380,349 +577,12 @@ def is_memory_dump(path):
     return is_dump_head(head)
 
 
-# The member listing stops after this many members without a hit, so a big
-# dump-less archive is not walked to its end just to be told apart.
-_DUMP_LISTING_CAP = 2000
-# Tar archive names; only one that carries a dump survives the nested-archive
-# pass, the rest are unpacked and removed.
 _ARCHIVE_NAME_SUFFIXES = _TAR_SUFFIXES + _ZST_TAR_SUFFIXES + ('.tar',)
-
-
-# A dump member may be stored compressed (vmcore.gz, vmcore.xz, core.<pid>.xz,
-# the systemd-coredump core.<comm>.<uid>.<boot>.<pid>.<ts>.zst|xz|lz4). Its
-# head is read through the matching decompressor, bounded on both sides:
-# compressed input is fed block by block only until the head is out (a block
-# format such as bz2 or lz4 emits nothing before a whole block is in, hence
-# the cap well above one block), and never more than _DUMP_HEAD_BYTES come
-# out, so a highly compressed payload cannot fill memory.
-#
-# The probe has three answers. UNKNOWN (no decompressor here, a stream that
-# does not decode, memory refused) keeps an archive that failed to unpack:
-# the scrub tool cannot always read a dump, but it must never destroy one.
-_MEMBER_COMPRESSIONS = ('.gz', '.xz', '.bz2', '.zst', '.lz4')
-_MEMBER_READ_BLOCK = 4096
-_MEMBER_COMPRESSED_CAP = 8 * 1024 * 1024
-_EXTERNAL_MEMBER_DECOMPRESSORS = {'.zst': ('zstd', '-dcq'), '.lz4': ('lz4', '-dcq')}
-# xz declares its dictionary in the header; a crafted one asks for gigabytes
-_LZMA_MEMLIMIT = 128 * 1024 * 1024
-_DUMP_SIGNATURES = (b'makedumpfile', b'KDUMP   ', b'\x7fELF')
-
-DUMP = 'dump'
-NOT_A_DUMP = 'not-a-dump'
-UNKNOWN = 'unknown'
-
-
-def _read_available(raw, size):
-    """Up to size bytes from an unbuffered member reader. A member cut short
-    raises on a read that runs past its end without moving the position, so
-    the read is retried with halved sizes and every byte before the damage
-    is kept (in a stream, where the position cannot go back, the retry
-    fails and the block is lost)."""
-    out = []
-    got = 0
-    step = size
-    while got < size and step > 0:
-        try:
-            block = raw.read(min(step, size - got))
-        except MemoryError:
-            raise
-        except Exception:
-            step //= 2
-            continue
-        if not block:
-            break
-        out.append(block)
-        got += len(block)
-    return b''.join(out)
-
-
-def _member_blocks(raw, cap):
-    """Compressed blocks from an unbuffered member reader, at most cap bytes
-    in all, the partial block before a member cut short included."""
-    got = 0
-    while got < cap:
-        block = _read_available(raw, min(_MEMBER_READ_BLOCK, cap - got))
-        if not block:
-            return
-        got += len(block)
-        yield block
-        if len(block) < min(_MEMBER_READ_BLOCK, cap - got + len(block)):
-            return                      # the member ends (or is cut short) here
-
-
-class _BlockReader:
-    """A read() over a block iterator, for decompressors that pull input."""
-
-    def __init__(self, blocks):
-        self._blocks = blocks
-        self._buf = b''
-        self.consumed = []              # every block handed out, in order
-
-    def read(self, n=-1):
-        while n < 0 or len(self._buf) < n:
-            block = next(self._blocks, None)
-            if block is None:
-                break
-            self.consumed.append(block)
-            self._buf += block
-        if n < 0:
-            out, self._buf = self._buf, b''
-        else:
-            out, self._buf = self._buf[:n], self._buf[n:]
-        return out
-
-
-def _python_decompressor(suffix):
-    """An object with decompress(data, max_length) and eof for suffix, the
-    string 'zstandard' for that module's pull interface, or None."""
-    if suffix == '.gz':
-        return zlib.decompressobj(16 + zlib.MAX_WBITS)
-    if suffix == '.xz':
-        return lzma.LZMADecompressor(memlimit=_LZMA_MEMLIMIT)
-    if suffix == '.bz2':
-        return bz2.BZ2Decompressor()
-    if suffix == '.zst':
-        try:
-            from compression import zstd
-            return zstd.ZstdDecompressor()
-        except ImportError:
-            pass
-        try:
-            import zstandard  # noqa: F401
-            return 'zstandard'
-        except ImportError:
-            pass
-    if suffix == '.lz4':
-        try:
-            import lz4.frame
-            return lz4.frame.LZ4FrameDecompressor()
-        except ImportError:
-            pass
-    return None
-
-
-def _python_decompressed_head(suffix, blocks, n):
-    """(head, complete): the first n decompressed bytes and whether the
-    stream ended cleanly within them, or None when no Python decompressor
-    for suffix is available (blocks are then left unread). A decode error
-    stops with what came out before it, complete False."""
-    dec = _python_decompressor(suffix)
-    if dec is None:
-        return None
-    out = b''
-    if dec == 'zstandard':
-        import zstandard
-        source = _BlockReader(blocks)
-        reader = zstandard.ZstdDecompressor().stream_reader(source)
-        while len(out) < n:
-            try:
-                piece = reader.read(n - len(out))
-            except Exception:
-                return out, False
-            if not piece:
-                # An empty read only says the input ran out, which a frame
-                # cut short does too. Whether the frame really ended is the
-                # decoder's frame-end state over the same input; that input
-                # gave fewer than n bytes, so the replay is bounded as well.
-                try:
-                    dobj = zstandard.ZstdDecompressor().decompressobj()
-                    dobj.decompress(b''.join(source.consumed))
-                    return out, bool(dobj.eof)
-                except Exception:
-                    return out, False
-            out += piece
-        return out, False
-    for block in blocks:
-        try:
-            out += dec.decompress(block, n - len(out))
-        except Exception:
-            return out, False           # damaged, or memory refused
-        if len(out) >= n:
-            return out, False
-        if getattr(dec, 'eof', False):
-            return out, True
-    return out, False
-
-
-def _external_decompressed_head(suffix, prefix, n):
-    """(head, complete) from the external decompressor for suffix, fed the
-    member bytes already read into memory, or None when it is not installed.
-    The tool is stopped as soon as n bytes are read; the feeder thread only
-    ever touches the pipe, never the archive."""
-    cmd = _EXTERNAL_MEMBER_DECOMPRESSORS.get(suffix)
-    exe = shutil.which(cmd[0]) if cmd else None
-    if not exe:
-        return None
-    proc = subprocess.Popen([exe, *cmd[1:]], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-
-    def _feed():
-        try:
-            proc.stdin.write(prefix)
-        except (OSError, ValueError):
-            pass                        # the tool was stopped: the pipe is closed
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-    feeder = threading.Thread(target=_feed, daemon=True)
-    feeder.start()
-    complete = False
-    try:
-        head = proc.stdout.read(n)
-        if len(head) < n:
-            complete = proc.wait() == 0  # the tool ended: all it could write
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait()
-        proc.stdout.close()
-        feeder.join()                   # the dead tool's pipe fails any write
-    return head, complete
-
-
-def _head_verdict(head, check, complete):
-    """DUMP, NOT_A_DUMP or UNKNOWN for a head that may be short: complete
-    means head is all the payload there is."""
-    if check(head):
-        return DUMP
-    if complete or len(head) >= _DUMP_HEAD_BYTES:
-        return NOT_A_DUMP
-    if any(sig.startswith(head) or head.startswith(sig) for sig in _DUMP_SIGNATURES):
-        return UNKNOWN                  # nothing, or a dump signature cut short
-    return NOT_A_DUMP                   # bytes no dump starts with
-
-
-def dump_member_verdict(tar, member):
-    """DUMP, NOT_A_DUMP or UNKNOWN for an archive member.
-
-    opencore.ini, the marker a getappcore bundle carries beside its core,
-    counts by name. Every other member counts by content, never by name
-    alone: a name only picks the members whose head is read (the first
-    bytes, bounded), so a text file called core.txt or vmcore-notes stays
-    text and its archive is unpacked and scrubbed. A core* member counts
-    when its head is an ELF core, a vmcore* member when its head is a
-    kernel dump (makedumpfile, compressed kdump, or an ELF core). The raw
-    head decides first, whatever the name says; a member stored compressed
-    (.gz .xz .bz2 .zst .lz4) is then judged by its decompressed head.
-    UNKNOWN when the head cannot be read or decoded here. Never raises. In
-    a stream the member must be the current one."""
-    if not member.isfile():
-        return NOT_A_DUMP
-    base = os.path.basename(member.name or '')
-    if base == 'opencore.ini':
-        return DUMP
-    if member.size == 0:
-        return NOT_A_DUMP
-    if base.startswith('vmcore'):
-        check = is_dump_head
-    elif base.startswith('core'):
-        check = _is_elf_core_head
-    else:
-        return NOT_A_DUMP
-    suffix = next((s for s in _MEMBER_COMPRESSIONS if base.lower().endswith(s)), None)
-    try:
-        f = tar.extractfile(member)
-        if f is None:
-            return UNKNOWN
-        # Through the unbuffered member reader: the buffered one fills a whole
-        # block first and fails on a member cut short right after its head,
-        # which is what a truncated upload of a dump looks like.
-        raw = f.raw
-        raw_head = _read_available(raw, _DUMP_HEAD_BYTES)
-        raw_complete = len(raw_head) >= min(member.size, _DUMP_HEAD_BYTES)
-        if check(raw_head):
-            return DUMP                 # an uncompressed dump under any name
-        if not suffix:
-            return _head_verdict(raw_head, check, raw_complete)
-        if not raw_complete and not raw_head:
-            return UNKNOWN
-        rest = (_member_blocks(raw, _MEMBER_COMPRESSED_CAP - len(raw_head))
-                if len(raw_head) >= _DUMP_HEAD_BYTES else iter(()))
-        blocks = itertools.chain([raw_head], rest)
-        got = _python_decompressed_head(suffix, blocks, _DUMP_HEAD_BYTES)
-        if got is None:
-            # read into memory under the cap before the tool runs, so no
-            # thread ever reads the archive
-            got = _external_decompressed_head(suffix, b''.join(blocks),
-                                              _DUMP_HEAD_BYTES)
-        if got is None:
-            return UNKNOWN              # no decompressor for it here
-        head, complete = got
-        if not head and not complete:
-            return UNKNOWN              # does not decode
-        return _head_verdict(head, check, complete)
-    except Exception:                   # MemoryError included: never escapes
-        return UNKNOWN
-
-
-def is_dump_member(tar, member):
-    """True when dump_member_verdict says DUMP."""
-    return dump_member_verdict(tar, member) == DUMP
-
-
-def archive_dump_member(path, limit=None):
-    """The name of the first member that is a memory dump (is_dump_member),
-    or None. The archive is read as a stream (never loaded whole), stopping
-    at the first hit or after `limit` members (default _DUMP_LISTING_CAP).
-    An archive that cannot be read proves nothing and yields None, from the
-    point the damage starts. Never raises, MemoryError included."""
-    if limit is None:
-        limit = _DUMP_LISTING_CAP
-    try:
-        with tarfile.open(path, 'r|*') as tar:
-            for count, member in enumerate(tar, 1):
-                if is_dump_member(tar, member):
-                    return member.name
-                if count >= limit:
-                    break
-    except Exception:                   # MemoryError included
-        pass
-    return None
 
 
 def is_archive_name(base_name):
     """True when a name declares a tar archive (compressed or plain)."""
     return base_name.lower().endswith(_ARCHIVE_NAME_SUFFIXES)
-
-
-def read_compressed_text(path, ext, opener):
-    """Decompress path and return (text, status):
-
-        'ok'           text is the whole payload
-        'truncated'    the stream ends early; text is what could be salvaged
-        'not-a-stream' the name lies about the content; text is None
-        'binary'       a valid stream, but the payload is not text; text is None
-
-    Decoding uses surrogateescape so bytes that are not valid UTF-8 (a log line
-    in some other encoding) survive the round trip instead of being dropped."""
-    if not compression_magic_ok(path, ext):
-        return None, 'not-a-stream'
-    chunks = []
-    status = 'ok'
-    try:
-        with opener(path, 'rb') as f:
-            while True:
-                chunk = f.read(_READ_CHUNK)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-        data = b''.join(chunks)
-    except MemoryError:
-        # Out of memory must never be mistaken for a damaged stream: the
-        # 'truncated' path rewrites the file from whatever salvage produced,
-        # which on a memory-tight machine would truncate a healthy log.
-        raise
-    except Exception:
-        # Damaged tail: keep what does decompress. The rest is unreadable for
-        # every consumer anyway, and scrubbing the readable prefix beats
-        # shipping it raw.
-        status = 'truncated'
-        data = _salvage_decompressed(path, ext)
-    if is_binary_head(data[:_TEXT_PROBE]):
-        return None, 'binary'
-    return data.decode('utf-8', 'surrogateescape'), status
 
 
 def write_compressed_text(path, ext, opener, text, logger, label=None):
@@ -766,6 +626,7 @@ def write_compressed_text(path, ext, opener, text, logger, label=None):
             os.remove(tmp)
         except OSError:
             pass
+        stop_if_disk_full(e)
         return False
 
 
@@ -783,6 +644,11 @@ def strip_compression_ext(name):
     """Drop a single-file compression extension (.gz/.xz/.bz2/.zst) if present."""
     comp = single_file_compression(os.path.basename(name))
     return name[:-len(comp[0])] if comp else name
+
+
+def written(path):
+    """The name process_file left path under: a file written plain lost its extension."""
+    return path if os.path.lexists(path) else strip_compression_ext(path)
 
 
 def append_scrubbed(name):
@@ -858,6 +724,7 @@ class FileProcessor:
         self.prof = {}
         # (basename, seconds, bytes) per file, slowest-first when reported
         self.file_prof = []
+        self.hits = set()       # the scrubbers that changed the last file
 
         for s in self.scrubbers:
             if isinstance(s, KeywordScrubber) and not s.is_loaded():
@@ -865,16 +732,6 @@ class FileProcessor:
 
     def __getitem__(self, name):
         return self._by_name.get(name)
-
-    def merge_profile(self, other_prof, other_file_prof=None):
-        """Fold another FileProcessor's profile data (e.g. from a worker)."""
-        for name, rec in other_prof.items():
-            dst = self.prof.setdefault(name, {'time': 0.0, 'bytes': 0, 'calls': 0})
-            dst['time'] += rec['time']
-            dst['bytes'] += rec['bytes']
-            dst['calls'] += rec['calls']
-        if other_file_prof:
-            self.file_prof.extend(other_file_prof)
 
     def format_profile(self, top_files=15):
         """Return a human-readable timing breakdown."""
@@ -907,11 +764,13 @@ class FileProcessor:
         # Returns False when the file needed a scrubbed rewrite and did not
         # get one (write failure, damaged beyond salvage, a scrubber that
         # raised, MemoryError included, processing error) — the file is then
-        # left as it was and may still hold unscrubbed data. Never raises.
-        # Deliberate leaves (binary payloads, dumps, FIFOs and other
-        # non-regular files, sa/obj removal, nothing matched) return True.
+        # left as it was and may still hold unscrubbed data. Raises nothing
+        # but a full disk.
+        # Deliberate leaves (binary files, FIFOs and other non-regular
+        # files, sa/obj removal, nothing matched) return True.
         # Tree-walking callers ignore the result and rely on the logged
         # warnings; file mode uses it to refuse shipping a bad lone output.
+        self.hits = set()
         base_name = os.path.basename(file_path)
 
         # A FIFO or device node would block open() forever; a symlink is
@@ -926,52 +785,11 @@ class FileProcessor:
                 logger.info(f"{base_name}: not a regular file, left unchanged")
             return True
 
-        # A kernel dump or a core is never probed as text, rewritten or
-        # removed, whatever its name. Ahead of every other branch, the name
-        # based sa/obj removal included.
-        if is_memory_dump(file_path):
-            if not dry_run:
-                logger.info(f"{base_name}: memory dump, left unchanged (never scrubbed)")
-            return True
+        if _is_sa_data(file_path, base_name) or BINARY_OBJ_PATTERN.match(base_name):
+            return self._remove_binary(file_path, base_name, logger, dry_run)
 
-        # A tar archive reaches the tree walk only when the nested-archive
-        # pass left it whole because it carries a dump (a getappcore bundle,
-        # a kdump tar). It is not text either; one that carries no dump falls
-        # through to the binary report below.
-        if is_archive_name(base_name) and archive_dump_member(file_path):
-            if not dry_run:
-                logger.info(f"{base_name}: archive carrying a memory dump, left whole (never scrubbed)")
-            return True
-
-        if BINARY_SA_PATTERN.match(base_name) or BINARY_OBJ_PATTERN.match(base_name):
-            if dry_run:
-                return True
-            print(f"        {base_name} [binary] (removed)")
-            try:
-                os.remove(file_path)
-            except Exception as e:
-                print(f"[!] Failed to remove binary file {file_path}: {e} ")
-            return True
-
-        # A journal or a login record file: removed, like binary sa data.
-        if single_file_compression(base_name) is None \
-                and _private_binary_file(file_path, base_name):
-            return dry_run or self._remove_private_binary(file_path, base_name)
-
-        # A binary payload under a plain name. The compressed branch has
-        # probed for this since it existed, but a file whose name carries no
-        # compression extension reached the text path directly, where it was
-        # decoded as text with the banner in front. A packet capture came back
-        # from that with its magic gone and a fifth of its bytes missing; the
-        # same would hold for a core dump, a database or a disk image. Left
-        # unchanged and reported, like the unknown binary in
-        # _process_compressed: rewriting it as text destroys it, and the
-        # tree-wide report names it so the leave is never silent.
         if single_file_compression(base_name) is None and looks_binary(file_path):
-            if not dry_run:
-                logger.error(f"{base_name}: binary content, not text "
-                             f"- left unchanged (a text scrub would destroy it)")
-            return True
+            return self._remove_binary(file_path, base_name, logger, dry_run)
 
         # sar text takes the same paths as any log: the whole file is scrubbed
         # (sar -dp and -F print device-mapper names and mount points), and a
@@ -989,9 +807,18 @@ class FileProcessor:
             return self._process_plain(file_path, base_name, logger, dry_run)
         except Exception as e:
             logger.error(f"Error processing file {file_path}: {str(e)}")
+            stop_if_disk_full(e)
             return False
 
     def _process_plain(self, file_path, base_name, logger, dry_run):
+        # in one piece while memory allows it: a listing cut in two loses its heading
+        if os.path.getsize(file_path) > 8 * _SEG_BYTES:
+            outcome = self._scrub_compressed_stream(file_path, base_name, '', open, logger, dry_run, logger.error)
+            if outcome == 'damaged':
+                logger.error(f"{base_name}: could not be read to its end - left as it "
+                             f"is, its content is NOT scrubbed")
+            return outcome == 'done'
+
         # Bytes that are not UTF-8 and CR/CRLF line ends go back as they came.
         with open(file_path, mode="r", encoding="utf-8", errors="surrogateescape",
                   newline="") as file:
@@ -1000,9 +827,16 @@ class FileProcessor:
         scrubbed_text = self._scrub_content(original_text, base_name, logger)
 
         if scrubbed_text != original_text and not dry_run:
-            with open(file_path, mode="w", encoding="utf-8", errors="surrogateescape",
-                      newline="") as out_f:
-                out_f.write(_SCRUB_INFO_HEADER + scrubbed_text)
+            # in place, this may be the only copy: replaced when it is complete
+            tmp = os.path.join(os.path.dirname(file_path), f".{os.getpid()}.scrubtmp")
+            try:
+                with open(tmp, mode="w", encoding="utf-8", errors="surrogateescape",
+                          newline="") as out_f:
+                    out_f.write(_SCRUB_INFO_HEADER + scrubbed_text)
+                shutil.copymode(file_path, tmp)
+                os.replace(tmp, file_path)
+            finally:
+                self._remove_quietly(tmp)
         return True
 
     def _process_compressed(self, file_path, base_name, ext, opener, logger, dry_run):
@@ -1019,11 +853,7 @@ class FileProcessor:
 
         if not compression_magic_ok(file_path, ext):
             if looks_binary(file_path):
-                # Some other binary format under this name. Rewriting it as
-                # text would destroy it, so leave it for the tree-wide
-                # mismatch report to name.
-                warn(f"{base_name}: neither a {ext[1:]} stream nor text — left unchanged")
-                return True
+                return self._remove_binary(file_path, base_name, logger, dry_run)
             # The extension promises a stream the content does not have. Scrub
             # it as the plain text it really is, then drop the misleading
             # extension so consumers that follow the name can read it.
@@ -1049,7 +879,8 @@ class FileProcessor:
 
     def _scrub_compressed_stream(self, file_path, base_name, ext, opener,
                                  logger, dry_run, warn):
-        """Scrub a healthy compressed stream, segment by segment. Returns
+        """Scrub a healthy compressed stream, segment by segment, or with ''
+        for ext and open for opener a plain file. Returns
         'done', 'damaged' when the stream ends before its end-of-stream
         marker — the caller then redoes the file from what salvage recovers —
         or 'failed' when a scrubbed rewrite was needed but could not be
@@ -1058,24 +889,22 @@ class FileProcessor:
         MemoryError is never swallowed here: running out of memory must not
         be mistaken for a damaged stream, or a healthy file would be
         rewritten from a partial salvage."""
-        stripped = base_name[:-len(ext)]
+        stripped = base_name[:len(base_name) - len(ext)]
         try:
             with opener(file_path, 'rb') as f:
                 first_seg = f.read(_SEG_BYTES)
                 more = f.read(1)
+                head = text_probe(io.BytesIO(first_seg).read)
+                if more and not head.strip(b'\0'):
+                    head = text_probe(f.read)
         except MemoryError:
             raise
         except Exception:
             return 'damaged'
 
-        if is_binary_head(first_seg[:_TEXT_PROBE]):
-            if is_private_binary(first_seg[:_TEXT_PROBE], strip_compression_ext(base_name)):
-                # a rotated, compressed wtmp or journal
-                if not dry_run and not self._remove_private_binary(file_path, base_name):
-                    return 'failed'
-                return 'done'
-            self._leave_binary_payload(first_seg, base_name, ext, logger, dry_run, warn)
-            return 'done'
+        if is_binary_head(head):
+            ok = self._remove_binary(file_path, base_name, logger, dry_run, first_seg)
+            return 'done' if ok else 'failed'
 
         if not more:
             # The whole payload fits in one segment (nearly every file):
@@ -1126,7 +955,7 @@ class FileProcessor:
                         self._scrub_content(text, stripped, logger)
                     else:
                         try:
-                            c, t = ip.discover(text)
+                            c, t = ip.discover(audit_plain(text))
                             cidrs.extend(c)
                             tokens.extend(t)
                         except Exception as e:
@@ -1147,9 +976,9 @@ class FileProcessor:
         plain_path = file_path[:-len(ext)]
         # A plain sibling (boot.log next to boot.log.gz) must not be
         # overwritten by the decompressed copy; keep such files compressed.
-        to_plain = (writes_plain(self.decompress, base_name)
+        to_plain = (ext and writes_plain(self.decompress, base_name)
                     and not os.path.exists(plain_path))
-        tmp = (plain_path if to_plain else file_path) + '.scrubtmp'
+        tmp = os.path.join(os.path.dirname(file_path), f".{os.getpid()}.scrubtmp")
         changed = False
         wrote = 0
         out_fh = gz_inner = None
@@ -1228,7 +1057,7 @@ class FileProcessor:
                     read_back += len(chunk)
             if read_back != wrote:
                 raise ValueError(f"read back {read_back} of {wrote} bytes")
-            if not compression_magic_ok(tmp, ext):
+            if ext and not compression_magic_ok(tmp, ext):
                 raise ValueError(f"result is not a {ext[1:]} stream")
             shutil.copymode(file_path, tmp)
             os.replace(tmp, file_path)
@@ -1238,33 +1067,27 @@ class FileProcessor:
             raise
         except Exception as e:
             self._remove_quietly(tmp)
-            logger.error(f"{base_name}: left unchanged, could not write a "
-                         f"valid {ext[1:]} stream: {e}")
+            logger.error(f"{base_name}: left unchanged, could not write "
+                         f"{f'a valid {ext[1:]} stream' if ext else 'it'}: {e}")
+            stop_if_disk_full(e)
             return 'failed'
 
     @staticmethod
-    def _remove_private_binary(file_path, base_name):
-        """Remove a journal or login record file. False when it could not
-        be removed: it then still holds real names and must not ship."""
-        print(f"        {base_name} [binary] (removed)")
+    def _remove_binary(file_path, base_name, logger, dry_run, payload=b''):
+        """A journal, wtmp, a packet capture, a database, a memory dump:
+        rewritten as text it is destroyed, and as it is it holds the names and
+        addresses the scrub removes. False when the file could not be
+        removed."""
+        if dry_run:
+            return True
+        dump = is_dump_head(payload) or is_memory_dump(file_path) or _DUMP_NAME_RE.match(base_name)
+        print(f"        {base_name} [{'memory dump' if dump else 'binary'}] (removed)")
         try:
             os.remove(file_path)
         except OSError as e:
             print(f"[!] Failed to remove binary file {file_path}: {e} ")
             return False
         return True
-
-    @staticmethod
-    def _leave_binary_payload(head, base_name, ext, logger, dry_run, warn):
-        """A compressed payload that is not text is left unchanged: a dump or
-        a core is reported at info like its plain counterpart, any other
-        binary as before."""
-        if is_dump_head(head[:_DUMP_HEAD_BYTES]):
-            if not dry_run:
-                logger.info(f"{base_name}: memory dump, left unchanged (never scrubbed)")
-            return
-        warn(f"{base_name}: {ext[1:]} payload is not text - left unchanged "
-             f"(text-scrubbing it would destroy the payload)")
 
     @staticmethod
     def _remove_quietly(path):
@@ -1283,11 +1106,8 @@ class FileProcessor:
             warn(f"{base_name}: {ext[1:]} stream is damaged and nothing could be "
                  f"decompressed — left as it is, its content is NOT scrubbed")
             return False
-        if is_binary_head(data[:_TEXT_PROBE]):
-            if is_private_binary(data[:_TEXT_PROBE], strip_compression_ext(base_name)):
-                return dry_run or self._remove_private_binary(file_path, base_name)
-            self._leave_binary_payload(data, base_name, ext, logger, dry_run, warn)
-            return True
+        if is_binary_head(text_probe(io.BytesIO(data).read)):
+            return self._remove_binary(file_path, base_name, logger, dry_run, data)
         text = data.decode('utf-8', 'surrogateescape')
         del data
         warn(f"{base_name}: {ext[1:]} stream ends before its end-of-stream "
@@ -1328,12 +1148,44 @@ class FileProcessor:
 
     def _scrub_content(self, text, basename, logger):
         try:
-            return self._run_chain(text, basename, logger)
+            text = join_trace_rows(drop_codes(drop_binary_lines(decode_files(text))))
+            text = self._run_chain(text, basename, logger)
+            return _retag(self._scrub_audit_hex(text, basename, logger))
         finally:
             # the lowercase copy the passes shared: tens of MB for a segment
             fastsub.forget()
 
+    def _scrub_audit_hex(self, text, basename, logger):
+        """The chain over what the audit records say in hex, all distinct
+        values at once; only a value it changes is written anew."""
+        spans = _audit_spans(text)
+        said = {}
+        for m in fastsub.iter_spans(_AUDIT_HEX_RE, text, spans):
+            if m.group(1) not in said:
+                said[m.group(1)] = _audit_says(m.group(1))
+        said = {code: line for code, line in said.items() if line}
+        if not said:
+            return text
+        old = list(said.values())
+        new = self._run_chain('\n'.join(old), basename, logger).split('\n')
+        if len(new) != len(old):        # a key block taken as a whole
+            new = [self._run_chain(line, basename, logger) for line in old]
+        swap = {code: _audit_code(code, b) for code, a, b in zip(said, old, new) if a != b}
+        if not swap:
+            return text
+        return fastsub.sub_spans(
+            _AUDIT_HEX_RE, lambda m: '=' + swap.get(m.group(1), m.group(1)), text, spans)
+
     def _run_chain(self, text, basename, logger):
+        listing = listings.shorten(text, (term for s in self.scrubbers for term in s.mapping))
+        if listing:
+            done = listing.restore(self._run_scrubbers(listing.text, basename, logger),
+                                   lambda rows: self._run_scrubbers(rows, basename, logger))
+            if done is not None:
+                return done
+        return self._run_scrubbers(text, basename, logger)
+
+    def _run_scrubbers(self, text, basename, logger):
         if self.learn_only:
             for scrubber in self.scrubbers:
                 gate = _CONFIG_GATES.get(scrubber.name)
@@ -1360,12 +1212,15 @@ class FileProcessor:
                     continue
                 if scrubber.skip_files and basename in scrubber.skip_files:
                     continue
+                before = text
                 try:
                     text = scrubber.scrub(text)
                 except MemoryError:
                     raise
                 except Exception as e:
                     raise ScrubError(f"{scrubber.name} scrub failed for {basename}: {e}") from e
+                if text != before:
+                    self.hits.add(scrubber.name)
             return text
 
         nbytes = len(text)
@@ -1376,6 +1231,7 @@ class FileProcessor:
                 continue
             if scrubber.skip_files and basename in scrubber.skip_files:
                 continue
+            before = text
             t0 = time.perf_counter()
             try:
                 text = scrubber.scrub(text)
@@ -1384,6 +1240,8 @@ class FileProcessor:
             except Exception as e:
                 raise ScrubError(f"{scrubber.name} scrub failed for {basename}: {e}") from e
             dt = time.perf_counter() - t0
+            if text != before:
+                self.hits.add(scrubber.name)
             file_total += dt
             rec = self.prof.setdefault(scrubber.name, {'time': 0.0, 'bytes': 0, 'calls': 0})
             rec['time'] += dt

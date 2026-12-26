@@ -29,6 +29,20 @@ class TestKeywordScrub:
         assert "foo" in s.mapping
         assert "bar" in s.mapping
 
+    def test_a_sign_in_a_keyword_starts_no_comment(self, tmp_path):
+        words = tmp_path / "words"
+        words.write_text("# our words\n#Falke\nSommer#2026\n\nAdler \t # the new project\nRaum #2\n#\n")
+        assert set(KeywordScrubber(keyword_file=str(words)).mapping) == {
+            "#falke", "sommer#2026", "adler", "raum #2", "raum"}        # both readings of a doubtful one
+        words.write_text("Milan# no blank before it\nC#\nBussard##\n")
+        assert {"milan", "c#", "bussard"} <= set(KeywordScrubber(keyword_file=str(words)).mapping)
+
+    def test_an_archive_is_no_keyword_file(self, tmp_path):
+        words = tmp_path / "next.txz"           # --keyword-file next.txz: its name was left out
+        words.write_bytes(b"\xfd7zXZ\0\0\4")
+        with pytest.raises(OSError):
+            KeywordScrubber(keyword_file=str(words))
+
     def test_is_loaded(self):
         s = KeywordScrubber(cmd_keywords=["a"])
         assert s.is_loaded()

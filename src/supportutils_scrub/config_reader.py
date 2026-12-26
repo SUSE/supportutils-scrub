@@ -17,7 +17,7 @@ class ConfigReader:
         raw = {}
 
         try:
-            with open(config_path, "r") as config_file:
+            with open(config_path, encoding="utf-8-sig", errors="replace") as config_file:
                 for n, line in enumerate(config_file, 1):
                     line = line.strip()
                     if not line or line.startswith('#'):
@@ -30,13 +30,14 @@ class ConfigReader:
                               file=sys.stderr)
                         continue
                     # inline comment: "obfuscate_domain = yes   # keep on"
-                    raw[key.strip()] = re.split(r'\s+#', value, 1)[0].strip()
+                    raw[key.strip()] = re.split(r'\s+#', value, maxsplit=1)[0].strip()
 
         except FileNotFoundError:
             print(f"[!] Configuration file not found: {config_path}.", file=sys.stderr)
             print(f"     → Using default settings", file=sys.stderr)
-        except Exception as e:
+        except OSError as e:
+            # it may say to replace more than the defaults do
             print(f"[!] Error reading configuration file: {e}", file=sys.stderr)
-            print(f"     → Using default settings", file=sys.stderr)
+            sys.exit(1)
 
         return ScrubConfig.from_dict(raw)

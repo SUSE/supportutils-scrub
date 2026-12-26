@@ -160,3 +160,30 @@ def test_a_sid_keeps_one_name_in_every_capture_of_the_case(tmp_path, sap_first):
     assert "/usr/sap/DAA/SYS/global" in out[sap]
     assert "/usr/sap/DAA/SMDA98/exe/jstart" in out[sc] and "SAPDAA_98.service" in out[sc]
     assert "CPU and DNS checks passed" in out[sap]
+
+
+def test_two_captures_scrubbed_after_a_preload_agree(tmp_path):
+    """A capture is scrubbed without knowing what the one before met."""
+    from test_review_modes import _args as _run_args
+    from supportutils_scrub.modes import folder as folder_mode
+    caps = [_node(tmp_path, name, [name], {'mail.txt': text}) for name, text in (
+        ('nodea', '52:54:00:12:34:56 anna.beta@corp.example.com 203.0.113.7 password=Tr0ub4dorQ8z\n'),
+        ('nodeb', '52:54:00:12:34:99 carl.delta@corp.example.com anna.beta@corp.example.com 198.51.100.7 203.0.113.7 '
+                  'password=Hx7vQ2mK9pLd\n'))]
+    mapping = tmp_path / 'case.json'
+    preload_mode.run_preload_mode(_args(caps, mapping, tmp_path), _Logger())
+    first, second = [], []
+    for cap, got in zip(caps, (first, second)):
+        folder_mode.run_folder_mode(_run_args([cap], tmp_path, mappings=str(mapping)), _Logger())
+        [out] = tmp_path.glob('*_scrubbed/mail.txt')
+        got += out.read_text().split('\n')[-2].split()
+        out.unlink()
+    assert first[1:3] == [second[2], second[4]] and len({*first, *second}) == 8
+
+
+def test_a_preload_saves_addresses_cards_and_keywords(tmp_path):
+    node = _node(tmp_path, 'nodea', ['nodea'], {'mail.txt': 'card 52:54:00:12:34:56 peer 203.0.113.7 Falkenhorst\n'})
+    mapping = tmp_path / 'case.json'
+    preload_mode.run_preload_mode(_args([node], mapping, tmp_path, keywords='Falkenhorst'), _Logger())
+    saved = json.loads(mapping.read_text())
+    assert '203.0.113.7' in saved['ip'] and '52:54:00:12:34:56' in saved['mac'] and list(saved['keyword']) == ['falkenhorst']

@@ -1,5 +1,9 @@
 """Verify every scrubber honors the Scrubber ABC contract."""
+import pathlib
+import re
+
 import pytest
+from supportutils_scrub import scrubber
 from supportutils_scrub.scrubber import Scrubber
 from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.ip_scrubber import IPScrubber
@@ -69,3 +73,12 @@ class TestScrubberContract:
     def test_skip_files_is_frozenset(self, factory):
         s = factory()
         assert isinstance(s.skip_files, frozenset)
+
+
+def test_the_sources_call_nothing_newer_than_python_36():
+    """What /usr/bin/python3 is on SLES 15."""
+    newer = re.compile(r'\.(?:subnet_of|supernet_of|removeprefix|removesuffix|fromisoformat|time_ns)\('
+                       r'|\b(?:capture_output|dirs_exist_ok|missing_ok)=')
+    for path in pathlib.Path(scrubber.__file__).parent.rglob('*.py'):
+        found = newer.search(path.read_text())
+        assert found is None, (path.name, found.group())

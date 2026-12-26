@@ -105,5 +105,7 @@ class ScrubConfig:
                 kwargs[key] = int(val)
             elif key in valid:
                 kwargs[key] = val
+            else:
+                print(f"[!] Config: unknown option '{key}', ignored", file=sys.stderr)
         return cls(**kwargs)
 

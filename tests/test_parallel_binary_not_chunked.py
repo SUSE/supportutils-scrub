@@ -6,12 +6,11 @@ went through process_file, so it never probed for binary content. A dump
 part that carries no header of its own, a big packet capture, a database
 file: each came back decoded with errors='ignore', rewritten as text and
 banner-prefixed. A file whose head holds NUL bytes now stays whole and goes
-to process_file, which leaves a binary unchanged and reports it.
+to process_file, which removes a binary from the output.
 
 No em dashes, by project convention.
 """
 
-import hashlib
 import os
 from types import SimpleNamespace
 
@@ -38,14 +37,6 @@ _SIZE = 40 * 1024 * 1024
 _BAIT = b"peer 198.51.100.77 said hello\n"
 #: a line the scrubbers pass over quickly, so 40 MB stays a few seconds
 _LINE = b"a" * 160 + b"\n"
-
-
-def _sha(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def _binary_part(path):
@@ -93,15 +84,15 @@ def _run(tmp_path, capsys, monkeypatch, make):
     return src, os.path.join(out, name), chunked
 
 
-def test_a_big_binary_is_never_chunked_and_stays_byte_identical(
+def test_a_big_binary_is_never_chunked_but_removed(
         tmp_path, capsys, monkeypatch):
     def make(src):
         _binary_part(src / "split.part2")
         return "split.part2"
     src, part, chunked = _run(tmp_path, capsys, monkeypatch, make)
     assert "split.part2" not in chunked
-    assert os.path.getsize(part) == _SIZE
-    assert _sha(part) == _sha(src / "split.part2"), "the binary was rewritten"
+    assert not os.path.exists(part)
+    assert os.path.getsize(src / "split.part2") == _SIZE
 
 
 def test_a_big_text_log_is_still_chunked_and_scrubbed(tmp_path, capsys, monkeypatch):

@@ -23,6 +23,7 @@
 # The parse tree comes from the private re parser; if that is missing or
 # changes shape, every plan is simply "fall back".
 
+import io
 import re
 
 try:                                    # Python 3.11+
@@ -30,6 +31,9 @@ try:                                    # Python 3.11+
 except ImportError:                     # Python 3.6 - 3.10
     import sre_parse as _sre_parse
     import sre_constants as _c
+
+from supportutils_scrub.scrubber import AFTER_ESCAPE, in_pseudonym
+from supportutils_scrub.trie_re import build_trie_pattern
 
 _MAX_SET = 64          # strings one exact set may hold while being built
 _MAX_NEEDLES = 20      # literals worth a pass each over the text
@@ -66,13 +70,17 @@ def fold(text):
     literal in text. (None is kept for a length that does not come out the
     same; no known character does that.) The last result is remembered: a
     chain of passes that change nothing keeps handing the same object over."""
+    if _aside and text is _aside[0]:
+        _fold_memo[:] = _aside
+        del _aside[:]
     if text is _fold_memo[0]:
         return _fold_memo[1]
-    if len(text) < _MEMO_MIN:
+    if _fold_memo[0] and len(text) < min(_MEMO_MIN, len(_fold_memo[0]) // 2):
         # a value handed over by a callback: not worth displacing the file
         return _fold(text)
     low = _fold(text)
-    _fold_memo[0], _fold_memo[1], _fold_memo[2] = text, low, {}
+    _aside[:] = _fold_memo if _fold_memo[0] and len(text) < len(_fold_memo[0]) // 2 else ()
+    _fold_memo[:] = text, low, {}, None, None, 0
     return low
 
 
@@ -95,8 +103,23 @@ def _fold(text):
     return low
 
 
-# text, its lowercase copy, {literal: occurrences in that copy}
-_fold_memo = [None, None, {}]
+def foldable(words):
+    """True when a lowercase copy says of every letter of the words what a
+    case-insensitive pattern would say: ASCII and the Latin letters."""
+    return all(ch < '\x80' or '\xc0' <= ch < '\u0130' for ch in set(''.join(words)))
+
+
+# text, its lowercase copy, {literal: its places in that copy, or how many},
+# its words, those in pieces, and how often they would have helped so far
+_fold_memo = [None, None, {}, None, None, 0]
+# the same of a longer text while a part of it is read
+_aside = []
+
+
+# Greek letters with two lowercase forms: the s at the end of a word, those of
+# mathematics, and the micro sign, which is an m
+_TWINS = str.maketrans('\u00b5\u03c2\u03d0\u03d1\u03d5\u03d6\u03f0\u03f1\u03f5',
+                       '\u03bc\u03c3\u03b2\u03b8\u03c6\u03c0\u03ba\u03c1\u03b5')
 
 
 def key(matched):
@@ -105,15 +128,18 @@ def key(matched):
     characters above: `re` matches a dotless i for the i of a name, and
     lower() leaves it a dotless i, which no list holds."""
     low = _fold(matched)
-    return matched.lower() if low is None else low
+    low = matched.lower() if low is None else low
+    return low if _is_ascii(low) else low.translate(_TWINS)
+
+
 _MEMO_MIN = 4096
 _FOLD_BLOCK = 1 << 16
 
 
 def forget():
     """Drop the remembered text (it can be tens of MB)."""
-    _fold_memo[0] = _fold_memo[1] = None
-    _fold_memo[2] = {}
+    del _aside[:]
+    _fold_memo[:] = None, None, {}, None, None, 0
 
 
 # --- pattern analysis -------------------------------------------------------
@@ -174,7 +200,7 @@ def _exact_seq(seq):
 
 
 def _score(s):
-    return (min(len(x) for x in s), -len(s))
+    return (min(len(x) for x in s), '.' not in s, -len(s))    # a dot is on every line
 
 
 def _runs(seq):
@@ -222,6 +248,8 @@ def _required(seq):
             s = _required(av)
         elif op in _REPEATS and av[0] >= 1:
             s = _required(av[2])
+        elif op is _c.ASSERT and av[0] > 0:
+            s = _required(av[1])
         if s and len(s) <= _MAX_SET and (best is None or _score(s) > _score(best)):
             best = s
     return best
@@ -372,8 +400,8 @@ def _clean(needles, prefix_only):
             implied = any(k in n for k in keep)
         if not implied:
             keep.append(n)
-    if len(keep) > _MAX_NEEDLES:
-        return None
+            if len(keep) > _MAX_NEEDLES:
+                return None
     return tuple(sorted(keep))
 
 
@@ -381,7 +409,7 @@ def literals(words):
     """Lowercase start literals for a pattern built from a word list, or
     None when they cannot serve (a non-ASCII word, an empty one, too many)."""
     words = {w.lower() for w in words}
-    if not words or any(not w or any(ord(ch) > 127 for ch in w) for w in words):
+    if not words or '' in words or max(''.join(words)) > '\x7f':
         return None
     first = _clean(words, True)
     # A long list (hundreds of accounts) usually shares a few beginnings:
@@ -395,28 +423,31 @@ def literals(words):
 
 
 class Plan:
-    __slots__ = ('first', 'required', 'one_line')
+    __slots__ = ('first', 'required', 'one_line', 'jumps', 'runs')
 
-    def __init__(self, first=None, required=None, one_line=False):
+    def __init__(self, first=None, required=None, one_line=False, jumps=False):
         self.first = first
         self.required = required
         self.one_line = one_line
+        self.jumps = jumps              # `re` goes from one start to the next by itself
+        # of every literal the longest run of letters
+        self.runs = [max(_RUN_RE.findall(n) or [''], key=len) for n in required or first or ()]
 
 
 _NO_PLAN = Plan()
-_plans = {}
+_plans = {}             # by id(): a pattern's hash is worked out from all its code each time
 
 
 def plan(rx):
     """The Plan for a compiled pattern (cached)."""
-    p = _plans.get(rx)
-    if p is None:
+    known = _plans.get(id(rx))
+    if known is None:
         try:
             p = _analyse(rx)
         except Exception:
             p = _NO_PLAN
-        _plans[rx] = p
-    return p
+        known = _plans[id(rx)] = p, rx           # which keeps the id its own
+    return known[0]
 
 
 def _analyse(rx):
@@ -430,15 +461,98 @@ def _analyse(rx):
         return _NO_PLAN                 # could match the empty string
     first = _clean(_first(seq), True)
     required = _clean(_required(seq), False)
-    return Plan(first, required, not _crosses_lines(seq, flags))
+    op, av = seq[0]
+    while op is _c.SUBPATTERN and not av[1] and _sub_items(av):
+        op, av = _sub_items(av)[0]
+    jumps = op is _c.LITERAL and not flags & re.IGNORECASE
+    return Plan(first, required, not _crosses_lines(seq, flags), jumps)
 
 
 # --- substitution -----------------------------------------------------------
 
 def _counts(low):
-    """{literal: occurrences} for low; kept with the remembered text so the
-    patterns of one pass, and passes that change nothing, count once."""
+    """{literal: where it occurs, or how often} for low; kept with the remembered
+    text so the patterns of one pass, and passes that change nothing, look once."""
     return _fold_memo[2] if low is _fold_memo[1] else {}
+
+
+# Once so many literals were looked for in one text, a list of its words says
+# faster of most others that they are not in it.
+_MANY = 8
+_MAX_WORDS = 1 << 18
+_LETTERS = bytes(c if 97 <= c <= 122 else 32 for c in range(256))
+_MARKS = '0123456789!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~'
+_RUN_RE = re.compile('[a-z]{1,64}|[' + re.escape(_MARKS) + ']')
+# ... and what stands between digits, slashes and line ends: words with their
+# marks and blanks (a blank as \x7f, since split() cuts there)
+_BETWEEN = frozenset(map(chr, range(32))) | set('/0123456789')
+_PIECES = bytes(32 if chr(c) in _BETWEEN else 127 if c == 32 else c for c in range(256))
+_PIECE_RE = re.compile('[!-.:-\x7f]{1,64}')
+_literal_runs = {}
+
+
+def _distinct(low, table):
+    """What is left between the blanks of low behind table, each once in one
+    string; None when that is too much, as in base64, or no shorter than low."""
+    found, size = set(), 0
+    for i in range(0, len(low), _FOLD_BLOCK):
+        # 64 more, for one that crosses the end of the block
+        more = set(low[i:i + _FOLD_BLOCK + 64].encode('utf-8', 'replace').translate(table).split()) - found
+        found |= more
+        size += sum(map(len, more))
+        if len(found) > _MAX_WORDS or size > max(i, 1 << 21) >> 2:
+            return None
+    return b' '.join(found).decode('utf-8', 'replace')
+
+
+def _words(low, pieces=None):
+    """The distinct runs of letters in low and the other characters it holds, in
+    one string: a few percent of its length. low itself when they are too many."""
+    words = _distinct(low if pieces is None else pieces, _LETTERS)
+    # the marks first: they are asked for most
+    return low if words is None else ''.join(filter(low.__contains__, _MARKS)) + words
+
+
+def lacks(low, literal):
+    """True when the words of low (see fold) say that it does not hold the
+    literal in any case. False says nothing."""
+    if low is None or low is not _fold_memo[1]:
+        return False
+    if _fold_memo[5] < _MANY:
+        _fold_memo[5] += 1
+        if _fold_memo[5] == _MANY:
+            _fold_memo[4] = _distinct(low, _PIECES)
+            _fold_memo[3] = _fold_memo[3] or _words(low, _fold_memo[4])
+    words, pieces = _fold_memo[3:5]
+    if words is None:
+        return False
+    if literal not in _literal_runs:
+        low_ = literal.lower()
+        _literal_runs[literal] = _RUN_RE.findall(low_), _PIECE_RE.findall(low_.replace(' ', '\x7f'))
+    runs_, pieces_ = _literal_runs[literal]
+    for run in runs_:
+        if run not in words:
+            return True
+    if pieces is not None:
+        for piece in pieces_:
+            if piece not in pieces:
+                return True
+    return False
+
+
+_KEEP = 2048
+
+
+def _places(low, literal):
+    """Where the literal occurs in low, or only how often when that is too often
+    to keep."""
+    at, i = [], low.find(literal)
+    while i != -1:
+        if len(at) == _KEEP:
+            return _KEEP + low.count(literal, i)
+        at.append(i)
+        i = low.find(literal, i + 1)
+    return at
 
 
 def _count(low, needles, budget):
@@ -446,13 +560,47 @@ def _count(low, needles, budget):
     total = 0
     seen = _counts(low)
     for n in needles:
-        c = seen.get(n)
-        if c is None:
-            c = seen[n] = low.count(n)
-        total += c
+        at = seen.get(n)
+        if at is None:
+            at = seen[n] = () if lacks(low, n) else _places(low, n)
+        total += at if isinstance(at, int) else len(at)
         if total > budget:
             return -1
     return total
+
+
+_ALNUMS = bytes(c if 97 <= c <= 122 or 48 <= c <= 57 else 32 for c in range(256))
+_GAP_RE = re.compile('[^a-z0-9]')
+
+
+def runs(low):
+    """The distinct runs of letters and digits in low, as bytes, and an empty
+    one. None when they are too many."""
+    found, i = {b''}, 0
+    while i < len(low):
+        gap = _GAP_RE.search(low, i + _FOLD_BLOCK)
+        end = gap.start() if gap else len(low)
+        found.update(low[i:end].encode('utf-8', 'replace').translate(_ALNUMS).split())
+        if len(found) > _MAX_WORDS:
+            return None
+        i = end
+    return found
+
+
+def loose_runs(text, low):
+    """runs(low), with what is left of one behind an escape (AFTER_ESCAPE) or
+    a 0x that it may begin with; behind the m of a colour, which may stand
+    anywhere in it, 99 characters at most. None too for a text with a
+    character that is a letter only where case is ignored."""
+    found = None if any(ch in text for ch, _ in _IRREGULAR) else runs(low)
+    if found is not None:
+        joined = b' ' + b' '.join(found)
+        if low is _fold_memo[1]:
+            _fold_memo[3] = _words(''.join(filter(low.__contains__, _MARKS)) + joined.decode())
+        for rx in (rb' (?:[nrtmk]|0x|x[0-9a-f]{2}|u[0-9a-f]{4}|[0-9a-f]{2})([a-z0-9]+)', rb' 0[0-3][0-7]([a-z0-9]+)',
+                   rb'm(?<=\dm)(?=([a-z0-9]{1,99}))'):
+            found.update(re.findall(rx, joined))
+    return found
 
 
 def _positions(low, needles):
@@ -464,7 +612,11 @@ def _positions(low, needles):
     find = low.find
     seen = _counts(low)
     for n in needles:
-        if seen.get(n) == 0:
+        at = seen.get(n)
+        if at is None:
+            at = seen[n] = () if lacks(low, n) else _places(low, n)
+        if not isinstance(at, int):
+            hits += at
             continue
         i = find(n)
         while i != -1:
@@ -495,36 +647,53 @@ def _apply(repl, m):
 
 
 def _rebuild(text, edits):
-    out = []
+    out = io.StringIO()         # a list of the pieces took more memory than the text
     pos = 0
     for start, end, new in edits:
-        out.append(text[pos:start])
-        out.append(new)
+        out.write(text[pos:start])
+        out.write(new)
         pos = end
-    out.append(text[pos:])
-    return ''.join(out)
+    out.write(text[pos:])
+    return out.getvalue()
 
 
 def _edited(text, edits):
     """text with the (start, end, replacement) edits applied; text itself
-    when there are none.
+    when they change nothing.
 
-    When text is the remembered one and holds non-ASCII characters, its
-    lowercase copy is carried over by the same edits instead of being worked
-    out again: lower() on such a text goes character by character, and a
+    When text is the remembered one, its lowercase copy and its words are
+    carried over by the same edits instead of being worked out again: lower()
+    on a text with non-ASCII characters goes character by character, and a
     chain of passes that each replace something paid for it every time."""
+    edits = [e for e in edits if text[e[0]:e[1]] != e[2]]
     if not edits:
         return text
     new = _rebuild(text, edits)
-    low = _fold_memo[1]
-    if text is _fold_memo[0] and low is not None and not _is_ascii(text):
-        low_edits = []
-        for start, end, r in edits:
-            if not _is_ascii(r):
-                break
-            low_edits.append((start, end, r.lower()))
-        else:
-            _fold_memo[0], _fold_memo[1], _fold_memo[2] = new, _rebuild(low, low_edits), {}
+    if _aside and text is _aside[0]:
+        fold(text)
+    _text, low, _seen, words, pieces, asked = _fold_memo
+    if text is _text and low is not None:
+        if not all(_is_ascii(r) for _, _, r in edits):
+            return new
+        low = _rebuild(low, ((start, end, r.lower()) for start, end, r in edits))
+        if words is not None:
+            # the replacements, with what they join on to
+            more, moved, size = set(), 0, len(low)
+            for start, end, r in edits:
+                a = start + moved
+                b = a + len(r)
+                moved = b - end
+                least, most = max(a - 64, 0), min(b + 64, size)
+                while a > least and low[a - 1] not in _BETWEEN:
+                    a -= 1
+                while b < most and low[b] not in _BETWEEN:
+                    b += 1
+                more.add(low[a:b])
+            more = ' '.join(more)
+            words = _words(more) + ' ' + words
+            more = _distinct(more, _PIECES) if pieces is not None else None
+            pieces = None if more is None else pieces + ' ' + more
+        _fold_memo[:] = new, low, {}, words, pieces, asked
     return new
 
 
@@ -586,7 +755,7 @@ def _iter_spans(rx, text, spans):
             yield m
 
 
-def _route(rx, text, first, required, one_line):
+def _route(rx, text, first, required, one_line, jumps=False):
     """How to walk text for rx: ('none',), ('at', positions),
     ('spans', spans) or ('all',)."""
     if first is None and required is None:
@@ -605,8 +774,9 @@ def _route(rx, text, first, required, one_line):
         n = None
     if first is not None:
         # One hit per 32 characters is where a position-by-position walk of
-        # the whole text stops being the slower way.
-        k = _count(low, first, size >> 5)
+        # the whole text stops being the slower way, one per 1000 where `re`
+        # jumps.
+        k = _count(low, first, size >> (10 if jumps else 5))
         if k == 0:
             return ('none',)
         if k > 0:
@@ -616,35 +786,85 @@ def _route(rx, text, first, required, one_line):
     return ('all',)
 
 
-ALNUM = frozenset('abcdefghijklmnopqrstuvwxyz0123456789')
+LETTERS = frozenset('abcdefghijklmnopqrstuvwxyz')
+ALNUM = LETTERS | frozenset('0123456789')
+_behind_escape = re.compile(AFTER_ESCAPE).match
 
 
-def sub_folded(rx_low, behind, lookup, text, low):
-    """Replace the words of a list, for a pattern of the shape
-    (?<![behind])(?:words)(?!...) under IGNORECASE.
+class WordList:
+    """The words of a list, in any case, behind none of `behind` (but an escape
+    may end there), in front of no letter or digit and not in a pseudonym.
 
-    rx_low is that pattern WITHOUT the lookbehind and without IGNORECASE,
-    compiled for the lowercase copy `low` of text (see fold): it then starts
-    with the words' first characters, and `re` skips every position that
-    does not hold one of them instead of trying the pattern there. The
-    lookbehind is applied here: a candidate behind one of `behind` is passed
-    over and the search goes on one character further, which is what the
-    lookbehind does inside the pattern. lookup maps a lowercase word to its
-    replacement."""
-    edits = []
-    i = 0
-    search = rx_low.search
-    while True:
-        m = search(low, i)
-        if m is None:
-            break
-        s = m.start()
-        if s and low[s - 1] in behind:
-            i = s + 1
-            continue
-        i = m.end()
-        edits.append((s, i, lookup[low[s:i]]))
-    return _edited(text, edits)
+    The list is searched in the lowercase copy of a text (see fold), by a
+    pattern that starts with the words' first characters: `re` skips every
+    position that does not hold one of them instead of trying the pattern
+    there. What stands in front is looked at here: a candidate behind one of
+    `behind` is passed over and the search goes on one character further, which
+    is what the lookbehind does inside the pattern.
+
+    front: what else than an escape a word may follow, as a pattern of no width."""
+
+    def __init__(self, words, behind, front=None):
+        self._behind = behind
+        self._escape = AFTER_ESCAPE + ('|' + front if front else '')
+        self._front = re.compile(front, re.IGNORECASE).match if front else lambda low, s: None
+        self._first = literals(words)
+        self._trie = build_trie_pattern(words)
+        self._rx = self._low = None
+        if self._trie and foldable(words):
+            self._low = re.compile('(?:' + self._trie + ')(?![a-z0-9])')
+            self._words = list(words)
+
+    def sub(self, repl, text):
+        """repl(word, found): a word of the list, and how text spells it."""
+        if not self._trie:
+            return text
+        low = fold(text) if self._low else None
+        if low is None:
+            if self._rx is None:
+                self._rx = re.compile('(?:(?<![' + ''.join(sorted(self._behind)) + '])|' + self._escape + ')(?:' + self._trie
+                                      + ')(?![a-z0-9])', re.IGNORECASE)
+            return gsub(self._rx, lambda m: m.group() if in_pseudonym(m.string, *m.span())
+                        else repl(key(m.group()), m.group()), text, first=self._first)
+        # but a text holds only a few of them
+        there = self._words
+        if len(low) > 64 * len(there):
+            there = [w for w in there if not lacks(low, w)]
+        starts = None
+        if len(there) <= _MAX_NEEDLES and _count(low, there, len(low) >> 5) >= 0:
+            starts = iter(_positions(low, there))
+        edits = []
+        i = 0
+        while True:
+            if starts is None:
+                m = self._low.search(low, i)
+            else:
+                m = None
+                for p in starts:
+                    m = self._low.match(low, p) if p >= i else None
+                    if m:
+                        break
+            if m is None:
+                break
+            s = m.start()
+            if s and low[s - 1] in self._behind and not _behind_escape(low, s) and not self._front(low, s):
+                i = s + 1
+                continue
+            i = m.end()
+            if not in_pseudonym(text, s, i):
+                edits.append((s, i, repl(low[s:i], text[s:i])))
+        return _edited(text, edits)
+
+
+def _ruled_out(p, text):
+    """True when the words of text say so of every literal of a Plan: most
+    patterns have nothing to find in a small file."""
+    if text is not _fold_memo[0] or _fold_memo[3] is None or not p.runs:
+        return False
+    for run in p.runs:
+        if run in _fold_memo[3]:
+            return False
+    return True
 
 
 def gsub(rx, repl, text, first=None):
@@ -659,7 +879,9 @@ def gsub(rx, repl, text, first=None):
         route = _route(rx, text, first, None, False)
     else:
         p = plan(rx)
-        route = _route(rx, text, p.first, p.required, p.one_line)
+        if _ruled_out(p, text):
+            return text
+        route = _route(rx, text, p.first, p.required, p.one_line, p.jumps)
     how = route[0]
     if how == 'none':
         return text
@@ -670,10 +892,13 @@ def gsub(rx, repl, text, first=None):
     return rx.sub(repl, text)
 
 
-def giter(rx, text):
-    """pattern.finditer(text), skipping the parts of text rx cannot match."""
-    p = plan(rx)
-    route = _route(rx, text, p.first, p.required, p.one_line)
+def giter(rx, text, *first):
+    """pattern.finditer(text), skipping the parts of text rx cannot match.
+    first: as for gsub, of a pattern made for one text; no plan is kept."""
+    p = Plan(*first) if first else plan(rx)
+    if _ruled_out(p, text):
+        return iter(())
+    route = _route(rx, text, p.first, p.required, p.one_line, p.jumps)
     how = route[0]
     if how == 'none':
         return iter(())
@@ -682,6 +907,16 @@ def giter(rx, text):
     if how == 'spans':
         return _iter_spans(rx, text, route[1])
     return rx.finditer(text)
+
+
+def walk(rx, text):
+    """rx.finditer(text) by its start literals, however often they occur: for
+    a pattern so big that trying it at every position is never cheaper. text
+    is searched as it is, so a pattern that ignores case needs fold(text)."""
+    first = plan(rx).first
+    if first is None:
+        return rx.finditer(text)
+    return iter_at(rx, text, _positions(text, first))
 
 
 def iter_at(rx, text, positions):

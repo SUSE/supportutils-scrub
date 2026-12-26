@@ -27,32 +27,98 @@ import base64
 import binascii
 import re
 
-from supportutils_scrub.fastsub import gsub
-from supportutils_scrub.scrubber import Scrubber
+from supportutils_scrub.fastsub import fold, gsub
+from supportutils_scrub.scrubber import Scrubber, is_pseudonym
 
 
 # Anchored on the header name, so a bare "Basic <word>" in prose is never
-# touched. The optional quotes are what matters here: JSON access logs write
-# {"authorization":"Basic ..."}, and a pattern expecting `Authorization:`
-# never matches it because the quote sits between the name and the colon.
+# touched. What stands between the name and the value is what matters here:
+# JSON access logs write {"authorization":"Basic ..."}, and a pattern expecting
+# `Authorization:` never matches it because of the quote. Ruby writes =>,
+# Kubernetes {"name":"Authorization","value":"Basic ..."}, Apache and nginx a
+# blank and a quote, and haproxy escapes the blank in the value.
+_BEHIND_NAME = r'(?:\\*["\'])?(?:\s*[:=]>?|,?\s{0,99}(?:\\*["\'])?value(?:\\*["\'])?\s*[:=])\\?\s*\[?(?:b?\\*["\'])?'
+_BLANK = r'[ \t]+(?:["\']|(?=[\w-]+\\[ \t]))'
+# Python's headers are pairs. "token" and "negotiate" are words of a sentence
+# as well, so they need a value that looks like one.
 _AUTH_VALUE_RE = re.compile(
-    r'(?i)((?:proxy-)?authorization"?\s*[:=]\s*"?)'
-    r'(basic|bearer)([ \t]+)'
-    r'([A-Za-z0-9+/._~-]+={0,2})'
+    r'(?i)((?:proxy-)?authorization(?:' + _BEHIND_NAME + '|' + _BLANK + r'|["\'],\s*b?["\']))'
+    r'(basic|bearer|(?:token|apikey|negotiate)(?=\\?[ \t]+(?:[^\s"\']*\d|[^\s"\']{20})))(\\?[ \t]+(?:[\w-]{1,30}=(?:\\*["\'])?(?=\w))?)'
+    r'([A-Za-z0-9+/._~-]+(?::[\w+/.~-]+)*={0,2})'
 )
+
+# Authorization: x, and Authorization: GenieKey x. With only a blank it has to
+# be a header that is set: SET SESSION AUTHORIZATION 'x' names a login.
+# (?=(x))\2 is an x that is not tried again letter by letter.
+_RAW_AUTH_RE = re.compile(
+    r'(?i)((?:proxy-)?authorization(?:' + _BEHIND_NAME + r'|(?<=(?:set|add|der)[ \t]authorization)' + _BLANK + r')'
+    r'(?:(?!(?:basic|bearer|digest|negotiate|ntlm|apikey|token)\b)[a-z][\w-]{1,30}\\?[ \t]+)?)'
+    r'(?!0x[\da-f]{1,8}\b|[\w-]+=scrubbed_)(?=[^\s"\'\\]{0,99}\d)(?=[^\s"\'\\]{0,99}[a-z])(?=([\w+/.~=-]{8,2000}))\2(?=["\'\s,\\]|\Z)')
+# The session in a request or an answer: Cookie: a=b; c=d, Set-Cookie: a=b; Path=/
+# Go logs the values of a header as a list: "Cookie":["a=b"], map[Cookie:[a=b]]
+_COOKIE_RE = re.compile(
+    r'(?i)\bcookie(?:(?:\\*["\'])?(?::|=>)|["\'],)[ \t]*(?:\[(?:(?:\s{0,99}\\*["\'][^\n"\'\\]*\\*["\'],?)+|[^\]\n]+)'
+    r'|(?:\\*["\'])?(?=[^\s=;"\']{1,99}=)[^\n"\'\\]+)')
+_COOKIE_PAIR_RE = re.compile(
+    r'(?i)(\b(?!(?:path|domain|expires|max-age|samesite|version|comment|priority)=)[^\s=;,:"\']{1,200}=)(?!>)([^\s;,"\'\\]{8,})')
+# and in an address, or in haproxy's log
+_SESSION_RE = re.compile(
+    r'(?i)(\b(?:jsessionid|phpsessid|sap-contextid|(?<=[;?&])session_?id)=)([\w.!%~-]{8,})')
+# base64 of a login, or of \0login\0password
+_SMTP_AUTH_RE = re.compile(r'(\bAUTH[ \t]+(?:PLAIN|LOGIN)[ \t]+)([A-Za-z0-9+/]{8,}={0,2})(?![\w+/=-])')
+
+# "334 UGFzc3dvcmQ6" asks for the password, and the client answers in base64 on
+# the next line; another connection of the mail server may come in between
+_SMTP_ANSWER_RE = re.compile(
+    r'(?m)(\b334 (?:[A-Za-z0-9+/]{8,}={0,2})?[ \t\r]*\n(?:[^\n]{0,300}\n){0,2}?(?:[^\n]{0,200}[<>:])?[ \t]*)'
+    r'((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{4}))(?=[ \t\r]*$)')
 
 # RFC 3986 userinfo. Neither class crosses '/', so the match cannot run past
 # the authority into a path or query containing '@'. The password may hold an
 # unencoded '@' (P@ssw0rd): the userinfo ends at the last '@' before the path.
+# /etc/fstab (and with a backslash an autofs map) names the file system in
+# place of the scheme. JDBC's sqlserver://host:1433;user=a;password=p@ss has
+# parameters there and no login.
 _URL_CRED_RE = re.compile(
-    r'(?i)\b([a-z][a-z0-9+.-]*://)'
+    r'(?i)(\bsmb://[\w.-]{1,99}/(?=[^\s/:@]{1,99}:[^\s/]{1,99}@)|(?<=[a-z0-9+.-])://(?![^\s/@]*;(?:user|password)\w*=)'
+    r'|\b(?:curlftpfs|sshfs)(?:\\?#|[ \t])(?=[^\s/]{0,999}@))'
     # a login may be an address itself: https://jdoe@example.com:pw@host/
-    r'([^\s/:"\'<>]+)'
+    # and redis has none: redis://:pw@host/
+    r'([^\s/:"\'<>]*)'
     r'(?::([^\s/"\'<>]*))?'
     r'@'
 )
 
-_DIGEST_USER_RE = re.compile(r'(?i)(\bdigest[ \t][^\n]*?\busername\s*=\s*")([^"]+)(")')
+# login:password without a scheme: curl's configuration (YaST writes the proxy's
+# there), SMT's, squid, Galera, dracut's iSCSI root, a proxy variable
+_PAIR_RE = re.compile(
+    r'(?i)(proxy[-_]?user[ \t]*(?:(?:=|:(?=[ \t"\']))[ \t]*|(?<=[ \t]))["\']?|\nuser[ \t]*(?:=[ \t]*|(?<=[ \t]))"'
+    r'|\blogin=|\bproxyauth=|\bwsrep_sst_auth[ \t]*=[ \t]*["\']?)([^\s:"\'/]{1,256}):([^\s"\']+)')
+_PROXY_PAIR_RE = re.compile(
+    r'(?i)(\bnetroot=iscsi:|(?:proxy["\']?(?=[ \t=:,])|\bcurl\b[^\n|;]{0,99}?[ \t"\']-x["\']?)[ \t]*(?:[=:,][ \t]*)?(?:a\d+=)?["\']?)'
+    r'([^\s:"\'/@=,][^\s:"\'/@]{0,255}):([^\s"\'/]{1,512})(?=@)')
+# there without quotes, and with -u
+_CURLRC_RE = re.compile(r'(?m)^# \S*/\.curlrc\n(?:(?!#==\[).*\n?)*')
+_CURLRC_LOGIN_RE = re.compile(r'(?im)^([ \t]*-{0,2}(?:u|user|proxy-user)[ \t]*(?:[=:][ \t]*|(?<=[ \t]))["\']?)([^\s:"\']{1,256}):([^\s"\']+)')
+# base64 of a login and its password: a registry's in containers' auth.json and
+# in an .npmrc, and "Basic x" where nothing names the header, as in an access log
+_LOGIN_PAIR_RE = re.compile(
+    r'("auth"\s*:\s*"|_auth[ \t]*=[ \t]*"?|\b[Bb]asic\\?[ \t]+(?=[\w+/=]{8}))([A-Za-z0-9+/]{4,}={0,2})(?![\w+/=-])')
+_CURL_LOGIN_RE = re.compile(r"(\bauth using \w+ with user ')([^'\n]+)(?=')")
+# curl -u login:x up to the next command, also as a list of its words. The
+# password pass takes what stands behind the colon.
+_CURL_RE = re.compile(r'\b(?:curl|etcdctl)\b(?:["\'],\s{0,99}\\?["\']|[^\n|;&"\']+|&(?!&)|"[^"\n]*"|\'[^\'\n]*\')*')
+_CURL_USER_RE = re.compile(
+    r'([ \t"\'](?:-[fgiklnsvSLNZ#]{0,9}[uU]|--(?:proxy-)?user)(?:\\?["\'],?\s{0,99}(?:a\d+=)?|[ \t=]+)?\\?["\']?)'
+    r'([^\s:"\'$%<>{}\\][^\s:"\'$%<>{}]{0,255})(?=:(?!//))')
+# whoever has the address of a webhook can post to it
+_HOOK_RE = re.compile(
+    r'(?i)((?:hooks\.slack\.com/\w+/|\.webhook\.office\.com/\w+/|\bdiscord(?:app)?\.com/api/(?:v\d+/)?webhooks/'
+    r'|api\.telegram\.org/bot(?=\d)|events\.pagerduty\.com/integration/))([^\s"\'<>?#\\]+)')
+# base64 of "NTLMSSP": the domain, the user and the workstation are in it
+_NTLM_RE = re.compile(r'TlRMTVNTUA[A-Za-z0-9+/]+={0,2}')
+
+_DIGEST_USER_RE = re.compile(r'(?i)(\bdigest[ \t][^\n]{0,500}?\busername\s*=\s*")([^"]+)(")')
 
 # SUSE Customer Center system logins, wherever they appear (SUSEConnect,
 # zypper, logs), and the username= of a zypp credentials file that
@@ -69,6 +135,21 @@ _PUBLIC_LOGINS = frozenset({'git', 'anonymous', 'ftp'})
 # Values already replaced by this or another scrubber; re-scrubbing them would
 # allocate a second pseudonym for a pseudonym.
 _ALREADY_SCRUBBED = ('SCRUBBED_', 'scrubbed_', 'email_')
+
+
+def _decoded(blob):
+    """The printable text that blob is the base64 of, or None."""
+    try:
+        text = base64.b64decode(blob, validate=True).decode('utf-8')
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    return text if text.replace('\0', '').isprintable() else None
+
+
+def _login_pair(blob):
+    """The "user:password" that blob is the base64 of, or None."""
+    decoded = _decoded(blob)
+    return decoded if decoded and ':' in decoded and '\0' not in decoded else None
 
 
 class AuthScrubber(Scrubber):
@@ -93,36 +174,44 @@ class AuthScrubber(Scrubber):
 
     def _get_fake(self, real_value, prefix):
         """Return a consistent fake value for a real one."""
-        if real_value in self.auth_dict:
-            return self.auth_dict[real_value]
-        if self.deterministic:
-            from supportutils_scrub.det import dhash
-            fake = f"SCRUBBED_{prefix}_{dhash(real_value)}"
-        else:
-            self._counter += 1
-            fake = f"SCRUBBED_{prefix}_{self._counter}"
-        self.auth_dict[real_value] = fake
-        return fake
+        return self._pseudonym('SCRUBBED_' + prefix, real_value)
 
     def _scrub_login(self, user):
         """Pseudonymise a credential username, reusing a sibling scrubber's
         mapping when that scrubber already knows the identity."""
-        if not user or user.startswith(_ALREADY_SCRUBBED):
+        if not user or user.startswith(_ALREADY_SCRUBBED) or is_pseudonym(user):
             return user
-        if self._email is not None and '@' in user:
+        if self._email is not None:
             fake = self._email.scrub(user)
-            if fake != user:
+            if is_pseudonym(fake):
                 return fake
         if self._user is not None:
-            fake = self._user.scrub(user)
-            if fake != user:
+            # CORP\jdoe is jdoe, but a known schmidt is only a part of schmidt.anna
+            fake = self._user.scrub(self._user.account(user))
+            if is_pseudonym(fake) and '.' not in fake:
                 return fake
         return self._get_fake(user, 'LOGIN')
+
+    def _replace_login(self, m):
+        return m.group(1) + self._scrub_login(m.group(2))
 
     def _scrub_secret(self, secret):
         if secret.startswith(_ALREADY_SCRUBBED):
             return secret
         return self._get_fake(secret, 'SECRET')
+
+    def _replace_pair(self, m):
+        lead, user, secret = m.groups()
+        # squid's login=NEGOTIATE:proxy, user = 1000:1000, $USER:$PASS
+        if (user == 'NEGOTIATE' or (user + secret).isdigit() or user[0] == '$' and secret[0] in '$:'
+                or user.startswith(_ALREADY_SCRUBBED)):
+            return m.group(0)
+        return lead + (user if user == '*' else self._scrub_login(user)) + ':' + self._scrub_secret(secret)
+
+    def _replace_session(self, m):
+        if m.group(2).startswith(_ALREADY_SCRUBBED):
+            return m.group(0)
+        return m.group(1) + self._get_fake(m.group(2), 'COOKIE')
 
     def _basic(self, blob):
         """Re-encode a Basic credential with both halves scrubbed.
@@ -134,11 +223,8 @@ class AuthScrubber(Scrubber):
         """
         if blob.startswith(_ALREADY_SCRUBBED):
             return blob
-        try:
-            decoded = base64.b64decode(blob, validate=True).decode('utf-8')
-        except (binascii.Error, ValueError, UnicodeDecodeError):
-            return self._get_fake(blob, 'BASIC')
-        if ':' not in decoded or not decoded.isprintable():
+        decoded = _login_pair(blob)
+        if decoded is None:
             return self._get_fake(blob, 'BASIC')
 
         user, _, secret = decoded.partition(':')
@@ -172,17 +258,29 @@ class AuthScrubber(Scrubber):
         return out + '@'
 
     def scrub(self, text):
-        """Replace HTTP credentials in text. Returns scrubbed text.
-
-        Both patterns are gated by a cheap substring check: most files contain
-        neither an Authorization header nor a URL.
-        """
-        if 'authorization' in text.lower():
+        """Replace HTTP credentials in text. Returns scrubbed text."""
+        text = gsub(_NTLM_RE, lambda m: self._get_fake(m.group(0), 'NTLM'), text)
+        text = gsub(_PAIR_RE, self._replace_pair, text)
+        if text.startswith('user'):                # a .curlrc of its own
+            text = _PAIR_RE.sub(self._replace_pair, '\n' + text, 1)[1:]
+        text = gsub(_PROXY_PAIR_RE, self._replace_pair, text)
+        text = gsub(_CURLRC_RE, lambda s: _CURLRC_LOGIN_RE.sub(self._replace_pair, s.group()), text)
+        text = gsub(_CURL_LOGIN_RE, self._replace_login, text)
+        text = gsub(_CURL_RE, lambda c: _CURL_USER_RE.sub(self._replace_login, c.group()), text)
+        text = gsub(_LOGIN_PAIR_RE,
+            lambda m: m.group(1) + (self._basic(m.group(2)) if _login_pair(m.group(2)) else m.group(2)), text)
+        text = gsub(_COOKIE_RE, lambda c: _COOKIE_PAIR_RE.sub(self._replace_session, c.group()), text)
+        text = gsub(_SESSION_RE, self._replace_session, text)
+        for rx in (_SMTP_AUTH_RE, _SMTP_ANSWER_RE):
+            text = gsub(rx, lambda m: m.group(1) + self._get_fake(m.group(2), 'SECRET') if _decoded(m.group(2)) else m.group(), text)
+        if 'authorization' in (fold(text) or text.lower()):
             text = gsub(_AUTH_VALUE_RE, self._replace_header, text)
+            text = gsub(_RAW_AUTH_RE, lambda m: m.group(1) + self._scrub_secret(m.group(2)), text)
             text = gsub(_DIGEST_USER_RE, 
                 lambda m: m.group(1) + self._scrub_login(m.group(2)) + m.group(3), text)
+        text = gsub(_URL_CRED_RE, self._replace_url, text)
         if '://' in text:
-            text = gsub(_URL_CRED_RE, self._replace_url, text)
+            text = gsub(_HOOK_RE, lambda m: m.group(1) + self._scrub_secret(m.group(2)), text)
         if '/etc/zypp/credentials.d/' in text:
             text = gsub(_ZYPP_CREDS_RE, 
                 lambda s: _CREDS_USER_RE.sub(

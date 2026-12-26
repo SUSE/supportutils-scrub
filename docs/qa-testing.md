@@ -16,8 +16,9 @@ real, unscrubbed supportconfig of the test machine; delete it afterwards.
 ## Steps and expected results
 
 1. **Package.** `rpm -V supportutils-scrub` is clean, the man page is
-   listed, `/etc/supportutils-scrub/supportutils-scrub.conf` exists. An update
-   keeps a changed config file (`%config(noreplace)`).
+   listed, `/etc/supportutils-scrub/supportutils-scrub.conf` exists (from
+   SLES 16 on it is `/usr/etc/supportutils-scrub/supportutils-scrub.conf`). An
+   update keeps a changed config file (`%config(noreplace)`).
 2. **Starts on the system Python** (3.6 on SLE 15). `supportutils-scrub -h`
    exits 0 without a traceback. This is bsc#1269784: 1.5 needed Python 3.7.
 3. **Made-up supportconfig.** `supportutils-scrub scc_qanode1_….txz --verify
@@ -32,15 +33,18 @@ real, unscrubbed supportconfig of the test machine; delete it afterwards.
    machine's hostname and MAC address are not in the output.
 6. **`supportconfig -j`.** Exits 0, the tarball name no longer carries the
    hostname, hostname and MAC are gone, and the log has no "not scrubbed"
-   warning (supportconfig packs the original data when the scrub fails).
+   warning. When the scrub fails, supportconfig deletes the collected data and
+   exits 15 (the tool ends with 3 then).
 
-Exit codes of the tool: 0 done, 1 error, 2 done with warnings, 3 `--verify`
-found data that should have been scrubbed.
+Exit codes of the tool: 0 done, 1 error (3 with
+`--quiet`), 2 done with warnings, or `--verify`
+found only names or passwords the run did not know, 3 `--verify` found data that should have
+been scrubbed. Binary files are not in the output.
 
-Private addresses (10/8, 172.16/12, 192.168/16, fe80::/10, fc00::/7) are kept
-by default (`obfuscate_private_ip = no`); a test VM's own 10.0.2.15 staying in
-the output is expected. `--verify` reports `(null)` as a possible password;
-that is a known false positive.
+Private addresses (10/8, 172.16/12, 192.168/16, fc00::/7) and the prefix
+fe80::/10 are kept by default (`obfuscate_private_ip = no`); a test VM's own
+10.0.2.15 staying in the output is expected. The host part of a link-local
+address and a MAC address inside any IPv6 address are replaced all the same.
 
 ## openQA
 

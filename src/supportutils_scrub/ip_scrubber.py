@@ -3,40 +3,116 @@
 import re
 from ipaddress import IPv4Address, IPv4Network, ip_network
 from itertools import chain
-from supportutils_scrub.fastsub import _edited, hint_spans, iter_spans, line_spans, sub_spans
-from supportutils_scrub.scrubber import Scrubber
+from supportutils_scrub.fastsub import _edited, giter, iter_at, line_spans
+from supportutils_scrub.scrubber import AFTER_ESCAPE, Scrubber, hex_zeros
 
 OCTET = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
 QUAD = rf'{OCTET}\.{OCTET}\.{OCTET}\.{OCTET}'
+# ip-203.0.113.8:3260-iscsi- is how udev names a disk of an iSCSI target.
+# Any other word before a dash is a package: name-1.2.3.4. The rest is an option
+# (mysql -h203.0.113.8) and what ntpq -p thinks of a server (x203.0.113.8).
+BEHIND_WORD = r'(?<=\bip-)|(?<=\bvip-)|(?<=[\s"\']-[hH])|(?<=(?<![^\n])[-xo.])'
+_BEFORE = rf'(?:(?<![A-Za-z0-9.\-])|(?<=\.\.)|{BEHIND_WORD}|{AFTER_ESCAPE})'
+# rsyslog writes a file per sender and day: 203.0.113.8.2026-12-23.log
+BEFORE_DATE = r'(?:19|20)\d\d-[01]\d-[0-3]\d(?!\d)'
 # A trailing '.' ends a sentence; '.x' continues a version, OID or hostname.
-_AFTER = r'(?![A-Za-z0-9\-+])(?!\.[A-Za-z0-9])'
+_AFTER = rf'(?![A-Za-z0-9\-+])(?!\.(?!{BEFORE_DATE})[A-Za-z0-9])'
+# not the first digits of 203.0.113.5/203.0.113.5:9092 or of a netmask
+_PREFIX = r'/(?P<pfx>\d{1,2})(?!\w|\.\d)'
+# tcpdump and rpcinfo write the port behind one more dot, the application id of
+# DB2 the time of the connection behind that: 203.0.113.8.51236.261223051301
+_WITH_PORT = (rf'(?:(?<![\w.\-]){QUAD}(?=\.[\w-]+ > [\w.:-]+: )|(?<= > ){QUAD}(?=\.[\w-]+: )'
+              rf'|(?<=(?:tcp|udp) {{7}}){QUAD}(?=\.\d{{1,3}}\.\d{{1,3}} )'
+              rf'|(?<![\w.\-]){QUAD}(?=\.\d{{1,5}}\.\d{{12}}(?!\d)))')
+# an address or a version: syslog-203.0.113.8.log.1, bnx2x-e2-7.13.21.0.fw
+_MAYBE = rf'(?<!\d)(?<!\d\.){QUAD}(?=(?:\.\d{{1,8}})?(?!\d|\.\d))'
 CIDR_RE = re.compile(
-    rf'(?<![A-Za-z0-9.\-])'
-    rf'(?P<ip>{QUAD})'
+    rf'(?:{_BEFORE}(?P<ip>{QUAD})'
     # "a.b.c.d-e.f.g.h" ranges (iptables --src-range, dhcp pools)
     rf'(?:-(?P<ip2>{QUAD}))?'
     rf'{_AFTER}'
-    r'(?:/(?P<pfx>\d{1,2}))?'
+    rf'(?:{_PREFIX})?'
+    rf'|(?P<port>{_WITH_PORT})|{_MAYBE})'
 )
+# The name of a file or a folder starts with an address (203.0.113.8.log-20261223)
+# or has one behind a word. Few versions begin with 10 or more than 19.
+IN_NAME_RE = re.compile(
+    rf'(?<![\w.-]){QUAD}(?!\d|\.\d)'
+    rf'|(?:(?<=\blog[.-])|(?<=syslog[.-])|(?<=messages[.-])|(?=(?:10|[2-9]\d|\d{{3}})\.)){_MAYBE}')
 
 # Like CIDR_RE but the /prefix is mandatory — for the subnet-learning pre-pass,
 # so it only yields actual CIDR subnets instead of iterating every bare IP.
 CIDR_SUBNET_RE = re.compile(
-    rf'(?<![A-Za-z0-9.\-])'
+    rf'{_BEFORE}'
     rf'(?P<ip>{QUAD})'
-    rf'{_AFTER}'
-    r'/(?P<pfx>\d{1,2})'
+    rf'{_AFTER}{_PREFIX}'
 )
 
-# 3 or 4 reversed octets of a PTR name, scrubbed as the forward address.
+# 3 or 4 reversed octets of a PTR name, scrubbed as the forward address. YaST
+# calls the file of the zone pri.113.0.203.in-addr.arpa; 0-26.113.0.203 is a
+# part of it (RFC 2317).
 REV_RE = re.compile(
-    rf'(?<![A-Za-z0-9.\-])(?P<rev>(?:{OCTET}\.){{2,3}}{OCTET})'
+    r'(?:(?<![A-Za-z0-9\-])(?<!\d\.)|(?<=\d-\d\.)|(?<=\d-\d\d\.)|(?<=\d-\d{3}\.))'
+    rf'(?P<rev>(?:{OCTET}\.){{2,3}}{OCTET})'
     r'(?=\.in-addr\.arpa(?![A-Za-z0-9\-]))',
     re.IGNORECASE)
 
+# Three octets stand for a network: the '203.0.113.%' of a grant, the
+# 203.0.113.*(ro) of exports, 203.0.113/24 in named.conf (the first group),
+# "sshd: 203.0.113." in hosts.allow, the zone files db.203.0.113 and 113.0.203.rev.
+_NET = rf'{OCTET}\.{OCTET}\.{OCTET}'
+_NET_RE = re.compile(
+    rf'(?<![\w./\-])({_NET})(?=\.%|\.\*\((?:r[ow]|a?sync)|/(?:[89]|[12]\d|3[0-2])(?![\w/]|\.\d))'
+    rf'|(?<![\w.\-]){_NET}(?=\.(?:[*\s"\',;)]|\Z|(?:zone|rev|db|hosts)\b))'
+    rf'|(?<=\bdb\.){_NET}(?!\w|\.\d)')
+_INSIDE = frozenset('0123456789.')         # none of them starts there, but behind "db."
+# Such a dot ends a sentence as well. It ends a network in the list behind these
+# words, or when an address of it was seen. A plain word ends the list of a
+# daemon, of exports and of saprouttab: "sshd: OpenSSH 9.6.1. compiled with".
+_DAEMON = r'(?:ALL|EXCEPT|portmap|[\w.-]*(?<!e)d)'
+_ACL_RE = re.compile(
+    r'[ \t]*(?![ \t])(?:(?:(?:hosts[ _](?:allow|deny)|(?:allow|deny)[ _]hosts)[ \t]*='
+    r'|(?:Allow|Deny)Users[ \t]|Match[ \t].*?Address[ \t]|[-+][ \t]*:[^:]*:|.*?\bfrom=")(.*)'
+    rf'|(?:{_DAEMON}(?:[ ,]+{_DAEMON})*[ \t]*:|/\S*[ \t]|K?[DPST][ \t])'
+    r'((?:[ \t,]*(?!(?!localhost)[A-Z]*[a-z][A-Za-z]*(?!\S))[^\s,]+)*))')
+# Here it needs no dot
+_ALLOW_RES = (
+    re.compile(r'(?m)^[ \t]*(?:(?:[Aa]llow|[Dd]eny) from|[Rr]equire (?:not )?ip)[ \t](.*)'
+               r'|^Connect:(\S+)|^([\d.]+)[ \t]+(?:RELAY|REJECT|DISCARD)\b'),
+    re.compile(r'\b(?:HOST|ACCESS|CANCEL)=(\S+)|(?:NO_PROXY|no_proxy|nonProxyHosts)=("[^"\n]*|\S+)'))
+_ALLOWED_RE = re.compile(rf'(?<![\w.\-]){_NET}(?!\w|\.\d)')
+
 # Every address, range, subnet and reversed PTR name holds two octets between
-# dots. The hint starts with a literal, so `re` jumps from dot to dot.
-_QUAD_HINTS = (re.compile(r'\.\d{1,3}\.\d{1,3}\.'),)
+# dots. The hint starts with a literal, so `re` jumps from dot to dot. Its groups
+# say how long the octet in front is, unless an escape (%20, \x20) may end in it.
+_QUAD_HINT = re.compile(r'\.(?=\d{1,3}\.\d{1,3}(?:\.|/[1-3]?\d(?![\w/])))'
+                        r'(?:(?<=[^\w%#]\d\.)()|(?<=[^\w%#]\d\d\.)()|(?<=[^\w%#]\d{3}\.)()|)')
+
+# 203-0-113-7.static.example.net, 203_0_113_7.log: an address when one of its
+# network was seen. Providers write it backwards as well.
+_DASHED_RE = re.compile(
+    rf'(?<!\d)(?<!\d[-_]){OCTET}([-_]){OCTET}\1{OCTET}\1{OCTET}(?!\d|[-_]\d)')
+_DASH_HINTS = re.compile(r'-(?=\d{1,3}-\d{1,3}-\d)'), re.compile(r'_(?=\d{1,3}_\d{1,3}_\d)')
+# ^203\.0\.113\.7$ in a regular expression, and the network ^203\.0\.113\.
+_ESCAPED_RE = re.compile(
+    rf'(?:(?<![\w.\\])|(?<=\\b)){OCTET}(\\{{1,4}}\.){OCTET}\1{OCTET}(?:\1{OCTET}(?!\w|\1\d)|(?=\1(?!\d)))')
+_ESCAPED_HINT = re.compile(r'\\\\{0,3}\.\d{1,3}\\{1,4}\.\d')
+
+
+def _in_front(hint, text):
+    """Where the octet in front of each hit of hint can start."""
+    return [p for m in hint.finditer(text) for p in range(max(m.start() - 3, 0), m.start())]
+
+
+def _quad_starts(text):
+    """Where one can start: in front of such a dot, or behind it when the dot
+    belongs to a name (known_hosts.203.0.113.8)."""
+    starts = []
+    for m in _QUAD_HINT.finditer(text):
+        dot, digits = m.start(), m.lastindex
+        starts += (dot - digits, dot + 1) if digits else range(max(dot - 3, 0), dot + 2)
+    return starts
+
 
 SPECIALS = {
     "0.0.0.0", "127.0.0.1", "127.0.0.0", "127.255.255.255", "255.255.255.255",
@@ -46,10 +122,24 @@ SPECIALS = {
 SPECIALS.update(str(IPv4Network((0, p)).netmask) for p in range(8, 33))
 
 # "...version: " context before a dotted number means it's a version, not an IP,
-# also as a udev attribute (ATTR{bios_version}=="2.4.1.0") and dmidecode's
-# "Firmware Revision: ".
-_VERSION_CTX_RE = re.compile(r'(?:\b|_)(?:ver(?:sion)?|rev(?:ision)?|build|release)\}?[\s:="\']*$',
-                             re.IGNORECASE)
+# also as a udev attribute (ATTR{bios_version}=="2.4.1.0"), dmidecode's
+# "Firmware Revision: ", what a driver says of itself, MQ's VRMF(9.2.0.5) and
+# the home of a database.
+_VERSION_CTX_RE = re.compile(
+    r'(?:\b|_)(?:ver(?:sion)?|rev(?:ision)?|build|release|vrmf\(|product/|scsi driver'
+    r'|(?:core module|ethernet driver) \w+)\}?[\s:="\']*$', re.IGNORECASE)
+# and what says quickly that there is no such word
+_VERSION_WORD_RE = re.compile('ver|rev|build|release|vrmf|product|module')
+# ( 2.5.4.4 NAME ( 'sn' 'surname' ): the number of a type in an LDAP schema
+_OID_RE = re.compile(r'[\d.]+ (?:NAME|DESC) ')
+
+
+def is_version(text, start):
+    """Whether the four numbers at text[start] are a version, or an OID."""
+    before = text[max(0, start - 30):start].rpartition('\n')[2]
+    return bool(_VERSION_WORD_RE.search(before.lower()) and _VERSION_CTX_RE.search(before.rstrip())
+                or _OID_RE.match(text, start))
+
 
 # --- the kernel's /proc/net tables -------------------------------------------
 # proc.txt carries them with every address written as hex digits, which the
@@ -78,12 +168,12 @@ PROC_ROUTE_RE = re.compile(
 # the vifc_flags byte, plus VIFF_STATIC (0x8000) for a vif added by another
 # socket than the routing daemon's (vif_add), so that column is 000XX or 080XX.
 _PROC_MR_VIF_RE = re.compile(
-    r'^ *\d+ \S+ +-?\d+ +-?\d+  +-?\d+ +-?\d+ 0[08]0[0-9A-F]{2} ([0-9A-F]{8}) ([0-9A-F]{8}) *$',
+    r'^ *\d+ \S+ +-?\d+ +-?\d+  +-?\d+ +-?\d+ 0[08]0[0-9A-F]{2} ([0-9A-F]{8}) ([0-9A-F]{8})[ \r]*$',
     re.M)
 # ip_mr_cache: "%08X %08X %-3hd", " %8lu %8lu %8lu", then " %2d:%-3d" per
 # output interface: group, origin, both machine order.
 _PROC_MR_CACHE_RE = re.compile(
-    r'^[0-9A-F]{8} ([0-9A-F]{8}) -?\d{1,5} +\d+ +\d+ +\d+(?: +\d+:\d+)* *$', re.M)
+    r'^[0-9A-F]{8} ([0-9A-F]{8}) -?\d{1,5} +\d+ +\d+ +\d+(?: +\d+:\d+)*[ \r]*$', re.M)
 # The rest go through ntohl: network order on every machine, never swapped.
 # ip_vs, a service and its real servers (an IPv6 one is [%pI6], the colon form):
 #   "%s  %08X:%04X %s %s " then "persistent %d %08X" (a netmask) or nothing
@@ -92,7 +182,7 @@ _IPVS_PROTO = r'(?:TCP|UDP|SCTP|ICMP|ICMPv6|IP|IP_\d+)'
 _PROC_IPVS_RE = re.compile(
     r'^(?:' + _IPVS_PROTO + r'  ([0-9A-F]{8}):[0-9A-F]{4} [a-z][a-z0-9_]*(?: +ops)?'
     r'(?: +persistent \d+ [0-9A-F]{8})?'
-    r'|  -> ([0-9A-F]{8}):[0-9A-F]{4} +(?:Local|Tunnel|Route|Masq) +-?\d+ +-?\d+ +-?\d+) *$',
+    r'|  -> ([0-9A-F]{8}):[0-9A-F]{4} +(?:Local|Tunnel|Route|Masq) +-?\d+ +-?\d+ +-?\d+)[ \r]*$',
     re.M)
 # ip_vs_conn "%-3s %08X %04X %08X %04X %s %04X %-11s %7u%s" and ip_vs_conn_sync
 # "... %-11s %-6s %7u": client, virtual, real server. The real server's family
@@ -106,7 +196,7 @@ _PROC_IPVS_CONN_RE = re.compile(
     re.M)
 # mcfilter: "%3d %6.6s 0x%08x 0x%08x %6lu %6lu", group and source, lowercase
 _PROC_MCFILTER_RE = re.compile(
-    r'^ *\d+ +\S+ 0x[0-9a-f]{8} 0x([0-9a-f]{8}) +\d+ +\d+ *$', re.M)
+    r'^ *\d+ +\S+ 0x[0-9a-f]{8} 0x([0-9a-f]{8}) +\d+ +\d+[ \r]*$', re.M)
 # chronyc tracking (ntp.txt): "Reference ID    : %08X (%s)", an IPv4 source
 # in network order, then its dotted form or name. A reference clock's ID is
 # its name in ASCII, 50484330 (PHC0), and an IPv6 source's a hash with the
@@ -132,6 +222,8 @@ _PROC_V4_HINTS = (re.compile(
     re.compile(r'\t[0-9A-F]{8}\t'), re.compile(r'\nReference ID    : '))
 # ::ffff:a.b.c.d in a tcp6 row, little- and big-endian: the IPv4 word follows
 _MAPPED = {True: '0000000000000000FFFF0000', False: '00000000000000000000FFFF'}
+# PXE asks for a file named after its address, then after less and less of it
+_PXE_RE = re.compile(r'(?:pxelinux\.cfg/|grub\.cfg-)([0-9A-F]{4,8})(?![\w.-])')
 _LOOPBACK_HEX = {'0100007F': True, '00000000000000000000000001000000': True,
                  '7F000001': False, '00000000000000000000000000000001': False}
 
@@ -141,9 +233,12 @@ def _chrony_refids(text, spans):
             if bytes.fromhex(m.group(1)).rstrip(b'\0').decode('latin-1') != m.group(2)]
 
 
-def proc_spans(text, hints):
+def proc_spans(text, hints, digits=8):
     """hint_spans for hints that may start with the newline before a row:
-    a hit counts where it ends, which is always on the row's own line."""
+    a hit counts where it ends, which is always on the row's own line.
+    digits: how long an address in these rows is, which few files hold."""
+    if b'0' * digits not in hex_zeros(text):
+        return []
     budget = len(text) >> 7
     ends = []
     for h in hints:
@@ -220,6 +315,8 @@ class IPScrubber(Scrubber):
             'priv192_168': IPv4Network(self.config.pool_192_168),
             'linklocal':   IPv4Network(self.config.pool_169_254),
         }
+        self._seen = getattr(config, 'seen_addresses', ())
+        self._nets = None               # their first three octets
         self._exhausted_pools = set()   # (category, prefixlen)
         self._pool_cursor = {}
         for key in self.category_pools:
@@ -227,13 +324,14 @@ class IPScrubber(Scrubber):
             self._pool_cursor[key] = int(mappings.get('state', {}).get(cursor_key, 0))
 
         self._sanitize_ip_map()
+        # The fakes of an earlier run: an output scrubbed again keeps them.
+        fakes = {*self.ip_dict.values(), *getattr(config, 'taken', ())}
+        self._loaded = fakes.difference(self._seen)
 
-        self._real_to_fake = {}
         # prefix index: {prefixlen: {network_addr_int: fake_net}} + masks, so a
         # lookup is O(distinct prefix lengths) instead of O(all subnets).
         self._prefix_index = {}
         self._prefix_masks = []
-        self._index_dirty = True
         # /24 slots taken, per pool: slot numbers are pool-relative.
         self._used_slots = {cat: set() for cat in self.category_pools}
         self._taken = None   # fake IPs in use, built on the first fallback
@@ -253,18 +351,21 @@ class IPScrubber(Scrubber):
             pool = self.category_pools[cat]
             # Older runs clamped nets larger than the pool, so their hosts
             # spilled out of it. Never reuse such an entry.
-            if fake_net.prefixlen != real_net.prefixlen or not fake_net.subnet_of(pool):
+            if fake_net.prefixlen != real_net.prefixlen or fake_net.prefixlen < pool.prefixlen \
+                    or fake_net.network_address not in pool:
                 del self.subnet_dict[k]
                 continue
-            self._real_to_fake[real_net] = fake_net
+            self._index_net(real_net, fake_net)
             slot_start = (int(fake_net.network_address) - int(pool.network_address)) // 256
             slot_count = max(1, fake_net.num_addresses // 256)
             self._used_slots[cat].update(range(slot_start, slot_start + slot_count))
         # A kept fake whose subnet entry was dropped still owns its /24.
-        for k, v in self.ip_dict.items():
-            cat = self._classify_ip(k)
-            pool_start = int(self.category_pools[cat].network_address)
-            self._used_slots[cat].add((int(IPv4Address(v)) - pool_start) // 256)
+        for ip in map(IPv4Address, filter(re.compile(QUAD).fullmatch, fakes)):
+            for cat, pool in self.category_pools.items():
+                if ip in pool:
+                    self._used_slots[cat].add((int(ip) - int(pool.network_address)) // 256)
+        self._learn_networks()
+        self._first_slots = {cat: set(used) for cat, used in self._used_slots.items()}
 
     def _sanitize_ip_map(self):
         for k, v in list(self.ip_dict.items()):
@@ -315,7 +416,7 @@ class IPScrubber(Scrubber):
 
     def _wants(self, ip_str):
         """The config gate: is this an address we were asked to obfuscate?"""
-        if ip_str.startswith('0.'):
+        if ip_str.startswith('0.') or ip_str in self._loaded:
             return False
         if self._is_private(ip_str):
             return self.config.obfuscate_private_ip
@@ -360,25 +461,57 @@ class IPScrubber(Scrubber):
         raise RuntimeError(f"Pool {pool} exhausted for /{prefixlen}")
 
     def _ensure_fake_subnet(self, real_net: IPv4Network):
-        if real_net in self._real_to_fake:
+        start, pfx = int(real_net.network_address), real_net.prefixlen
+        if start in self._prefix_index.get(pfx, ()):
             return
         if not self._wants(str(real_net.network_address)):
             return
         cat = self._classify_ip(str(real_net.network_address))
+        pool = self.category_pools[cat]
         # A real net larger than its pool has no faithful fake: leave it
         # unlearned and its hosts get mapped per inferred subnet.
-        if real_net.prefixlen < self.category_pools[cat].prefixlen:
+        if pfx < pool.prefixlen:
             return
-        fake_net = self._alloc_fake_subnet_from_pool(cat, real_net.prefixlen)
-        self._real_to_fake[real_net] = fake_net
+        for plen, mask in self._prefix_masks:
+            around = self._prefix_index[plen].get(start & mask) if plen < pfx else None
+            if around is not None:
+                fake_net = IPv4Network((int(around.network_address) + (start & ~mask), pfx))
+                break
+        else:
+            if pfx < 24 and cat in self._SMALL_POOLS and \
+                    len(self._used_slots[cat]) + (1 << 24 - pfx) > pool.num_addresses >> 9:
+                return
+            fake_net = self._alloc_fake_subnet_from_pool(cat, pfx)
+        self._index_net(real_net, fake_net)
         self.subnet_dict[str(real_net)] = str(fake_net)
-        self._index_dirty = True
 
-    def _discover_cidrs(self, text, spans=None, extra=()):
+    # These hold less than what they stand for. A list of blocked countries
+    # must not use them up: wide networks get half of them.
+    _SMALL_POOLS = ('public', 'priv10')
+
+    def _learn_networks(self):
+        """The networks all texts name, before the first address is replaced:
+        a wide one first, so that a network inside it stays inside. What does
+        not fit into half of the pool is left out, the widest first."""
+        named = (c.split('/') for c in self._seen if '/' in c)
+        nets = [ip_network(c, strict=False)
+                for c in self._discover_cidrs('', (), ((ip, int(pfx)) for ip, pfx in named))]
+        room = {cat: self.category_pools[cat].num_addresses >> 1 for cat in self._SMALL_POOLS}
+        chosen = []
+        for net in sorted(dict.fromkeys(nets), key=lambda n: n.prefixlen, reverse=True):
+            cat = self._classify_ip(str(net.network_address))
+            if cat in room:
+                room[cat] -= net.num_addresses
+            if room.get(cat, 0) >= 0:
+                chosen.append(str(net))
+        self._learn_cidrs(sorted(chosen, key=lambda c: int(c.rsplit('/', 1)[1])))
+
+    def _discover_cidrs(self, text, starts, extra=()):
         """'ip/pfx' of the subnets text writes, then of extra (ip, pfx)."""
+        starts = [p for p in starts if '/' in text[p + 7:p + 16]]
         seen = set()
         pairs = chain(((m.group('ip'), int(m.group('pfx')))
-                       for m in iter_spans(CIDR_SUBNET_RE, text, spans)), extra)
+                       for m in iter_at(CIDR_SUBNET_RE, text, starts)), extra)
         for ip, pfx in pairs:
             key = f"{ip}/{pfx}"
             if key in seen or pfx in (0, 32) or pfx > 32:
@@ -397,16 +530,14 @@ class IPScrubber(Scrubber):
             except (ValueError, RuntimeError):
                 pass
 
-    def _rebuild_index(self):
-        idx = {}
-        for real_net, fake_net in self._real_to_fake.items():
-            idx.setdefault(real_net.prefixlen, {})[int(real_net.network_address)] = fake_net
-        self._prefix_index = idx
-        self._prefix_masks = [
-            (plen, (~0 << (32 - plen)) & 0xFFFFFFFF)
-            for plen in sorted(idx.keys(), reverse=True)
-        ]
-        self._index_dirty = False
+    def _index_net(self, real_net, fake_net):
+        if real_net.prefixlen not in self._prefix_index:
+            self._prefix_index[real_net.prefixlen] = {}
+            self._prefix_masks = [
+                (plen, (~0 << (32 - plen)) & 0xFFFFFFFF)
+                for plen in sorted(self._prefix_index, reverse=True)
+            ]
+        self._prefix_index[real_net.prefixlen][int(real_net.network_address)] = fake_net
 
     def _map_in_subnets(self, ip_str):
         """Map an IP to its fake equivalent by offset within its known subnet.
@@ -419,9 +550,6 @@ class IPScrubber(Scrubber):
             ip_int = int(IPv4Address(ip_str))
         except Exception:
             return None
-
-        if self._index_dirty:
-            self._rebuild_index()
 
         for plen, mask in self._prefix_masks:
             net_int = ip_int & mask
@@ -446,20 +574,15 @@ class IPScrubber(Scrubber):
                 or not self._wants(ip_str)):
             self._untouched.add(ip_str)
             return ip_str + suffix
-        if pfx_str == '0':
-            return ip_str + suffix
 
         fake = self._map_in_subnets(ip_str)
+        pool = self.category_pools[self._classify_ip(ip_str)]
         if fake is None:
-            pool = self.category_pools[self._classify_ip(ip_str)]
             pfx = max(self.config.default_infer_prefixlen, pool.prefixlen)
-            try:
-                self._ensure_fake_subnet(ip_network(f"{ip_str}/{pfx}", strict=False))
-                fake = self._map_in_subnets(ip_str)
-            except RuntimeError:
-                fake = self._fallback_fake(ip_str, pool)
-        if fake is None:
-            return ip_str + suffix
+            self._learn_cidrs([f"{ip_str}/{pfx}"])
+            fake = self._map_in_subnets(ip_str)
+        if fake is None or fake in (self._taken or ()):
+            fake = self._fallback_fake(ip_str, pool)
         self.ip_dict[ip_str] = fake
         if self._taken is not None:
             self._taken.add(fake)
@@ -467,42 +590,115 @@ class IPScrubber(Scrubber):
 
     def _fallback_fake(self, ip_str, pool):
         # No free /24 is left in the pool, so fakes have to share slots. Probe
-        # from a hashed slot to an address no other real IP was given.
-        # ponytail: a host of an already-mapped subnet seen later can still
-        # land on one of these; only a bigger pool fixes that.
+        # from a hashed slot to an address no other real IP was given, outside
+        # the networks the texts name unless those (or an old mapping) fill
+        # half of the pool.
         import hashlib
         if self._taken is None:
             self._taken = set(self.ip_dict.values())
+            self._shared = {}
+            for cat, p in self.category_pools.items():
+                slots, first = range(p.num_addresses // 256), self._first_slots[cat]
+                self._shared[cat] = slots if 2 * len(first) > len(slots) else sorted(set(slots) - first)
         net_part, host = ip_str.rsplit('.', 1)
         h = int(hashlib.md5(net_part.encode()).hexdigest()[:8], 16)
         pool_start = int(pool.network_address)
-        pool_slots = pool.num_addresses // 256
-        for i in range(pool.num_addresses):
-            slot = (h + (int(host) + i) // 256) % pool_slots
+        slots = self._shared[self._classify_ip(ip_str)]
+        for i in range(256 * len(slots)):
+            slot = slots[(h + (int(host) + i) // 256) % len(slots)]
             fake = str(IPv4Address(pool_start + slot * 256 + (int(host) + i) % 256))
             if fake not in self._taken:
-                return fake
-        return None
+                break
+        return fake         # one that two share when none is left
 
-    def _iter_matches(self, text, spans=None):
+    @staticmethod
+    def _iter_matches(text, starts):
         """CIDR_RE matches that are addresses, not versions. Shared by scrub
         and discover so both make identical decisions."""
-        for m in iter_spans(CIDR_RE, text, spans):
-            start = m.start()
-            if not _VERSION_CTX_RE.search(text[max(0, start - 20):start].rstrip()):
+        for m in iter_at(CIDR_RE, text, starts):
+            if not is_version(text, m.start()):
                 yield m
 
     @staticmethod
-    def _rev_forward(m):
-        rev = m.group('rev').split('.')
-        return '.'.join(rev[::-1] + ['0'] * (4 - len(rev)))
+    def addresses(text):
+        """The addresses in text, and address/prefix where it has one, without
+        what may be a version: a dict, for their order."""
+        found = {}
+        starts = _quad_starts(text)
+        for m in IPScrubber._iter_matches(text, starts):
+            ip, ip2, port, pfx = m.group('ip', 'ip2', 'port', 'pfx')
+            found[ip or port] = None
+            if ip2:
+                found[ip2] = None
+            if pfx:
+                found[f"{ip2 or ip}/{pfx}"] = None
+        for _start, _end, ip, _back in IPScrubber._spelled(text, starts):
+            found[ip] = None
+        found.pop(None, None)
+        return found
 
-    def _replace_rev(self, m):
-        n = m.group('rev').count('.') + 1
-        fake = self._scrub_token(self._rev_forward(m), None).split('.')[:n]
-        return '.'.join(fake[::-1])
+    @staticmethod
+    def _spelled(text, starts, known=None):
+        """(start, end, address, backwards) of what is written in another way
+        than a.b.c.d. known: whether an address of a network, given as its
+        three octets, was seen."""
+        found = []
+        for rx in _DASH_HINTS if known else ():
+            for m in iter_at(_DASHED_RE, text, _in_front(rx, text)):
+                octets = m.group().split(m.group(1))
+                for back in (False, True):
+                    ip = '.'.join(octets[::-1] if back else octets)
+                    if known(ip.rpartition('.')[0]) and not ip.startswith(('0.', '127.', '255.')):
+                        found.append((*m.span(), ip, back))
+                        break
+        known = known or (lambda net: False)
+        for m in iter_at(_ESCAPED_RE, text, _in_front(_ESCAPED_HINT, text)):
+            octets = m.group().split(m.group(1))
+            if len(octets) == 3:
+                if not (known('.'.join(octets)) or octets[0] == '10' or int(octets[0]) > 19):
+                    continue
+                octets.append('0')
+            if not is_version(text, m.start()):
+                found.append((*m.span(), '.'.join(octets), False))
+        if 'in-addr' in text or 'IN-ADDR' in text:
+            for m in iter_at(REV_RE, text, starts):
+                rev = m.group('rev').split('.')
+                found.append((*m.span(), '.'.join(rev[::-1] + ['0'] * (4 - len(rev))), True))
+        end = 0
+        starts = [p for p in starts if text[p - 1:p] not in _INSIDE or text[p - 3:p] == 'db.']
+        for m in iter_at(_NET_RE, text, starts):
+            net = m.group()
+            back = '.'.join(net.split('.')[::-1])
+            if m.start() >= end:        # once: a line can hold a whole report
+                [(start, end)] = line_spans(text, [m.start()])
+                acl = _ACL_RE.match(text, start, end)
+            if is_version(text, m.start()):
+                continue
+            if m.group(1) or known(net) or acl and m.start() in range(*acl.span(acl.lastindex)):
+                found.append((*m.span(), net + '.0', False))
+            elif known(back):
+                found.append((*m.span(), back + '.0', True))
+        for line in chain.from_iterable(giter(rx, text) for rx in _ALLOW_RES):
+            found += [(*m.span(), m.group() + '.0', False)
+                      for m in _ALLOWED_RE.finditer(text, *line.span(line.lastindex))]
+        return sorted(dict((f[:2], f) for f in found).values())
+
+    def see(self):
+        """More addresses were seen (config.seen_addresses has grown)."""
+        self._nets = None
+
+    def _known_net(self, net):
+        if self._nets is None:
+            self._nets = {ip.rsplit('.', 1)[0] for ip in self._seen}
+        return net in self._nets
 
     def _replace_match(self, m):
+        if m.group('port'):
+            return self._scrub_token(m.group('port'), None)
+        if not m.group('ip'):
+            ip = m.group()
+            known = ip in self.ip_dict or ip in self._seen
+            return self._scrub_token(ip, None) if known else ip
         if not m.group('ip2'):
             return self._scrub_token(m.group('ip'), m.group('pfx'))
         return (self._scrub_token(m.group('ip'), None) + '-' +
@@ -519,7 +715,9 @@ class IPScrubber(Scrubber):
         more = [(proc_rows(rx, text, spans), machine, upper)
                 for rx, machine, upper in _PROC_V4_MORE]
         refids = _chrony_refids(text, spans)
-        if not socks and not routes and not refids and not any(rows for rows, _m, _u in more):
+        pxe = list(giter(_PXE_RE, text))
+        if not socks and not routes and not refids and not pxe and not any(
+                rows for rows, _m, _u in more):
             return (), ()
         little = proc_net_little(text, self.config)
         mapped = _MAPPED[little]
@@ -561,6 +759,7 @@ class IPScrubber(Scrubber):
                         add(m.start(g), m.group(g), machine, upper)
         for m in refids:
             add(m.start(1), m.group(1), False, True)
+        fields += [(*m.span(1), addr(m.group(1).ljust(8, '0'), False), False, True) for m in pxe]
         fields.sort()
         return nets, fields
 
@@ -572,34 +771,30 @@ class IPScrubber(Scrubber):
             fake = self._scrub_token(ip, None)
             if fake != ip:
                 b = IPv4Address(fake).packed
-                h = (swap_words(b) if swap else b).hex()
+                h = (swap_words(b) if swap else b).hex()[:end - start]
                 edits.append((start, end, h.upper() if upper else h))
         return _edited(text, edits)
 
     def scrub_text(self, text):
         """Two-pass scrub: learn subnets, then replace IPs subnet-aware."""
-        spans = hint_spans(text, _QUAD_HINTS)
+        starts = _quad_starts(text)
         nets, fields = self._proc_fields(text)
-        if spans is not None and not spans and not fields:
+        spelled = self._spelled(text, starts, self._known_net)
+        if not starts and not fields and not spelled:
             return text, self.ip_dict, self.subnet_dict, self.state
-        self._learn_cidrs(self._discover_cidrs(text, spans, nets))
+        self._learn_cidrs(self._discover_cidrs(text, starts, nets))
         if fields:
             text = self._replace_proc(text, fields)
-        if 'in-addr' in text or 'IN-ADDR' in text:
-            if spans is None:
-                text = REV_RE.sub(self._replace_rev, text)
-            else:
-                new = sub_spans(REV_RE, self._replace_rev, text, spans)
-                if new is not text:
-                    text, spans = new, hint_spans(new, _QUAD_HINTS)
-        out = []
-        pos = 0
-        for m in self._iter_matches(text, spans):
-            out.append(text[pos:m.start()])
-            out.append(self._replace_match(m))
-            pos = m.end()
-        out.append(text[pos:])
-        return ''.join(out), self.ip_dict, self.subnet_dict, self.state
+        if spelled:
+            edits = []
+            for start, end, ip, back in spelled:
+                sep = re.split(r'\d+', text[start:end])[1]
+                fake = self._scrub_token(ip, None).split('.')[:text.count(sep, start, end) + 1]
+                edits.append((start, end, sep.join(fake[::-1] if back else fake)))
+            text = _edited(text, edits)
+            starts = _quad_starts(text)
+        text = _edited(text, [(m.start(), m.end(), self._replace_match(m)) for m in self._iter_matches(text, starts)])
+        return text, self.ip_dict, self.subnet_dict, self.state
 
     def discover(self, text):
         """Read-only discovery half of learn(): returns (cidrs, tokens).
@@ -608,11 +803,12 @@ class IPScrubber(Scrubber):
         first-seen order and deduplicated. Filtering is shared with
         scrub_text; nothing touches allocation state, so this can run in
         parallel workers and be replayed in the parent."""
-        spans = hint_spans(text, _QUAD_HINTS)
+        starts = _quad_starts(text)
         nets, fields = self._proc_fields(text)
-        if spans is not None and not spans and not fields:
+        spelled = self._spelled(text, starts, self._known_net)
+        if not starts and not fields and not spelled:
             return [], []
-        cidrs = list(self._discover_cidrs(text, spans, nets))
+        cidrs = list(self._discover_cidrs(text, starts, nets))
         tokens = []
         seen = set()
 
@@ -624,15 +820,16 @@ class IPScrubber(Scrubber):
         # in the order scrub_text allocates: the hex fields before the rest
         for _start, _end, ip, _swap, _upper in fields:
             add((ip, None))
-        if 'in-addr' in text or 'IN-ADDR' in text:
-            for m in iter_spans(REV_RE, text, spans):
-                add((self._rev_forward(m), None))
-        for m in self._iter_matches(text, spans):
+        for _start, _end, ip, _back in spelled:
+            add((ip, None))
+        for m in self._iter_matches(text, starts):
             if m.group('ip2'):
                 add((m.group('ip'), None))
                 add((m.group('ip2'), m.group('pfx')))
-            else:
-                add((m.group('ip'), m.group('pfx')))
+            elif m.group('ip') or m.group('port'):
+                add((m.group('ip') or m.group('port'), m.group('pfx')))
+            elif m.group() in self._seen:
+                add((m.group(), None))
         return cidrs, tokens
 
     def replay(self, cidrs, tokens):
@@ -662,8 +859,3 @@ class IPScrubber(Scrubber):
     def scrub(self, text):
         new_text, _, _, _ = self.scrub_text(text)
         return new_text
-
-    @staticmethod
-    def extract_ips(text):
-        ip_pattern = r"(?<![\w\-\.])((?:\d{1,3}\.){3}\d{1,3})(?![\w\-\.])"
-        return re.findall(ip_pattern, text)

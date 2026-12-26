@@ -11,6 +11,7 @@ from supportutils_scrub import det, parallel, pipeline
 from supportutils_scrub.modes import archive as archive_mode
 from supportutils_scrub.modes import file as file_mode
 from supportutils_scrub.modes import folder as folder_mode
+from supportutils_scrub.pcap_rewrite import rewrite_pcaps_with_tcprewrite
 from supportutils_scrub.processor import FileProcessor
 from supportutils_scrub.scrub_config import ScrubConfig
 
@@ -194,7 +195,8 @@ def test_obfuscate_serial_no_drops_the_serial_scrubber():
 def test_case_twins_renamed_to_one_hostname_both_survive(tmp_path):
     (tmp_path / "testhost.log").write_text("lower\n")
     (tmp_path / "TESTHOST.log").write_text("upper\n")
-    pipeline.rename_extraction_paths(str(tmp_path), {"testhost": "host-1"}, rename_top=False)
+    chain = pipeline.build_chain({"hostname": {"testhost": "host-1"}}, ScrubConfig())
+    pipeline.rename_extraction_paths(str(tmp_path), chain, ScrubConfig(), rename_top=False)
     bodies = sorted(p.read_text() for p in tmp_path.iterdir())
     assert bodies == ["lower\n", "upper\n"]
     assert "host-1.log" in os.listdir(tmp_path)
@@ -246,16 +248,36 @@ def test_pcap_without_tcprewrite_ships_nothing_and_exits_2(tmp_path):
     assert not (tmp_path / "network_scrubbed.cap").exists()
 
 
+def test_captures_of_one_name_from_two_nodes(tmp_path):
+    caps = []
+    for node in ("n1", "n2"):
+        (tmp_path / node).mkdir()
+        caps.append(tmp_path / node / "trace_jdoesmith.pcap")
+        caps[-1].write_bytes(_PCAP)
+    log = tmp_path / "a.log"
+    log.write_text("sshd[1]: Accepted password for jdoesmith from 198.51.100.7 port 4 ssh2\n")
+    out, tool = tmp_path / "out", _stub_tcprewrite(tmp_path)
+    archive_mode.run_archive_mode([str(p) for p in caps + [log]], _args(
+        caps, tmp_path, tcprewrite_path=tool, print_tcprewrite=False, output_dir=str(out)), _Logger())
+    rewrite_pcaps_with_tcprewrite({"subnet": {"198.51.100.0/24": "198.16.0.0/24"}},
+                                  [str(p) for p in caps], str(tmp_path / "only"), tcprewrite=tool)
+    for folder, user in ((out, "user1"), (tmp_path / "only", "jdoesmith")):
+        for name, cap in zip(("trace_%s_scrubbed.pcap", "trace_%s_1_scrubbed.pcap"), caps):
+            assert str(cap) in (folder / (name % user)).read_text()
+
+
 def test_interrupt_never_removes_an_input_scrubbed_in_place(tmp_path, monkeypatch):
     mine, other = tmp_path / "mine_scrubbed", tmp_path / "other"
     for d in (mine, other):
         d.mkdir()
         (d / "x.txt").write_text("client 8.8.8.8\n")
-    handlers = []
-    monkeypatch.setattr(folder_mode.signal, "signal", lambda sig, h: handlers.append(h))
-    monkeypatch.setattr(folder_mode.os, "_exit", lambda code: None)
-    folder_mode.run_folder_mode(_args([mine, other], tmp_path), _Logger())
-    handlers[-1](2, None)
+
+    def stop(*a, **kw):
+        assert (tmp_path / "other_scrubbed" / "x.txt").exists()
+        raise KeyboardInterrupt
+    monkeypatch.setattr(folder_mode, "extract_sids", stop)
+    with pytest.raises(KeyboardInterrupt):
+        folder_mode.run_folder_mode(_args([mine, other], tmp_path), _Logger())
     assert (mine / "x.txt").exists()
     assert not (tmp_path / "other_scrubbed").exists()
 
@@ -362,8 +384,34 @@ def test_a_rename_never_removes_another_inputs_tree(tmp_path):
     for d in (a, b):
         d.mkdir()
         (d / "f.txt").write_text(d.name + "\n")
-    hosts = {"web01": "host-1", "web01.example.com": "host-1"}
-    new_a = pipeline.rename_extraction_paths(str(a), hosts, live=[str(b)])
-    new_b = pipeline.rename_extraction_paths(str(b), hosts, live=[new_a])
+    config = ScrubConfig()
+    chain = pipeline.build_chain({"hostname": {"web01": "host-1", "web01.example.com": "host-1"}}, config)
+    new_a = pipeline.rename_extraction_paths(str(a), chain, config, live=[str(b)])
+    new_b = pipeline.rename_extraction_paths(str(b), chain, config, live=[new_a])
     assert new_a != new_b
     assert open(os.path.join(new_a, "f.txt")).read() != open(os.path.join(new_b, "f.txt")).read()
+
+
+def test_a_failed_run_leaves_no_raw_copy_behind(tmp_path, monkeypatch):
+    src = tmp_path / "scc_x"
+    src.mkdir()
+    (src / "a.txt").write_text("client 8.8.8.8\n")
+
+    def boom(*a, **kw):
+        raise ValueError("boom")
+    monkeypatch.setattr(folder_mode, "extract_sids", boom)
+    with pytest.raises(ValueError):
+        folder_mode.run_folder_mode(_args([src], tmp_path), _Logger())
+    assert (src / "a.txt").exists() and not (tmp_path / "scc_x_scrubbed").exists()
+
+
+def test_a_failed_copy_leaves_the_other_outputs_alone(tmp_path, monkeypatch):
+    for d in ("a", "b", "b_scrubbed"):
+        (tmp_path / d).mkdir()
+
+    def boom(path, failed=None):
+        raise PermissionError(path)
+    monkeypatch.setattr(folder_mode, "copy_folder_to_scrubbed", boom)
+    with pytest.raises(PermissionError):
+        folder_mode.run_folder_mode(_args([tmp_path / "a", tmp_path / "b"], tmp_path), _Logger())
+    assert (tmp_path / "b_scrubbed").exists()

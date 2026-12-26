@@ -7,53 +7,34 @@
 # large keyword sets — while matching exactly the same set of strings.
 
 import re
+from itertools import groupby
+from operator import itemgetter
+from os.path import commonprefix
 
 
-def _pattern(node):
-    # Leaf (only the end-marker): caller emits this branch as a bare character.
-    if "" in node and len(node) == 1:
-        return None
-
+def _pattern(words):
+    """words: sorted, each once."""
     alt = []
     cc = []
-    optional = False
-    for ch in sorted(k for k in node if k != ""):
-        # A chain of single children is one literal: recursing once per
-        # character went past the recursion limit on a term of 1000 or so
-        # characters (a token, a key). Each branch still starts with its
-        # own character, so the order of the alternatives changes nothing.
-        child, run = node[ch], re.escape(ch)
-        while len(child) == 1 and "" not in child:
-            (c, child), = child.items()
-            run += re.escape(c)
-        rec = _pattern(child)
-        if rec is None and run == re.escape(ch):
-            cc.append(run)
+    for _, group in groupby(filter(None, words), itemgetter(0)):
+        group = list(group)
+        if len(group) > 1:
+            run = commonprefix([group[0], group[-1]])
+            alt.append(re.escape(run) + _pattern([w[len(run):] for w in group]))
+        elif len(group[0]) > 1:
+            alt.append(re.escape(group[0]))
         else:
-            alt.append(run + (rec or ""))
-    if "" in node:
-        optional = True
+            cc.append(re.escape(group[0]))
 
     if cc:
         alt.append(cc[0] if len(cc) == 1 else "[" + "".join(cc) + "]")
 
     result = alt[0] if len(alt) == 1 else "(?:" + "|".join(alt) + ")"
-    if optional:
-        result = "(?:" + result + ")?"
-    return result
+    return result if words[0] else "(?:" + result + ")?"
 
 
 def build_trie_pattern(words):
     """Return a regex string matching exactly the given literal words."""
-    root = {}
-    for word in words:
-        # an empty word would match at every position
-        if not word:
-            continue
-        node = root
-        for ch in word:
-            node = node.setdefault(ch, {})
-        node[""] = None
-    if not root:
-        return None
-    return _pattern(root)
+    # an empty word would match at every position
+    words = sorted({w for w in words if w})
+    return _pattern(words) if words else None

@@ -169,12 +169,14 @@ def test_scrub_name_preserves_product_dir_names():
     entries and substring corruption (the served-path regression: the
     uyuni-server container dir came back as hostname_N even though text
     scrubbing preserved the name)."""
-    from supportutils_scrub.pipeline import scrub_name
-    legacy = {"uyuni-server": "hostname_10", "server": "hostname_0",
-              "custhost42": "hostname_12"}
-    assert scrub_name("uyuni-server-container-80056a0c", legacy) == \
+    from supportutils_scrub.pipeline import build_chain, scrub_name
+    from supportutils_scrub.scrub_config import ScrubConfig
+    config = ScrubConfig()
+    legacy = build_chain({"hostname": {"uyuni-server": "hostname_10", "server": "hostname_0",
+                                       "custhost42": "hostname_12"}}, config)
+    assert scrub_name("uyuni-server-container-80056a0c", legacy, config) == \
         "uyuni-server-container-80056a0c"
-    assert scrub_name("custhost42-report.txz", legacy) == \
+    assert scrub_name("custhost42-report.txz", legacy, config) == \
         "hostname_12-report.txz"
 
 

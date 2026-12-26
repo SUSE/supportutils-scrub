@@ -1,26 +1,45 @@
 # email_scrubber.py
 import re
-from supportutils_scrub.fastsub import gsub
-from supportutils_scrub.scrubber import Scrubber, is_pseudonym
+from supportutils_scrub.fastsub import gsub, key
+from supportutils_scrub.scrubber import AT, Scrubber, is_pseudonym
 from supportutils_scrub.domain_scrubber import is_preserved_domain
 
+# %20, %3C, %3D and others that no address holds (%2B is a +)
+_ESCAPE = r'(?:[01][0-9A-Fa-f]|2[02689CFcf]|3[A-Fa-f]|5[B-Db-d]|7[B-Db-d])'
+_PERCENT = '%(?!(?:25)*' + _ESCAPE + ')'
+# o'brien, but not the quote of b'jane@example.com'
+_APOSTROPHE = r"(?<=[^\W\d_])(?<!(?<![\w.])[bfnruBFNRU])\\{0,2}'(?=[^\W\d_])"
+_CHARS = r'[\w.+-]*(?:(?:' + _PERCENT + '|' + _APOSTROPHE + r')[\w.+-]*)*'
+# where an address may begin: behind an escape as well
+START = (r'(?<![\w.%+-](?<!%' + _ESCAPE + ')(?<!%25' + _ESCAPE + r'))'
+         r'(?:(?!\w)(?<!\\)(?:[\w.+-]|' + _PERCENT + '))*')
+# also as a regular expression spells it: /^jane\.roe@corp\.example\.com$/
 EMAIL_RE = re.compile(
-    r'(?<![A-Za-z0-9._%+-])'
-    r'([A-Za-z0-9](?:[A-Za-z0-9._%+-]*[A-Za-z0-9])?@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z]{2,})'
-    # A '.' ending the sentence is not part of the address.
-    r'(?![A-Za-z0-9_%+-]|\.[A-Za-z0-9])'
+    # a quick look first: most words do not end at an @
+    START + r'(?=[\w.+-]*(?:=[\w.+-]*)?[@&%\\\'])'
+    # the return address of a list: bounces+12-jane=example.com@lists.example.net
+    r'((?:[\w.]+[+-][\w.+-]*=(?=(?:[\w-]+\.)+(?:com|net|org|edu|gov|info|biz|[a-z]{2})@))?'
+    r'\w(?:' + _CHARS + r'(?:\\{1,4}\.' + _CHARS + r')*\w)?(?P<at>' + AT + r')'
+    r'[^\W_][\w.-]*(?:\\{1,4}\.[\w.-]*)*\\{0,4}\.(?!(?:conf|tmp)(?![^\W_]))[^\W\d_]{2,})'
+    # What follows is not part of the address: the '.' of a sentence, .p12, -old, %3E
+    r'(?![^\W_])'
 )
+_ESCAPED_DOT_RE = re.compile(r'\\+\.')
+
+
+def address(m):
+    """The address EMAIL_RE matched, as it is without the escapes."""
+    at = m.start('at') - m.start(1)
+    return _ESCAPED_DOT_RE.sub('.', m.group(1)[:at] + '@' + m.group(1)[at + len(m.group('at')):])
+
 
 _SKIP_SUFFIXES = (
     '.service', '.socket', '.timer', '.target', '.mount',
-    '.slice', '.scope', '.path', '.device', '.conf', '.tmp',
+    '.slice', '.scope', '.path', '.device',
     '.catalog',  
 )
 
-_SAFE_DOMAINS = {
-    'example.com', 'example.org', 'example.net',
-    'localhost', 'localhost.localdomain', 'localdomain',
-}
+_SAFE_DOMAINS = {'localhost', 'localhost.localdomain', 'localdomain'}
 
 # Not a mailbox: OpenSSH's algorithm names (chacha20-poly1305@openssh.com),
 # gettext's locale variants (en@quot.mo), journal files
@@ -67,7 +86,19 @@ def is_public_address(text, start, email):
     domain = email.partition('@')[2].lower()
     if domain in _NOT_MAILBOX_DOMAINS or _LOCALE_RE.match(email) or _JOURNAL_RE.match(domain):
         return True
-    return _in_tree_module_author(text, text.rfind('\n', 0, start) + 1)
+    return _in_tree_module_author(text, text.rfind('\n', max(0, start - _RECORD_WINDOW), start) + 1)
+
+
+def is_private(m, email, replaced=()):
+    """Whether the address EMAIL_RE matched is someone's, and a scrub replaces it."""
+    local, _, domain = email.partition('@')
+    domain = domain.lower()
+    return not (email.endswith(_SKIP_SUFFIXES) or is_pseudonym(email) or is_pseudonym(local)
+                # SUSE addresses are public: module authors, packagers, the
+                # security team. The domain is not scrubbed either.
+                or domain in _SAFE_DOMAINS or is_preserved_domain(domain)
+                # nor is the domain of these, unless the run knows it from elsewhere
+                or is_public_address(m.string, m.start(1), email) and not ('.' + domain).endswith(replaced))
 
 
 # A local part that is already a pseudonym is left alone. URL userinfo is
@@ -86,6 +117,7 @@ class EmailScrubber(Scrubber):
         self.email_dict = dict(mappings.get('email', {})) if mappings else {}
         self._counter = len(self.email_dict)
         self.deterministic = deterministic
+        self._replaced = tuple('.' + d.lower() for d in (mappings or {}).get('domain') or () if '.' in d)
 
     @property
     def mapping(self):
@@ -93,6 +125,8 @@ class EmailScrubber(Scrubber):
 
     def _get_fake_email(self, real_email):
         """Return a consistent fake email for a real one."""
+        if real_email not in self.email_dict:       # version 1.14.1 kept them as they stood
+            real_email = key(real_email)
         if real_email in self.email_dict:
             return self.email_dict[real_email]
         if self.deterministic:
@@ -106,25 +140,15 @@ class EmailScrubber(Scrubber):
 
     def scrub(self, text):
         """Replace all real email addresses in text. Returns scrubbed text."""
-        if '@' not in text:
-            return text
-
         def _replace(m):
-            email = m.group(1)
-            if any(email.endswith(s) for s in _SKIP_SUFFIXES):
-                return email
-            local, _, domain = email.partition('@')
-            if is_pseudonym(email) or is_pseudonym(local):
-                return email
-            domain = domain.lower()
-            # SUSE addresses are public: module authors, packagers, the
-            # security team. The domain is not scrubbed either.
-            if domain in _SAFE_DOMAINS or is_preserved_domain(domain):
-                return email
-            if is_public_address(m.string, m.start(1), email):
-                return email
-            if self.keep_url_passwords and is_url_password(m.string, m.start(1)):
-                return email
-            return self._get_fake_email(email)
+            found, email = m.group(1), address(m)
+            if not is_private(m, email, self._replaced) \
+                    or self.keep_url_passwords and is_url_password(m.string, m.start(1)):
+                return found
+            fake = self._get_fake_email(email)
+            escaped = _ESCAPED_DOT_RE.search(found)
+            if escaped:
+                fake = fake.replace('.', escaped.group())
+            return fake.replace('@', m.group('at'))
 
-        return gsub(EMAIL_RE, lambda m: _replace(m), text)
+        return gsub(EMAIL_RE, lambda m: m.group()[:m.start(1) - m.start()] + _replace(m), text)

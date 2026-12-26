@@ -1,40 +1,56 @@
 import os
 import sys
 import json
+import mmap
 import shutil
+import tempfile
 from datetime import datetime
 
-from supportutils_scrub.main import SCRIPT_VERSION
-from supportutils_scrub.domain_scrubber import DomainScrubber
-from supportutils_scrub.hostname_scrubber import HostnameScrubber
-from supportutils_scrub.username_scrubber import UsernameScrubber
+from supportutils_scrub.main import SCRIPT_VERSION, EXIT_WARNING
+from supportutils_scrub.extractor import remove_unfinished, unfinished
 from supportutils_scrub.processor import (
     FileProcessor, single_file_compression, scrubbed_output_name,
     strip_compression_ext, compression_magic_ok, looks_binary, is_binary_head,
-    _iter_line_segments, _SEG_BYTES, _TEXT_PROBE,
+    text_probe,
 )
 from supportutils_scrub.pipeline import (
     save_mappings_or_exit,
-    warn_private_ip, init_scrubbers, scrub_name,
-    extract_and_map_domains, extract_hostnames, extract_usernames,
-    dataset_paths, extract_serials, extract_sids,
-    split_names, chain_seed, build_chain, chain_mappings, is_pcap,
+    warn_private_ip, init_scrubbers, scrub_name, free_name,
+    learn_mappings, read_names, dataset_paths, build_chain, chain_mappings, is_pcap, with_readers,
 )
 from supportutils_scrub.audit import (
-    print_enc_note, sha256_file, audit_record, write_audit_log,
+    print_enc_note, sha256_file, audit_record, write_audit_log, write_report, own_path,
 )
+from supportutils_scrub.modes.check import show_verify, verify_exit
+from supportutils_scrub.verify import verify_scrubbed_folder
 
 
 class ScrubRefused(Exception):
     """The file was not scrubbed and no output was left behind."""
 
 
+def _copy_as_learned(src, dst, learned):
+    """Up to the last line src had when its names were learned: its os.stat() then, or None."""
+    name = os.path.basename(src)
+    with open(src, 'rb') as f, open(dst, 'w+b') as out:
+        shutil.copyfileobj(f, out)
+        out.flush()
+        size, now = learned and learned.st_size, out.tell()
+        if learned and (now < size or not os.path.samestat(learned, os.fstat(f.fileno()))):
+            raise ScrubRefused(f"{name}: another file, or cut, since its names were learned: run it again")
+        if size and size < now:
+            with mmap.mmap(out.fileno(), size) as m:
+                size = 0 if single_file_compression(name) else m.rfind(b'\n') + 1
+            if not size:        # to cut it here may leave half a name
+                raise ScrubRefused(f"{name}: is still being written: run it again when it is complete, or scrub a copy")
+            out.truncate(size)
+
+
 def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
                      logger, verbose_flag):
     """Scrub one loose file to <name>_scrubbed<ext>, next to it or in
-    --output-dir. File mode and a loose file in a multi-input run both come
-    here, so both learn names from the text and take --hostname/--domain/
-    --username alike.
+    --output-dir. mappings hold the names of the whole run (learn_mappings):
+    learned from this file alone, a package's name would be a host.
 
     Returns (output_path, mappings, file_processor); raises ScrubRefused."""
     name = os.path.basename(input_path)
@@ -57,7 +73,7 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
         else:
             try:
                 with opener(input_path, 'rb') as f:
-                    head = f.read(_TEXT_PROBE)
+                    head = text_probe(f.read)
             except MemoryError:
                 raise
             except Exception:
@@ -74,78 +90,31 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
         # for byte under a _scrubbed name
         raise ScrubRefused(f"{name}: binary content, not text — nothing to scrub")
 
-    additional_domains = split_names(args.domain)
-    additional_usernames = split_names(args.username)
-    additional_hostnames = split_names(args.hostname)
-
-    if comp:
-        # Pre-scan the payload segment by segment: a small .xz can hide a
-        # multi-GB log (28:1 has been seen in the field), so it is never
-        # decompressed into one string. Syslog hostname counts accumulate
-        # across segments so the >=3-occurrences threshold sees the whole
-        # document, same as a whole-text scan would.
-        ext, opener = comp
-        syslog_counts = {}
-
-        def _read_or_stop(f):
-            def _read(n):
-                try:
-                    return f.read(n)
-                except MemoryError:
-                    raise
-                except Exception:
-                    return b''  # damaged tail: pre-scan what is readable
-            return _read
-
-        with opener(input_path, 'rb') as f:
-            for seg in _iter_line_segments(_read_or_stop(f), _SEG_BYTES):
-                seg_text = seg.decode('utf-8', 'surrogateescape')
-                additional_domains += DomainScrubber.extract_domains_from_text(seg_text)
-                additional_usernames += UsernameScrubber.extract_usernames_from_text(seg_text)
-                additional_hostnames += HostnameScrubber.extract_hostnames_from_text(
-                    seg_text, syslog_counts=syslog_counts)
-        additional_hostnames += HostnameScrubber.syslog_hosts_from_counts(syslog_counts)
-    else:
-        try:
-            with open(input_path, 'rt', encoding='utf-8', errors='ignore') as f:
-                text = f.read()
-        except Exception as e:
-            raise ScrubRefused(f"Cannot read {input_path}: {e}")
-        additional_domains += DomainScrubber.extract_domains_from_text(text)
-        additional_usernames += UsernameScrubber.extract_usernames_from_text(text)
-        additional_hostnames += HostnameScrubber.extract_hostnames_from_text(text)
-        del text
-
-    domain_dict, tld_map = extract_and_map_domains([], additional_domains, mappings)
-    username_dict = extract_usernames([], additional_usernames, mappings)
-    hostname_dict = extract_hostnames([], additional_hostnames, mappings,
-                                      config=config)
-
     unpacked = getattr(args, 'unpacked', False)
-    out_base = scrub_name(name, hostname_dict, domain_dict=domain_dict, config=config)
+    seed = dict(mappings, keyword=keyword_scrubber.keyword_dict if keyword_scrubber else {})
+    # a loose file has no uname line beside it: its own rows say (or an
+    # earlier input of this run would)
+    config.proc_net_byte_order = None
+    file_processor = FileProcessor(config, build_chain(seed, config), decompress=unpacked)
+
+    out_base = scrub_name(name, file_processor.scrubbers, config)
     if drop_ext:
         out_base = strip_compression_ext(out_base)
     out_dir = getattr(args, 'output_dir', None) or os.path.dirname(os.path.abspath(input_path))
     os.makedirs(out_dir, exist_ok=True)
     # A compressed output keeps its extension here even with --unpacked;
     # FileProcessor(decompress=True) converts it and drops the extension.
+    written = vars(args).setdefault('_written', set())      # by this run
+    plain = strip_compression_ext if unpacked else str
+    out_base = free_name(out_base, lambda n: plain(os.path.join(out_dir, scrubbed_output_name(n))) in written)
     output_path = os.path.join(out_dir, scrubbed_output_name(out_base))
+    written.add(plain(output_path))
 
-    # Serial numbers and SAP SIDs, exactly as the folder and archive chains
-    # do: a lone SAP log must lose its SID like it would inside a bundle.
-    serial_dict = extract_serials([input_path], mappings, config=config)
-    sid_dict = extract_sids([input_path], mappings, config=config)
-    seed = chain_seed(mappings, hostname_dict, domain_dict, username_dict,
-                      serial_dict, sid_dict, keyword_scrubber)
-    # a loose file has no uname line beside it: its own rows say (or an
-    # earlier input of this run would)
-    config.proc_net_byte_order = None
-    file_processor = FileProcessor(config, build_chain(seed, config), decompress=unpacked)
-
-    # The scrub runs in place on a copy carrying the output name, so
-    # compressed payloads go through the streaming segment machinery instead
-    # of being read whole.
     in_place = os.path.abspath(output_path) == os.path.abspath(input_path)
+    if in_place:
+        print(f"[!] {input_path} is named like an output: it is scrubbed in place, not copied", file=sys.stderr)
+    if in_place and os.path.islink(input_path):
+        raise ScrubRefused(f"{name}: a link, and named like an output - give the file it leads to")
 
     if in_place and comp and unpacked:
         # decompress=True would convert — and delete — the input file itself.
@@ -153,29 +122,34 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
                            f"replace the input with its unpacked form — rename "
                            f"the input or drop --unpacked")
 
-    final_plain = strip_compression_ext(output_path)
-    if comp and unpacked and final_plain != output_path and os.path.exists(final_plain):
-        # The output target is overwritten; without this, process_file's
-        # plain-sibling protection would keep the copy compressed instead.
-        os.remove(final_plain)
+    # The scrub runs in place on a copy carrying the output name, so
+    # compressed payloads go through the streaming segment machinery instead
+    # of being read whole. The copy is made in a folder of its own: input
+    # bytes never stand under a _scrubbed name in the output folder.
+    tmp = None if in_place else tempfile.mkdtemp(prefix='.scrub-', dir=out_dir)
+    if tmp:
+        unfinished.add(tmp)
+    try:
+        path = os.path.join(tmp or out_dir, os.path.basename(output_path))
+        if tmp:
+            _copy_as_learned(input_path, path, vars(args).get('_learned', {}).get(input_path))
+        logger.info(f"Scrubbing file: {os.path.basename(path)}")
+        if not file_processor.process_file(path, logger, verbose_flag):
+            raise ScrubRefused(f"Scrubbing failed for {input_path} — no output "
+                               f"written (see messages above)")
+        if not os.path.exists(path):
+            # --unpacked converted the copy to plain, dropping the extension
+            path = strip_compression_ext(path)
+        output_path = os.path.join(out_dir, os.path.basename(path))
+        if tmp:
+            if os.path.exists(output_path) and (getattr(args, 'output_dir', None)
+                                                or scrub_name(name, file_processor.scrubbers, config) != name):
+                print(f"[!] Replacing existing output: {output_path}", file=sys.stderr)
+            os.replace(path, output_path)
+    finally:
+        remove_unfinished(tmp)
 
-    if not in_place:
-        shutil.copyfile(input_path, output_path)
-    logger.info(f"Scrubbing file: {os.path.basename(output_path)}")
-    if not file_processor.process_file(output_path, logger, verbose_flag):
-        # Never leave input bytes under a _scrubbed name.
-        if not in_place:
-            try:
-                os.remove(output_path)
-            except OSError:
-                pass
-        raise ScrubRefused(f"Scrubbing failed for {input_path} — no output "
-                           f"written (see messages above)")
-    if not os.path.exists(output_path):
-        # --unpacked converted the copy to plain, dropping the extension
-        output_path = strip_compression_ext(output_path)
-
-    return output_path, chain_mappings(file_processor.scrubbers, mappings, tld_map), file_processor
+    return output_path, chain_mappings(file_processor.scrubbers, mappings), file_processor
 
 
 def run_file_mode(args, logger):
@@ -184,7 +158,9 @@ def run_file_mode(args, logger):
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     config = args._preloaded_config
-    dataset_path, audit_path, _ = dataset_paths(config.dataset_dir, timestamp)
+    dataset_path, audit_path, report_path = dataset_paths(
+        config.dataset_dir, timestamp, report=getattr(args, 'report', False))
+    report_path = getattr(args, 'report_file', None) or report_path
     warn_private_ip(config)
 
     mappings, keyword_scrubber, _ip, _mac, _ipv6 = init_scrubbers(args, config, logger)
@@ -194,6 +170,7 @@ def run_file_mode(args, logger):
     if keyword_scrubber is None and (args.keywords or args.keyword_file):
         print("[!] Keyword obfuscation disabled (no keywords loaded)")
 
+    learn_mappings([input_path], args, mappings, config, read_names([input_path], args, loose=True))
     try:
         output_path, dataset_dict, file_processor = scrub_loose_file(
             input_path, mappings, args, config, keyword_scrubber, logger, verbose_flag)
@@ -204,6 +181,9 @@ def run_file_mode(args, logger):
     print(f"[✓] Scrubbed file written to: {output_path}")
 
     saved_mapping_path = save_mappings_or_exit(args, dataset_path, dataset_dict)
+    audit_path = own_path(audit_path)
+    if report_path and not args.report_file:
+        report_path = own_path(report_path)
 
     if verbose_flag:
         print("\n--- Obfuscated Mapping Preview ---")
@@ -244,8 +224,24 @@ def run_file_mode(args, logger):
     print(f"| Audit log                 : {audit_path}")
     print("------------------------------------------------------------\n")
 
+    findings = None
+    if getattr(args, 'verify', False):
+        findings = with_readers(args, lambda jobs: verify_scrubbed_folder(
+            output_path, dataset_dict, config=config, jobs=jobs))
+        show_verify(findings, args)
+    code = verify_exit(findings)
+    if report_path and not write_report(
+            report_path, [{'input': os.path.abspath(input_path),
+                           'output': os.path.abspath(output_path), 'files_total': 1,
+                           'file_hits': {os.path.basename(output_path): sorted(file_processor.hits)}
+                           if file_processor.hits else {}}],
+            SCRIPT_VERSION, verify_findings=findings):
+        code = max(code, EXIT_WARNING)
+
     record = audit_record('file',
         inputs  = [{'path': os.path.abspath(input_path),  'sha256': sha256_file(input_path)}],
         outputs = [{'path': os.path.abspath(output_path), 'sha256': sha256_file(output_path)}],
         mapping_path = saved_mapping_path, args = args, version = SCRIPT_VERSION)
     write_audit_log(audit_path, record)
+    if code:
+        sys.exit(code)

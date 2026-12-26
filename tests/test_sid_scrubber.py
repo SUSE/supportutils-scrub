@@ -98,7 +98,7 @@ def test_an_agent_seen_in_a_later_file_is_dropped_from_what_was_learned(tmp_path
     first.write_text("SAPDAA_98.service loaded active running\nSAPPRD_00.service\n")
     later = tmp_path / 'open-files.txt'
     later.write_text("jstart 14123 daaadm /usr/sap/DAA/SMDA98/exe/jstart\n")
-    assert extract_sids([str(first), str(later)], {}) == {'DAA': 'DAA', 'PRD': 'HA2'}
+    assert extract_sids([str(first), str(later)], {}) == {'DAA': 'DAA', 'PRD': 'HA1'}
 
 
 def test_the_preload_takes_the_agent_back_from_an_older_mapping():
@@ -135,3 +135,21 @@ def test_a_sid_named_earlier_in_the_run_keeps_its_name_where_the_agent_shows(tmp
     assert f'SAP{fake}_98' in out1 and f'/usr/sap/{fake}/SYS' in out1 and f'{fake.lower()}adm' in out1
     assert f'/usr/sap/{fake}/SMDA98' in out2 and f'{fake}_SMDA98_host1' in out2
     assert 'DAA' not in out2 and 'daaadm' not in out2
+
+
+def test_a_sid_in_lower_case():
+    s = SIDScrubber(mappings={'sid': {'PRX': 'HA1', 'CLE': 'HA2'}})
+    assert s.scrub('hana_prx_roles lpa_prx_lpt=30 oraprx:x: db2prx sybprx') \
+        == 'hana_ha1_roles lpa_ha1_lpt=30 oraha1:x: db2ha1 sybha1'
+    kept = 'prx oracle hana_prxa_x myoraprx foraprx'
+    assert s.scrub(kept) == kept
+
+
+def test_every_file_is_read_for_sids(tmp_path):
+    from supportutils_scrub.pipeline import extract_sids
+    (tmp_path / 'messages.txt').write_text(
+        "mount: /hana/shared/PRD on /usr/sap/PRD\nSAPCAR_721-80000935.EXE SAPJVM_8 SAPGUI_770 SAPEXE_100-1.SAR\n"
+        "module ABC_D00 loaded\n")
+    assert list(extract_sids([str(tmp_path / 'messages.txt')], {})) == ['PRD']
+    (tmp_path / 'ha.txt').write_text("Started ABC_D00 on node1\n")
+    assert list(extract_sids([str(tmp_path / 'ha.txt')], {})) == ['ABC']

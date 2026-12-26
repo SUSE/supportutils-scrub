@@ -5,6 +5,9 @@ now replaces, or a scrub that missed one passes verification."""
 import os
 from types import SimpleNamespace
 
+import pytest
+
+from supportutils_scrub.unlisted import CATEGORIES
 from supportutils_scrub.verify import verify_scrubbed_folder
 
 SECRET = "Qx7~vB2mK9pLd4RtZ0aWcE1sYn6Uf8Hj3Gk5"
@@ -14,7 +17,8 @@ def _findings(tmp_path, name, text):
     d = tmp_path / "scrubbed"
     d.mkdir(exist_ok=True)
     (d / name).write_text(text)
-    return verify_scrubbed_folder(str(d), {}, check_identity=False, jobs=1)
+    return [f for f in verify_scrubbed_folder(str(d), {}, check_identity=False, jobs=1)
+            if f["category"] not in CATEGORIES]
 
 
 def test_attribute_pair_credential_is_flagged(tmp_path):
@@ -92,7 +96,7 @@ def test_exemptions_do_not_cover_a_real_value(tmp_path):
 def test_a_mapped_secret_shaped_like_a_variable_is_still_searched(tmp_path):
     d = tmp_path / "scrubbed"
     d.mkdir()
-    (d / "cmd.txt").write_text("curl -u jdoe:$Winter2026 https://repo.example.com/\n")
+    (d / "cmd.txt").write_text("curl -u user1:$Winter2026 https://repo.example.com/\n")
     f = verify_scrubbed_folder(str(d), {"auth": {"$Winter2026": "SCRUBBED_SECRET_1"}},
                                check_identity=False, jobs=1)
     assert [x["value"] for x in f if x["category"] == "credential"] == ["$Winter2026"], f
@@ -104,3 +108,82 @@ def test_cpu_vulnerability_states_are_not_secrets(tmp_path):
                   "Spec store bypass: Not affected\n"
                   "Speculative Store Bypass: Vulnerable\n")
     assert not [x for x in f if x["category"] == "password value"], f
+
+
+@pytest.mark.parametrize("line", [
+    "psk=%s", "\tauth_pass %s", "rocommunity %s", "DB_PASS=%s", "community = %s",
+    "ipmitool -H h -U admin -P %s sel list", "snmpget -v3 -u bob -A %s h", "SAPPASS: $%s",
+    "cache redis://:%s@cache.example.com:6379/0", "AUTHORIZATION: BEARER %s",
+    "Endpoint=sb://x/;SharedAccessKey=%s", "client-key-data: %s", "key ASIA0123456789ABCDEF",
+    "root:$6$salt$%s:19000::",
+])
+def test_what_a_scrubber_would_still_replace_is_reported_once(tmp_path, line):
+    secret = "Qx7avB2mK9pLd4RtZ0aWcE1sYn6Uf8Hj3Gk5"
+    text = "first line\n%s\nlast\n" % (line.replace("%s", secret))
+    f = _findings(tmp_path, "x.txt", text)
+    assert [x["line"] for x in f] == [2], f
+    assert secret in f[0]["value"] or "ASIA" in f[0]["value"], f
+
+
+def test_a_secret_that_is_part_of_another_one_is_reported_too(tmp_path):
+    f = _findings(tmp_path, "x.txt", "redis://:Qx7avB2mK9@h/0 redis://:Qx7avB2m@h/1\n")
+    assert [x["value"].rsplit(":", 1)[1] for x in f] == ["Qx7avB2mK9", "Qx7avB2m"], f
+
+
+@pytest.mark.parametrize("line", [
+    "psk=scrubbed_pass_1", "redis://:SCRUBBED_SECRET_1@h/0", "https://user1@example.com/", "https://git@example.com/x",
+    "client-key-data: SCRUBBED_PRIVKEY_1", "https://updates.example.com/x?SCRUBBED_TOKEN_1", "PWD=/root",
+    "Authorization: Basic SCRUBBED_BASIC_1", "password=$DB_PASS", "password := scrubbed_pass_1", "password: |2-",
+    "https://example.com/?password=scrubbed_pass_1&x=1", 'accesskey="s"',
+    "Defaults listpw=never", "Defaults verifypw=all", 'password = b"scrubbed_pass_1"', r'{"x": "password=\\\"scrubbed_pass_1\\\""}',
+    r'expect -c "expect \"New password:\"; send \"scrubbed_pass_1\r\""', "call Log('Token = ' . a:token . ', ')",
+    "user=x|password=scrubbed_pass_1|host=y", "https://example.com/cb?token=scrubbed_pass_1#top", "sed -i 's|password=.*|password=scrubbed_pass_1|' x",
+    "SetCredential=mysql.x:scrubbed_pass_1", "Authorization: PVEAPIToken=scrubbed_pass_1", "Authorization: Token token=scrubbed_pass_1", "bindpw :scrubbed_pass_1",
+    "Relay bypass: Normal",
+])
+def test_what_a_scrubber_leaves_is_not_reported(tmp_path, line):
+    assert _findings(tmp_path, "x.txt", line + "\n") == []
+
+
+def test_a_key_block_of_another_kind_is_flagged(tmp_path):
+    f = _findings(tmp_path, "x.txt", "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQdGBF\n")
+    assert [x["category"] for x in f] == ["private key"], f
+
+
+@pytest.mark.parametrize("kind", ["PRIVATE KEY", "CERTIFICATE"])
+def test_a_key_without_its_beginning_is_flagged(tmp_path, kind):
+    rows, end = "aB3+" * 16 + "\n" + "aB3+" * 5 + "Q==\n", "-----END %s-----\n" % kind
+    f = _findings(tmp_path, "x.txt", "# tail -n 3 x\n" + rows + end)
+    assert [(x["category"], x["line"]) for x in f] == [(kind.lower(), 4)], f
+    f = _findings(tmp_path, "x.txt", "-----BEGIN %s-----\n" % kind + rows + end + "x\n" + end)
+    assert [(x["category"], x["line"]) for x in f] == [(kind.lower(), 1)], f
+    for body in ("SCRUBBED_PRIVKEY_1\n", "-----BEGIN %s-----\nSCRUBBED_CERT_1\n" % kind, "the end of a key is\n", ""):
+        assert _findings(tmp_path, "x.txt", body + end) == [], body
+
+
+def test_a_certificate_is_flagged(tmp_path):
+    text = "x\n-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n"
+    f = _findings(tmp_path, "x.txt", text % "MIIDdTCCAl2gAwIBAgIUEx")
+    assert [(x["category"], x["line"]) for x in f] == [("certificate", 2)], f
+    assert _findings(tmp_path, "x.txt", text % "SCRUBBED_CERT_1") == []
+    assert _findings(tmp_path, "x.txt", '"-----BEGIN CERTIFICATE-----SCRUBBED_CERT_1-----END CERTIFICATE-----"\nx\n') == []
+    assert _findings(tmp_path, "x.txt", text % "\nSCRUBBED_CERT_1") == []
+
+
+@pytest.mark.parametrize("line", [
+    "grep -c '-----BEGIN CERTIFICATE-----' x.pem", "awk '/-----BEGIN CERTIFICATE-----/{n++} n == 1' x.pem",
+    "sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' x.pem", 'CERT_FOOTER = "-----BEGIN CERTIFICATE-----"',
+    'salt x x509.write_pem "-----BEGIN CERTIFICATE-----MIIGMzCC BBugA..." path=/x',
+])
+def test_a_command_that_names_the_marker_is_no_certificate(tmp_path, line):
+    assert _findings(tmp_path, "x.txt", line + "\nnext line\n") == []
+    f = _findings(tmp_path, "x.txt", '"-----BEGIN PRIVATE KEY-----\\n" .\n"%s"\n' % ("aB3+" * 16))
+    assert [x["category"] for x in f] == ["private key"], f
+
+
+def test_random_bytes_of_a_binary_file_are_no_password(tmp_path):
+    d = tmp_path / "scrubbed"
+    d.mkdir()
+    (d / "x.bin").write_bytes(b"\0\x01\x02 7Pw=\x1b\x07q\xd3\xa3]Cb\0\0_CMDLINE=sshpass -p hunter2x ssh h\0" * 3)
+    f = verify_scrubbed_folder(str(d), {}, check_identity=False, jobs=1)
+    assert [(x["value"], x["count"]) for x in f] == [("_CMDLINE=sshpass -p hunter2x", 3)], f

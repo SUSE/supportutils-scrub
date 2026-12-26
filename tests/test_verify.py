@@ -4,6 +4,7 @@ from supportutils_scrub.verify import (
     _looks_like_version_context,
     _build_safe_ipv4_nets,
     _IP_RE,
+    verify_scrubbed_folder,
 )
 
 
@@ -90,3 +91,26 @@ class TestKerberosRegex:
         from supportutils_scrub.verify import _KERBEROS_RE
         for real in ("admin@EXAMPLE.COM", "krbtgt@AD.EXAMPLE.LOCAL"):
             assert _KERBEROS_RE.search(real) is not None, real
+
+
+@pytest.mark.parametrize("section, real, text", [
+    ("ldap_dn", "sudoers", "# /etc/sudoers\nldap_sudo_search_base = ou=ou_1,dc=dom1,dc=aaa\n"),
+    ("ldap_dn", "accounts", "Description=Accounts Service\nAcOn=Accounts\n"),
+    ("ldap_dn", "opensuse", "issuer=C = DE, O = openSUSE, CN = host-1\nissuer=O=openSUSE\n"),
+    ("password", "00:00:00:00:00:00", "link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00\n"),
+    ("mac", "02:00:00:00:00:01", "UUID=5f1a2b3c-1111-11ee-8333-020000000001\n"),
+    ("host", "", "firmware:       bnx2x/bnx2x-e2-7.13.21.0.fw\n"),
+    ("host", "", "irqbalance  SUSE Linux 16  1.9.4.0.git+f8b8cdd-160000.2.2\n"),
+    ("host", "", "ring kiq_0.2.1.0 uses VM\nip access-list permit 100.80.0.0 0.0.0.255\n"),
+])
+def test_ordinary_text_is_no_leak(tmp_path, section, real, text):
+    (tmp_path / "a.txt").write_text(text)
+    assert verify_scrubbed_folder(str(tmp_path), {section: {real: "x"}}, jobs=1) == []
+
+
+def test_an_ldap_name_and_every_notation_of_a_mac_are_searched_for(tmp_path):
+    (tmp_path / "a.txt").write_text("CN=sudoers,DC=x\nsuffix dc=sudoers\n000ec6aabb01 000e.c6aa.bb01 000ec6fffeaabb01\n")
+    maps = {"ldap_dn": {"sudoers": "ou_1"}, "mac": {"00:0e:c6:aa:bb:01": "00:1A:2B:00:00:00"}}
+    found = verify_scrubbed_folder(str(tmp_path), maps, jobs=1)
+    assert [f["value"] for f in found if f["category"] != "unlisted MAC"] \
+        == ["sudoers", "sudoers", "000ec6aabb01", "000e.c6aa.bb01", "000ec6fffeaabb01"]

@@ -11,8 +11,9 @@ import lzma
 import pytest
 
 from supportutils_scrub.processor import FileProcessor, scrubbed_output_name, append_scrubbed
-from supportutils_scrub.pipeline import scrub_name
+from supportutils_scrub.pipeline import build_chain, scrub_name
 from supportutils_scrub.pcap_rewrite import _dest_paths
+from supportutils_scrub.scrub_config import ScrubConfig
 
 
 class _Logger:
@@ -84,9 +85,9 @@ def test_pcap_names(given, expected):
 
 def test_hostname_obfuscated_in_output_name():
     # hostnames/domains in the input name never survive into the output name
-    hostname_dict = {"myhost": "host001"}
-    domain_dict = {"example.com": "domain_0"}
-    base = scrub_name("myhost.example.com.log", hostname_dict, domain_dict=domain_dict)
+    config = ScrubConfig()
+    chain = build_chain({"hostname": {"myhost": "host001"}, "domain": {"example.com": "domain_0"}}, config)
+    base = scrub_name("myhost.example.com.log", chain, config)
     assert scrubbed_output_name(base) == "host001.domain_0_scrubbed.log"
 
 

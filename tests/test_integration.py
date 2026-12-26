@@ -360,8 +360,8 @@ class TestEmailEdgeCases:
 
     def test_safe_domain_preserved(self):
         fp = _full_processor()
-        result = fp.process_text("see docs@example.com", _FakeLogger(), False)
-        assert "docs@example.com" in result
+        result = fp.process_text("to root@localhost.localdomain", _FakeLogger(), False)
+        assert "root@localhost.localdomain" in result
 
 
 # ────────────────────────────────────────────────────
@@ -523,12 +523,19 @@ class TestFileProcessing:
         content = test_file.read_text()
         assert "INFO: Sensitive information" not in content
 
-    def test_binary_sa_file_removed(self, tmp_path):
-        sa_file = tmp_path / "sa20260404"
+    @pytest.mark.parametrize("name", ["sa20260404", "sa20260404.xz", "sa11", "sa11.xz"])
+    def test_binary_sa_file_removed(self, tmp_path, name):
+        sa_file = tmp_path / name
         sa_file.write_bytes(b'\x00\x01\x02binary data')
         fp = _full_processor()
         fp.process_file(str(sa_file), _FakeLogger(), False)
         assert not sa_file.exists()
+
+    def test_a_text_log_named_like_sa_data_is_scrubbed(self, tmp_path):
+        log = tmp_path / "sa01"
+        log.write_text("client 8.8.8.8\n")
+        assert _full_processor().process_file(str(log), _FakeLogger(), False)
+        assert "client" in log.read_text() and "8.8.8.8" not in log.read_text()
 
     def test_obj_file_removed(self, tmp_path):
         obj_file = tmp_path / "module.obj"
@@ -604,3 +611,29 @@ class TestDatasetDict:
         assert isinstance(json_str, str)
         loaded = json.loads(json_str)
         assert loaded['ip'] == dataset['ip']
+
+
+@pytest.mark.parametrize("portal", ["203.0.113.77", "2001:db8:5678:1::77", "[2001:db8::9]"])
+def test_the_tag_udev_makes_of_an_iscsi_path_follows_the_path(portal):
+    import re
+    fp = _full_processor(domain_dict={"corp.example.com": "aaa.dom1.sub0"})
+    path = "ip-%s:3260-iscsi-iqn.2026-01.com.example.corp:storage-lun-1" % portal
+    lines = fp._scrub_content("E: ID_PATH=%s\nE: ID_PATH_TAG=%s\nE: ID_PATH_TAG=pci-0000_04_00_0\n"
+                              % (path, re.sub("[^0-9A-Za-z-]+", "_", path)), "udev.txt", _FakeLogger()).split("\n")
+    path = lines[0][len("E: ID_PATH="):]
+    assert portal.strip("[]") not in path and "example" not in path and path.endswith(":storage-lun-1")
+    assert lines[1] == "E: ID_PATH_TAG=" + re.sub("[^0-9A-Za-z-]+", "_", path)
+    assert lines[2] == "E: ID_PATH_TAG=pci-0000_04_00_0"
+
+
+def test_a_tag_without_its_path_is_dropped():
+    assert _full_processor()._scrub_content("E: ID_PATH_TAG=ip-203_0_113_77_3260-iscsi-x\n", "udev.txt", _FakeLogger()) \
+        == "E: ID_PATH_TAG=\n"
+
+
+def test_many_tags_in_one_line_take_linear_time():
+    import time
+    text = "ip- " + "ID_PATH_TAG=" * 9000 + "\n"
+    start = time.process_time()
+    assert _full_processor()._scrub_content(text, "udev.txt", _FakeLogger()) == text
+    assert time.process_time() - start < 2

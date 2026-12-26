@@ -11,16 +11,21 @@ import importlib
 import os
 import random
 import re
+import time
+import tracemalloc
+from types import SimpleNamespace
 
 import pytest
 
 from supportutils_scrub import fastsub
 from supportutils_scrub.scrub_config import ScrubConfig
+from supportutils_scrub.scrubber import AFTER_ESCAPE
+from supportutils_scrub.trie_re import build_trie_pattern
 
 _MODULES = ('password_scrubber', 'auth_scrubber', 'cloud_token_scrubber',
             'email_scrubber', 'serial_scrubber', 'ldap_dn_scrubber',
             'sid_scrubber', 'mac_scrubber', 'ip_scrubber', 'ipv6_scrubber',
-            'username_scrubber', 'domain_scrubber', 'hostname_scrubber')
+            'username_scrubber', 'domain_scrubber', 'hostname_scrubber', 'learn', 'unlisted')
 
 _PATTERN = type(re.compile(''))
 
@@ -34,6 +39,8 @@ def _all_patterns():
                    if isinstance(v, type) and v.__module__ == mod.__name__]
         for prefix, space in spaces:
             for key, value in space.items():
+                if isinstance(value, dict):
+                    value = [v for vs in value.values() if isinstance(vs, tuple) for v in vs]
                 items = value if isinstance(value, (list, tuple)) else [value]
                 for i, item in enumerate(items):
                     if isinstance(item, _PATTERN):
@@ -89,7 +96,7 @@ LINES = [
     # hardware labels
     'Serial Number: ABC12345', '   UUID: 4c4c4544-0042-3510-8051-b4c04f4d4e32',
     '\n\n  Asset Tag: XYZ9876', 'Serial\n Number: SPLIT123', 'x Serial Number: NOTATSTART',
-    'Part Number: -', 'uuid: none', 'Serial Number:\n   NEXTLINE77',
+    'Part Number: -', 'uuid: none', 'Serial Number:\n   NEXTLINE77', ' Product Asset Tag     : INV-4711', 'Hardware Serial: XY12345',
     # log lines
     'session opened for user jdoe(uid=1000) by (uid=0)', 'sudo:   jdoe : TTY=pts/0',
     'Accepted publickey for jdoe from 10.0.0.9', 'pam_unix(sshd:auth): check pass; user unknown [jdoe]',
@@ -97,6 +104,7 @@ LINES = [
     'user=jdoe logname=root', 'acct="jdoe" exe="/usr/sbin/sshd"', 'nfs: server filer01 not responding',
 ]
 FILLER = 'Jan 01 12:00:00 node kernel: [  123.456] usb 1-1: nothing of note in this line at all\n'
+NOWHERE = ['\0%d' % n for n in range(fastsub._MANY)]     # so many that a list of the text's words is made
 
 
 def _tag(m):
@@ -142,6 +150,7 @@ def test_gated_substitution_equals_the_plain_one(name):
     for label, text in list(_texts()) + list(_random_texts(60, 1)):
         fastsub.forget()
         assert fastsub.gsub(rx, _tag, text) == rx.sub(_tag, text), (name, label)
+        fastsub._count(fastsub.fold(text), NOWHERE, 0)          # now by the words of the text
         got = [(m.span(), m.groups()) for m in fastsub.giter(rx, text)]
         assert got == [(m.span(), m.groups()) for m in rx.finditer(text)], (name, label)
 
@@ -154,12 +163,15 @@ def test_the_gates_are_in_use_and_not_all_falling_back():
     assert fastsub._route(pw._PASSWORD_RE, sparse, p.first, p.required, p.one_line)[0] == 'at'
     assert fastsub._route(pw._PASSWORD_RE, FILLER * 400, p.first, p.required, p.one_line)[0] == 'none'
     p = fastsub.plan(pw._BLANK_SECRET_RE)
-    assert p.first is None and set(p.required) == {'bindpw', 'rootpw'} and p.one_line
-    assert fastsub._route(pw._BLANK_SECRET_RE, FILLER * 99 + 'rootpw x\n', None,
+    assert p.first is None and 'masterauth' in p.required and p.one_line
+    assert fastsub._route(pw._BLANK_SECRET_RE, FILLER * 99 + 'masterauth x\n', None,
                           p.required, True)[0] == 'spans'
-    assert not fastsub.plan(pw._ATTR_PAIR_RE).one_line       # [^>]*? crosses lines
+    assert not fastsub.plan(pw._ATTR_PAIR_RE).one_line       # [^<>{}] crosses lines
     assert not fastsub.plan(ct._AWS_SECRET_RE).one_line      # \s* crosses lines
     assert 'bearer' in fastsub.plan(ct._BEARER_RE).first
+    # one beginning too many, and such a pattern is tried at every blank of a text
+    for rx in (pw._ARGUMENT_RE, pw._ARGUMENT2_RE, pw._PLACE_RE, pw._ROUTER_RE, pw._SNMP_USER_RE):
+        assert min(map(len, fastsub.plan(rx).first or fastsub.plan(rx).required)) > 2, rx.pattern
 
 
 @pytest.mark.parametrize('pattern,one_line', [
@@ -183,6 +195,7 @@ def test_what_counts_as_staying_on_one_line(pattern, one_line):
     (r'(?:x)?', None, None),             # can match nothing at all
     (r'caf\u00e9', ('caf',), ('caf',)),  # a literal stops at a non-ASCII character
     (r'password|passwd|passphrase', ('pass',), ('pass',)),
+    (r'\w+(?=@corp)', None, ('@corp',)), (r'\w+(?!@corp)', None, None),
 ])
 def test_literals_read_from_a_pattern(pattern, first, required):
     p = fastsub.plan(re.compile(pattern))
@@ -211,12 +224,97 @@ def test_the_lowercase_copy_follows_the_edits():
     assert fastsub.fold(out2) == out2.lower()
 
 
+def test_the_copy_of_a_long_text_outlives_a_part_read_meanwhile():
+    text, part = FILLER * 200, FILLER * 90
+    low = fastsub.fold(text)
+    for _ in range(2):
+        assert fastsub.fold(part) == part.lower() and fastsub.fold(text) is low
+    fastsub.fold(part)
+    out = fastsub._edited(text, [(0, 4, 'NEW ')])
+    assert fastsub._fold_memo[0] is out and fastsub._fold_memo[1] == out.lower()
+    fastsub.fold(part)
+    fastsub.forget()
+    assert fastsub.fold(text) is not low and not fastsub._aside
+
+
+def test_the_words_of_a_text_follow_the_edits():
+    rng = random.Random(9)
+    text = ''.join(rng.choice('abcxyz  \n-\xc9') for _ in range(5000))
+    fastsub._count(fastsub.fold(text), NOWHERE, 0)
+    assert fastsub._edited(text, [(0, 9, text[:9])]) is text
+    for new in ('', 'Q', '7', 'new @name') * 30:            # '' joins the letters around it
+        a, b, c, d = sorted(rng.sample(range(len(text)), 4))
+        text = fastsub._edited(text, [(a, min(b, a + 9), new), (c, min(d, c + 9), new)])
+        assert fastsub._fold_memo[0] is text and fastsub._fold_memo[3]
+        for i in (a, c):
+            for _ in range(50):
+                start = max(i - rng.randrange(80), 0)
+                assert not fastsub.lacks(fastsub.fold(text), text[start:i + rng.randrange(80)])
+
+
+def test_the_edits_of_a_long_text_take_little_memory():
+    text = 'Dec 24 10:00:01 host-1 sshd[12]: Accepted publickey for jdoe from 192.0.2.7 port 22\n' * 20000
+    edits = [(m.start(), m.end(), 'User1') for m in re.finditer('jdoe', text)]
+    fastsub.fold(text)
+    tracemalloc.start()
+    out = fastsub._edited(text, edits)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert out == text.replace('jdoe', 'User1') and fastsub.fold(out) == out.lower()
+    assert peak < 5 * len(text)         # the new text, its lowercase copy, and the buffer they are written to
+
+
+@pytest.mark.parametrize('pattern, jumps', [
+    (r'user=\w+', True), (r'((us)er)=\w+', True), (r'(?i)user=\w+', False), (r'(?i:user)=\w+', False),
+    (r'\buser=\w+', False), (r'(?:user|acct)=\w+', False), (r'(?:user)?=\w+', False)])
+def test_where_re_goes_from_start_to_start_by_itself(pattern, jumps):
+    rx = re.compile(pattern)
+    p = fastsub.plan(rx)
+    assert p.jumps is jumps
+    for hits, how in (1, 'at'), (20, 'all' if jumps else 'at'):
+        text = 'user=ab acct=cd ' * hits + FILLER * 60
+        assert fastsub._route(rx, text, p.first, p.required, p.one_line, p.jumps)[0] == how
+        assert [m.span() for m in fastsub.giter(rx, text)] == [m.span() for m in rx.finditer(text)]
+
+
 def test_start_literals_for_a_word_list():
     assert fastsub.literals(['Web01', 'web012', 'DB']) == ('db', 'web01')
     assert fastsub.literals(['m\u00fcller']) is None and fastsub.literals([]) is None
     many = ['c5%05d' % i for i in range(300)] + ['i0%04d' % i for i in range(200)]
     assert fastsub.literals(many) == ('c500', 'i000', 'i001')
     assert fastsub.literals([chr(97 + i % 26) + chr(97 + i // 26) for i in range(300)]) is None
+    rx, text = re.compile('(?i)(?:web01|db)(?!2)'), FILLER * 99 + 'Web01 dB2 DB\n'
+    for first in ('db', 'web01'), None:
+        assert [m.group() for m in fastsub.giter(rx, text, first)] == ['Web01', 'DB']
+    assert id(rx) not in fastsub._plans         # a list made for one text leaves none behind
+
+
+def takes_linear_time(work, text, limit=2):
+    """True when work(text) ends in time. A busy machine takes longer, but then
+    for half of the text too, where a pattern that backtracks is four times as fast."""
+    def seconds(part):
+        start = time.process_time()
+        work(part)
+        return time.process_time() - start
+    took = seconds(text)
+    return took < limit or took < 3 * seconds(text[:len(text) // 2])
+
+
+@pytest.mark.parametrize('power, linear', [(1, True), (2, False)])
+def test_a_busy_machine_is_no_slow_pattern(monkeypatch, power, linear):
+    clock = [0]
+    def work(text):
+        clock[0] += len(text) ** power
+    monkeypatch.setattr(time, 'process_time', lambda: clock[0])
+    assert takes_linear_time(work, 'a' * 100) is linear
+
+
+def test_thousands_of_words_that_start_differently_are_given_up_soon():
+    rnd = random.Random(8)
+    words = [''.join(rnd.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(9)) for _ in range(6000)]
+    start = time.process_time()
+    assert fastsub.literals(words) is None
+    assert time.process_time() - start < 1
 
 
 # --- whole passes: with the pre-filter and with it switched off -------------
@@ -231,6 +329,15 @@ def _scrubbers():
             ('supportutils_scrub.mac_scrubber', lambda: MACScrubber(cfg, mappings={}))]
 
 
+def _look_everywhere(mod, monkeypatch):
+    if hasattr(mod, '_quad_starts'):
+        monkeypatch.setattr(mod, '_quad_starts', lambda text: range(len(text) + 1))
+    else:
+        monkeypatch.setattr(mod, 'hint_spans', lambda text, hints: None)
+    if hasattr(mod, '_starts'):
+        monkeypatch.setattr(mod, '_starts', lambda text, hint, offsets: range(len(text) + 1))
+
+
 @pytest.mark.parametrize('index', [0, 1, 2], ids=['ip', 'ipv6', 'mac'])
 def test_a_pre_filtered_pass_equals_the_pass_over_the_whole_text(index, monkeypatch):
     modname, make = _scrubbers()[index]
@@ -240,7 +347,7 @@ def test_a_pre_filtered_pass_equals_the_pass_over_the_whole_text(index, monkeypa
     for _label, text in texts:
         s = make()
         hinted.append((s.scrub(text), dict(s.mapping)))
-    monkeypatch.setattr(mod, 'hint_spans', lambda text, hints: None)
+    _look_everywhere(mod, monkeypatch)
     for (label, text), (out, mapping) in zip(texts, hinted):
         s = make()
         assert (s.scrub(text), dict(s.mapping)) == (out, mapping), label
@@ -251,29 +358,38 @@ def test_ip_discovery_equals_discovery_over_the_whole_text(monkeypatch):
     texts = list(_texts()) + list(_random_texts(150, 3))
     make = _scrubbers()[0][1]
     hinted = [make().discover(text) for _label, text in texts]
-    monkeypatch.setattr(ip_scrubber, 'hint_spans', lambda text, hints: None)
+    _look_everywhere(ip_scrubber, monkeypatch)
     for (label, text), got in zip(texts, hinted):
         assert make().discover(text) == got, label
 
 
-def test_usernames_on_the_lowercase_copy_equal_the_case_insensitive_pattern():
-    from supportutils_scrub.username_scrubber import UsernameScrubber
-    names = {'jdoe': 'user1', 'a-bob': 'user2', 'bob': 'user3', 'Bobby': 'user4',
-             'svc.backup': 'user5', 'x1': 'user6', 'web_admin': 'user7'}
-    s = UsernameScrubber(dict(names))
-    assert s._re_low is not None
+@pytest.mark.parametrize('behind, chars', [(fastsub.LETTERS, 'a-z'), (fastsub.ALNUM, 'a-z0-9'), (fastsub.ALNUM | {'-'}, 'a-z0-9-')],
+                         ids=['hosts', 'logins', 'domains'])
+@pytest.mark.parametrize('more', [0, 30, 1])                            # 1: a letter the lowercase copy cannot vouch for
+def test_a_word_list_equals_the_case_insensitive_pattern(behind, chars, more):
+    names = ['jdoe', 'a-bob', 'bob', 'bobby', 'svc.backup', 'x1', 'web_admin'] + ['%s%s' % (c, d) for c in 'cdefgh' for d in '23456'][:more]
+    if more == 1:
+        names[-1] = '\u03c9mega7'
+    words = fastsub.WordList(names, behind)
+    assert (words._low is None) == (more == 1)
+    rx = re.compile('(?:(?<![' + chars + '])|' + AFTER_ESCAPE + ')(?:' + build_trie_pattern(names) + ')(?![a-z0-9])', re.I)
     rnd = random.Random(4)
-    pieces = list(names) + [n.upper() for n in names] + [
+    pieces = names[:7] + [n.upper() for n in names] + [
         'xa-bob', 'a-bobx', 'bobb', '-bob', 'bob-', '_bob_', 'jdoe2', '2jdoe', '.', '-', '_',
-        ' ', '\n', '/', 'x', '1', 'svc', 'backup', '\u00e9', '\udcfe']
+        ' ', '\n', '/', 'x', '1', 'svc', 'backup', '\u00e9', '\udcfe', '\\n', '%2F', '\x1b[32m', '\u0131', '\u017f']
     for i in range(400):
-        text = ''.join(rnd.choice(pieces) for _ in range(rnd.randint(1, 60)))
-        plain = s._re.sub(lambda m: s._lookup[m.group(0).lower()], text)
+        text = ''.join(rnd.choice(pieces) for _ in range(rnd.randint(1, 60))) + FILLER * 40 * (i % 3)
         fastsub.forget()
-        assert s.scrub(text) == plain, repr(text)
-    irregular = 'jdoe \u0131 bob \u017f'
-    assert s.scrub(irregular) == s._re.sub(lambda m: s._lookup[m.group(0).lower()], irregular)
-    assert UsernameScrubber({'m\u00fcller': 'user1'})._re_low is None
+        assert words.sub(lambda word, found: '<%s %s>' % (word, found), text) == rx.sub(
+            lambda m: '<%s %s>' % (fastsub.key(m.group()), m.group()), text), repr(text)
+
+
+def test_of_a_long_list_only_the_words_a_text_holds_are_looked_for():
+    words = fastsub.WordList(['%s%s' % (c, d) for c in 'bcdfghjk' for d in ('ob', 'web', 'db7', '-x1')], fastsub.ALNUM)
+    words._low = SimpleNamespace(match=words._low.match)            # without the search from start to start
+    fastsub.forget()
+    for some, scrubbed in ('', ''), ('xc-x1 Bob, bobx c-x1cob', 'xc-x1 <bob>, bobx c-x1cob'), ('fweb\nfweb-x1', '<fweb>\n<fweb>-x1'):
+        assert words.sub(lambda word, found: '<%s>' % word, FILLER * 40 + some) == FILLER * 40 + scrubbed
 
 
 def test_labelled_serials_equal_the_pattern_over_the_whole_text():
@@ -399,6 +515,51 @@ def test_the_shared_lowercase_copy_is_dropped_after_each_text():
     assert fastsub._fold_memo[:2] == [None, None]
 
 
+@pytest.mark.parametrize('most', [1 << 18, 10])
+def test_the_word_list_of_a_text_denies_nothing_that_is_there(most, monkeypatch):
+    monkeypatch.setattr(fastsub, '_FOLD_BLOCK', 256)
+    monkeypatch.setattr(fastsub, '_MAX_WORDS', most)
+    rng = random.Random(7)
+    text = ''.join(rng.choice('abcxYZ  \n-:=.09\xc9') for _ in range(20000)) + 'q' * 200
+    low = fastsub.fold(text)
+    assert not fastsub.lacks(low, 'password')               # not worth a list yet
+    fastsub._count(low, NOWHERE, 0)
+    for _ in range(3000):
+        i = rng.randrange(len(low) - 80)
+        assert not fastsub.lacks(low, low[i:i + rng.randrange(1, 80)])
+    assert fastsub.lacks(low, 'the password=')
+    fastsub.forget()
+
+
+def test_the_word_list_knows_the_marks_beside_a_word():
+    low = fastsub.fold('a name of host7:/x, "user" = [me]\n' + FILLER * 60)
+    fastsub._count(low, NOWHERE, 0)
+    assert [n for n in ('name', 'name=', 'host7:/', 'host:', '"user"', '"user":', '[me]', '= [me', 'me ', 'a name of', 'name  of') if fastsub.lacks(low, n)] == [
+        'name=', 'host:', '"user":', 'name  of']
+    fastsub.forget()
+
+
+def test_a_list_as_long_as_its_text_is_none():
+    rnd = random.Random(2)
+    for lines, kept in ('x', False), ('', True):            # prose, and the same line again and again
+        text = '\n'.join(''.join(rnd.choice('abcde ') for _ in range(99 if lines or not i else 0)) for i in range(9000))
+        low = fastsub.fold(text)
+        fastsub._count(low, NOWHERE, 0)
+        assert fastsub._fold_memo[3] and (fastsub._fold_memo[4] is not None) == kept
+    fastsub.forget()
+
+
+@pytest.mark.parametrize('keep', [2, 2048])
+def test_the_places_of_a_literal_are_looked_for_once(keep, monkeypatch):
+    monkeypatch.setattr(fastsub, '_KEEP', keep)
+    low = fastsub.fold('aaaa user=1 user=2, user=3 pass=4\n' * 9)
+    for _ in range(2):
+        assert fastsub._count(low, ('user=', 'pass='), 99) == 36 and fastsub._count(low, ('user=',), 26) == -1
+        assert fastsub._positions(low, ('user=', 'pass=')) == [m.start() for m in re.finditer('user=|pass=', low)]
+    assert fastsub._positions(low, ('aa',)) == [m.start() for m in re.finditer('(?=aa)', low)]
+    fastsub.forget()
+
+
 def test_only_four_characters_pass_for_an_ascii_letter_when_case_is_ignored():
     """fastsub.fold rests on this, for the `re` of the Python running it:
     as a literal and inside a class, no other non-ASCII character matches
@@ -440,3 +601,34 @@ def test_a_name_written_with_a_dotless_i_or_a_long_s_is_replaced_not_a_crash():
             fastsub.forget()
             assert domain.scrub(pad + 'at %s.example-bank.com.\n' % word) == pad + 'at dom1.aaa.\n', word
     assert fastsub.key('K\u0130O\u017f\u212a') == 'kiosk'
+
+
+@pytest.mark.parametrize('word, text', [('\u00b5Tec', '\u03bcTec \u00b5TEC \u039cTEC'), ('\u03c6\u03c9\u03c2', '\u03c6\u03c9\u03c3 \u03a6\u03a9\u03a3 \u03c6\u03c9\u03c2')])
+def test_a_letter_with_two_lowercase_forms(word, text):
+    """The micro sign is a Greek m to `re`, and Greek has another s at the end of a word."""
+    from supportutils_scrub.keyword_scrubber import KeywordScrubber
+    from supportutils_scrub.username_scrubber import UsernameScrubber
+    assert KeywordScrubber(cmd_keywords=[word]).scrub(text) == 'keyword_1 keyword_1 keyword_1'
+    assert UsernameScrubber({word: 'user1'}).scrub(text) == 'user1 user1 user1'
+    for ch in map(chr, range(0x80, 0x11000)):
+        if fastsub.key(ch) != ch.lower():
+            assert re.fullmatch(re.escape(fastsub.key(ch)), ch, re.I), ascii(ch)
+
+
+@pytest.mark.parametrize('name', ['y\u0131lmaz-pc1', 'Y\u0130LMAZ-pc1', '\u017fmith-pc1'])
+def test_a_name_that_itself_holds_such_a_letter_is_replaced(name):
+    from supportutils_scrub.hostname_scrubber import HostnameScrubber
+    from supportutils_scrub.keyword_scrubber import KeywordScrubber
+    text = 'on %s, %s and %s' % (name, name.upper(), fastsub.key(name))
+    assert HostnameScrubber({name: 'host-1'}).scrub(text) == 'on host-1, host-1 and host-1'
+    assert KeywordScrubber(cmd_keywords=[name]).scrub(text) == 'on keyword_1, keyword_1 and keyword_1'
+
+
+def test_a_capital_with_two_small_letters_does_not_fail_the_file():
+    """The capital of a sigma at the end of a word is read as the other sigma."""
+    from supportutils_scrub.domain_scrubber import DomainScrubber
+    from supportutils_scrub.username_scrubber import UsernameScrubber
+    name = '\u03bf\u03b4\u03cc\u03c2'
+    assert DomainScrubber({name + '.example.com': 'dom1.aaa', 'example.org': 'dom2.aaa'}).scrub(
+        name.upper() + '.EXAMPLE.COM example.org').endswith(' dom2.aaa')
+    assert UsernameScrubber({name + 'x1': 'user1', 'jdoe': 'user2'}).scrub(name.upper() + 'X1 jdoe').endswith(' user2')

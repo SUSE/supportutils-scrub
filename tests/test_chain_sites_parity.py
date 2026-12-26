@@ -12,7 +12,7 @@ import os
 import re
 
 _SRC = os.path.join(os.path.dirname(__file__), "..", "src", "supportutils_scrub")
-_SITES = ["modes/archive.py", "modes/folder.py", "modes/file.py", "parallel.py"]
+_SITES = ["modes/archive.py", "modes/folder.py", "modes/file.py", "modes/stdin.py", "parallel.py"]
 _CLS = re.compile(r"\b([A-Z][A-Za-z0-9]*Scrubber)\(")
 
 
@@ -28,7 +28,7 @@ def test_every_chain_site_uses_the_shared_builder():
     assert not own, f"chain sites building scrubbers themselves: {own}"
 
 
-_HOSTNAME_SITES = _SITES + ["pipeline.py", "modes/stdin.py"]
+_HOSTNAME_SITES = _SITES + ["pipeline.py"]
 
 
 def _calls(src, name):

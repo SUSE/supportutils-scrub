@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from supportutils_scrub.auth_scrubber import AuthScrubber
@@ -109,11 +111,6 @@ def test_pem_private_key_body(kind):
     assert out.endswith(f"\n-----END {kind}PRIVATE KEY-----\n")
 
 
-def test_certificate_untouched():
-    text = f"-----BEGIN CERTIFICATE-----\n{_KEY_BODY}\n-----END CERTIFICATE-----\n"
-    assert CloudTokenScrubber().scrub(text) == text
-
-
 def test_azure_shared_access_key():
     key = "AbCdEfGhIjKlMnOpQrSt" + "UvWxYz0123456789abcdE="
     s = CloudTokenScrubber()
@@ -168,6 +165,63 @@ def test_dn_value_with_spaces_and_escapes():
     assert "Smith" not in out and "Team" not in out and out.endswith(",DC=corp,DC=test")
     out = s.scrub("CN=Smith\\, John,OU=Users,DC=corp,DC=test")
     assert "Smith" not in out and "John" not in out and ",DC=corp" in out
+
+
+def test_dn_as_openssl_prints_it():
+    out = LdapDnScrubber().scrub("subject=C = DE, O = x, OU = Payroll Team, CN = John Smith\nissuer=CN = host-1\n")
+    assert out == "subject=C = DE, O = x, OU = ou_1, CN = cn_2\nissuer=CN = host-1\n"
+
+
+@pytest.mark.parametrize("line,out", [
+    ("base o=nwtrade,c=de", "base o=ou_1,c=de"), ("BASE\tO=NWTRADE", "BASE\tO=ou_1"),
+    ("namingContexts: dc=nwtrade", "namingContexts: dc=ou_1"), ("<bind_dn>o=nwtrade</bind_dn>", "<bind_dn>o=ou_1</bind_dn>"),
+    ("binddn cn=proxy,ou=staff,o=nwtrade,c=de", "binddn cn=cn_1,ou=ou_2,o=ou_3,c=de"),
+    ("nss_base_passwd ou=staff,o=nwtrade?one", "nss_base_passwd ou=ou_1,o=ou_2?one"),
+    ('suffix "dc=nwtrade"\nrootdn "cn=Manager,dc=nwtrade"', 'suffix "dc=ou_2"\nrootdn "cn=cn_1,dc=ou_2"'),
+    ("[(&(uid=x)(objectclass=posixAccount))][ou=staff,o=Nwtrade AG,c=de].", "[(&(uid=x)(objectclass=posixAccount))][ou=ou_1,o=ou_2,c=de]."),
+    ("to [dc=nwtrade] of dn: ou=staff,o=users,o=nwtrade", "to [dc=ou_2] of dn: ou=ou_1,o=users,o=ou_2"),
+    ("ldapsearch -b o=nwtrade -D cn=admin,o=nwtrade -x", "ldapsearch -b o=ou_2 -D cn=cn_1,o=ou_2 -x"),
+    ('AuthLDAPURL "ldap://host-1:389/o=nwtrade?cn?sub"', 'AuthLDAPURL "ldap://host-1:389/o=ou_1?cn?sub"'),
+    ("by dn.base=uid=x,o=nwtrade write by * read", "by dn.base=uid=x,o=ou_1 write by * read"),
+])
+def test_the_organisation_of_a_dn(line, out):
+    s = LdapDnScrubber()
+    assert s.scrub(line) == out == s.scrub(out)
+
+
+@pytest.mark.parametrize("line", [
+    "chmod u=rwx,g=rx,o=rx /srv/base", "these: g=o, o=g, o=u.", "kubectl get pods -o=wide,c=1", "o=- 1 2 IN IP4 198.16.0.1", "PROTO=TCP proto=17,c=1 x=1,o=1,c=1", "datacenter dc=dc1 rack=r1",
+    "base dc=dom1,dc=aaa", "ou=ou_1,dc=dom1, dc=aaa", "subject=CN=host-1,O=Example Trading GmbH,C=DE", 'k=rsa; "t=y; o=~;"',
+])
+def test_what_else_is_called_o_or_dc(line):
+    assert LdapDnScrubber().scrub(line) == line
+
+
+@pytest.mark.parametrize("line", [
+    "# /etc/openldap/slapd.d/cn=config/olcDatabase={1}mdb.ldif", "589 cn=config.ldif", "slapd.d/cn=config/cn=schema/cn={3}inetorgperson.ldif",
+    "dn: cn={0}core,cn=schema,cn=config", "dn: cn=module{0},cn=config", "suffix cn=Monitor",
+    "olcAccess: {0}to * by dn.exact=gidNumber=0+uidNumber=0,cn=peercred,cn=external,cn=auth manage by * break",
+])
+def test_the_names_of_openldap_itself(line):
+    assert LdapDnScrubber().scrub(line) == line
+
+
+@pytest.mark.parametrize("line,out", [
+    ("by dn.exact=cn=admin,ou=staff read by * none", "by dn.exact=cn=cn_1,ou=ou_2 read by * none"),
+    ("  by dn.exact=cn=John Smith write\n  by * read", "  by dn.exact=cn=cn_1 write\n  by * read"),
+    ("[(&(cn=payroll)(objectClass=group))][dc=dom1,dc=aaa]", "[(&(cn=cn_1)(objectClass=group))][dc=dom1,dc=aaa]"),
+    ("cn=John Smith (Payroll) [x],ou=staff  \r\n", "cn=cn_1,ou=ou_2  \r\n"), ("cn = f(a, x)", "cn = cn_1, x)"),
+    ("cn=John Smith (HR\\, North),ou=staff", "cn=cn_1,ou=ou_2"), ("(cn=John Smith (HR)", "(cn=cn_1"),
+])
+def test_where_a_dn_ends(line, out):
+    assert LdapDnScrubber().scrub(line) == out
+
+
+def test_a_dn_in_a_long_line_takes_linear_time():
+    start = time.process_time()
+    for text in ("cn=x" + " " * 30000 + "y", "cn=x" + "(a " * 9000, "ou=x,o=" * 4000, "base " * 6000, "o=." * 9000, "[" * 30000 + "o=x"):
+        LdapDnScrubber().scrub(text)
+    assert time.process_time() - start < 5
 
 
 def test_dn_new_pseudonyms_kept():

@@ -192,6 +192,21 @@ class TestVendorDomainFollowUps:
         assert "tenant.susecloud.net" not in dmap
         assert "--keywords" in caplog.text
 
+    def test_a_given_domain_with_an_umlaut_is_replaced_as_dns_writes_it_too(self):
+        from supportutils_scrub.pipeline import extract_and_map_domains
+        dmap, _ = extract_and_map_domains([], ["müller.example", "yılmaz.example", "*.example.org", "@example.net"], {})
+        out = DomainScrubber(dmap).scrub("a.MÜLLER.Example xn--mller-kva.example yılmaz.example YILMAZ.EXAMPLE "
+                                         "x.example.org y@example.net")
+        assert "example" not in out.lower(), out
+
+    def test_a_given_domain_that_is_none_is_said(self, caplog):
+        from supportutils_scrub.pipeline import extract_and_map_domains
+        with caplog.at_level("WARNING"):
+            extract_and_map_domains([], ["example.com", "EXAMPLE", "müller.example"], {})
+            assert not caplog.text
+            extract_and_map_domains([], ["https://example.com"], {})
+        assert "https://example.com" in caplog.text and "--keywords" in caplog.text
+
     def test_hosts_line_of_a_vendor_server_teaches_no_hostname(self, tmp_path):
         from supportutils_scrub.hostname_scrubber import HostnameScrubber
         f = tmp_path / "network.txt"
@@ -203,10 +218,20 @@ class TestVendorDomainFollowUps:
             ["dbnode", "dbnode"]
 
     def test_verify_still_checks_a_keyword_under_a_vendor_suffix(self):
-        from supportutils_scrub.verify import _build_terms
+        from supportutils_scrub.verify import _build_matchers
         maps = {"keyword": {"acme-prod.susecloud.net": "keyword_1"},
                 "domain": {"registry.suse.com": "sub_0.dom7.aae"}}
-        _, labels = _build_terms(maps)
+        _, labels = _build_matchers(maps)
         terms = set(labels)
         assert "acme-prod.susecloud.net" in terms
         assert "registry.suse.com" not in terms
+
+
+def test_a_learned_domain_is_found_backwards_in_an_iscsi_or_nvme_name():
+    s = DomainScrubber({'corp.example.com': 'sub_0.dom1.aaa', 'example.com': 'dom1.aaa'})
+    assert s.scrub('InitiatorName=iqn.2026-01.com.example.corp:host-1\n'
+                   'nqn.2014-08.com.example.san.corp:x IQN.2001-04.COM.EXAMPLE:disk1\n'
+                   'iqn.1992-08.com.netapp:sn.1 com.example.app') == (
+        'InitiatorName=iqn.2026-01.aaa.dom1.sub_0:host-1\n'
+        'nqn.2014-08.aaa.dom1.san.corp:x IQN.2001-04.AAA.DOM1:disk1\n'
+        'iqn.1992-08.com.netapp:sn.1 com.example.app')

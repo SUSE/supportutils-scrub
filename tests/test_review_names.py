@@ -7,6 +7,7 @@ from supportutils_scrub.domain_scrubber import DomainScrubber
 from supportutils_scrub.hostname_scrubber import HostnameScrubber
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
 from supportutils_scrub.pipeline import (build_hierarchical_domain_map,
+                                         extract_and_map_domains,
                                          extract_hostnames,
                                          extract_hostnames_from_adopted_paths,
                                          extract_usernames)
@@ -131,3 +132,21 @@ def test_keyword_fake_skips_numbers_a_mapping_already_uses():
                          mappings={'keyword': {'acme': 'keyword_3'}})
     assert k2.mapping['newcorp'] != 'keyword_3'
     assert len(set(k.mapping.values())) == 3
+
+
+def test_a_byte_that_is_not_utf8_does_not_stop_the_learning(tmp_path):
+    f = tmp_path / "network.txt"
+    f.write_bytes(b"#==[ Configuration File ]===#\n# /etc/hosts\n192.0.2.10 filer02 # Lager\xfc\n"
+                  b"#==[ Configuration File ]===#\n# /etc/HOSTNAME\noldsrv7.corp.example.com\n"
+                  b"#==[ Command ]===#\n# /bin/hostname\nweb01\n")
+    assert HostnameScrubber.extract_hostnames_from_hosts(str(f)) == ["filer02"]
+    assert HostnameScrubber.extract_hostnames_from_hostname_section(str(f)) == ["oldsrv7", "web01"]
+    assert "corp.example.com" in extract_and_map_domains([str(f)], [], {})[0]
+
+
+def test_an_address_or_a_service_is_not_a_logged_host():
+    text = "".join(f"2026-12-21T10:00:0{i}+01:00 {h} x[7]: y\n" for i in range(3)
+                   for h in ("192.0.2.7", "2001:db8::1", "fe80::1", "mail", "postgres", "zabbix", "db01"))
+    assert HostnameScrubber.extract_hostnames_from_text(text) == ["db01"]
+    assert HostnameScrubber.extract_hostnames_from_text(
+        "nfs: server dc01 not responding\nnfs: server fe80::1 not responding\n") == ["dc01"]

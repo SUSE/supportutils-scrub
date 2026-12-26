@@ -152,6 +152,15 @@ def _scrub(text, fp=None, name="proc.txt"):
     return fp._scrub_content(text, name, _Logger()), fp
 
 
+LINK_LOCAL = "fe80000000000000505400fffe123456"
+
+
+def _link_local_fake(fp):
+    fake = ipaddress.IPv6Address(_fake(fp, "fe80::5054:ff:fe12:3456"))
+    assert fake in ipaddress.IPv6Network("fe80::/64")
+    return fake.packed.hex()
+
+
 def _fake(fp, addr):
     m = fp["ip"].mapping if "." in addr else fp["ipv6"].mapping
     return m[addr]
@@ -163,10 +172,11 @@ def _expected(text, tokens, fp, little=True):
     return text
 
 
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
 @pytest.mark.parametrize("table", sorted(TABLES))
-def test_each_table_gets_the_fake_in_its_own_form(table):
+def test_each_table_gets_the_fake_in_its_own_form(table, end):
     rows, tokens = TABLES[table]
-    text = _section(table, rows)
+    text = _section(table, rows).replace("\n", end)
     out, fp = _scrub(text)
     want = _expected(text, tokens, fp)
     assert want != text
@@ -351,8 +361,8 @@ def test_s390x_capture_through_the_archive_tree_scrub(tmp_path, monkeypatch):
     monkeypatch.setattr(parallel, "ProcessPoolExecutor", _Inline)
     cfg = ScrubConfig(dataset_dir=str(tmp_path / "ds"))
     args = _folder_args(d, tmp_path, 2)
-    mappings, _stats = archive.process_one_folder(str(d), {}, args, cfg, None,
-                                                  _Logger(), False)
+    mappings, _stats = archive._scrub_trees([str(d)], {}, args, cfg, None,
+                                            _Logger(), False, [])
     body = (tmp_path / "capture_scrubbed" / "proc.txt").read_text()
     assert "CB00710A" not in body
     assert _enc(mappings["ip"]["203.0.113.10"], "v4", little=False) in body
@@ -372,8 +382,9 @@ def test_private_left_by_default_and_scrubbed_on_request():
             + _section("if_inet6", "fe80000000000000505400fffe123456 02 40 20 80     eth0\n"
                                    "00000000000000000000000000000001 01 80 10 80       lo")
             + _section("igmp6", "2    eth0            ff020000000000000000000000000001     1 0000000C 0"))
-    out, _fp = _scrub(text)
-    assert out == text                     # 10.20.30.40, link-local, zeros, loopback, multicast
+    out, fp = _scrub(text)
+    # 10.20.30.40, zeros, loopback, multicast stay; the link-local address holds the MAC
+    assert out == text.replace(LINK_LOCAL, _link_local_fake(fp)) != text
     cfg = ScrubConfig(obfuscate_private_ip=True)
     out, fp = _scrub(text, _chain(cfg))
     assert "281E140A" not in out and "001E140A" not in out
@@ -573,13 +584,14 @@ MORE = {
 }
 
 
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
 @pytest.mark.parametrize("stripped", [False, True])
 @pytest.mark.parametrize("table", sorted(MORE))
-def test_each_other_table_gets_the_fake_in_its_own_form(table, stripped):
+def test_each_other_table_gets_the_fake_in_its_own_form(table, stripped, end):
     rows, tokens = MORE[table]
     if stripped:                                   # a collector that drops line-end blanks
         rows = "\n".join(line.rstrip() for line in rows.split("\n"))
-    text = _section(table, rows)
+    text = _section(table, rows).replace("\n", end)
     out, fp = _scrub(text)
     want = _expected(text, tokens, fp)
     assert want != text
@@ -627,8 +639,8 @@ def test_other_tables_keep_groups_masks_marks_and_private_hosts():
                                             "fe80000000000000505400fffe123456", 1, 0))
             + _section("ip_mr_vif", VIF % (0, "eth0", 1, 1, 1, 1, 0, 0x2A1E140A, 0))
             + _section("ip_mr_cache", MFC % (0x0100FCE9, 0x2A1E140A, 0) + MFC_RES % (1, 1, 0)))
-    out, _fp = _scrub(text)
-    assert out == text                              # 10.20.30.x, link-local, groups, zeros
+    out, fp = _scrub(text)
+    assert out == text.replace(LINK_LOCAL, _link_local_fake(fp)) != text    # 10.20.30.x, groups, zeros
     out, _fp = _scrub(text, _chain(ScrubConfig(obfuscate_private_ip=True)))
     for gone in ("0A141E28:0050", "0A141E29:0050", "0A141E2A D431", "0x0a141e2a",
                  "fe80000000000000505400fffe123456", "00000 2A1E140A", "0100FCE9 2A1E140A"):

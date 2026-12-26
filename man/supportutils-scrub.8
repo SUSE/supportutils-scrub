@@ -36,14 +36,14 @@ Processes two or more archives in a single run. Mappings are automatically chain
 
 .TP
 .B Folder mode
-Processes any directory. A copy is created at \fI{dir}_scrubbed/\fR and files are scrubbed in-place inside that copy. No repacking is performed. If the directory looks like a supportconfig collection (contains \fIbasic\-environment.txt\fR), the full pre-scan is performed automatically (domains, hostnames, usernames, serials).
+Processes any directory. A copy is created at \fI{dir}_scrubbed/\fR and files are scrubbed in-place inside that copy. No repacking is performed. Domains, hostnames and usernames are learned from all files before the first one is scrubbed, as in the other modes.
 .RS
-When \fB\-\-quiet\fR is used, standard output prints exactly one line: the absolute path of the scrubbed output directory. The directory name follows the convention \fI{scrubbed_input_name}_scrubbed\fR, where hostnames in the folder name are replaced with their obfuscated values. The obfuscation summary and warnings are printed to standard error. This interface is intended for programmatic callers such as \fBsupportconfig\fR(8).
+When \fB\-\-quiet\fR is used, standard output prints exactly one line for each input directory: the path of its scrubbed copy, absolute when the input path was. The directory name follows the convention \fI{scrubbed_input_name}_scrubbed\fR, where hostnames in the folder name are replaced with their obfuscated values. The obfuscation summary and warnings are printed to standard error. This interface is intended for programmatic callers such as \fBsupportconfig\fR(8).
 .RE
 
 .TP
 .B Single file mode
-Processes a plain text file (not a tarball). The scrubbed output is written to \fI{file}_scrubbed\fR.
+Processes a plain text file (not a tarball). The scrubbed output is written to \fI{file}_scrubbed\fR. A binary file is refused. A log that goes on growing is taken up to the line it had when its names were learned; one that was replaced by a new file meanwhile is refused, and so is a compressed file that is still being written.
 
 .TP
 .B Stdin/pipe mode
@@ -53,37 +53,41 @@ Reads from standard input and writes the scrubbed text to standard output. Heade
 .B PCAP mode
 Rewrites packet capture files using the same subnet-aware mappings from supportconfig obfuscation, ensuring consistency between log files and network traces.
 
-All obfuscations are performed consistently, ensuring that sensitive information such as IP addresses, domain names, usernames, hostnames, IPv6 addresses, and MAC addresses are replaced uniformly. The obfuscation mappings are saved in \fI/var/tmp/obfuscation_mappings_*.json\fR and can be reused to maintain consistency across separate runs.
+All obfuscations are performed consistently, ensuring that sensitive information such as IP addresses, domain names, usernames, hostnames, IPv6 addresses, and MAC addresses are replaced uniformly. The obfuscation mappings are saved in \fI/var/tmp/obfuscation_*_mappings.json\fR and can be reused to maintain consistency across separate runs.
 
 .SH FEATURES
 .IP \(bu 2
 \fBMultiple input modes:\fR Archives, folders, plain files, stdin/pipe, multi-archive.
 .IP \(bu 2
-\fBSubnet-Aware IP Mapping:\fR Maps whole IPv4 subnets to fake subnets while preserving host offsets (e.g., gateway .1 remains .1 in the mapped subnet).
+\fBSubnet-Aware IP Mapping:\fR Maps whole IPv4 subnets to fake subnets while preserving host offsets (e.g., gateway .1 remains .1 in the mapped subnet). An address that only the name of a file or folder shows is replaced as well, unless it looks like a version (tool\-1.2.3.4.log: a first number of 1 to 9 or 11 to 19 behind a word other than log, syslog or messages).
 .IP \(bu 2
 \fBKernel network tables:\fR The /proc/net tables a supportconfig keeps in \fIproc.txt\fR (tcp, udp, udplite, raw, icmp, route, their IPv6 counterparts tcp6, udp6, udplite6, raw6, icmp6, ipv6_route, if_inet6, igmp6, anycast6, the IPVS tables ip_vs, ip_vs_conn and ip_vs_conn_sync, the multicast filters mcfilter and mcfilter6, and the multicast routing tables ip_mr_vif and ip_mr_cache) write addresses as hex digits. Each one gets the decision and the fake its dotted or colon form gets, written back in the same width, case and byte order; ports, counters, multicast group columns, the route Mask column and the IPVS persistence netmask are left as they are. The IPVS tables and mcfilter are in network order on every machine. For the others the byte order is the capture's: big\-endian when the uname line of \fIbasic\-environment.txt\fR says s390x, little\-endian for x86_64, aarch64 and ppc64le; without that line the rows decide (127.0.0.1 or ::1 as a socket address, a route mask), and little\-endian when nothing does.
 .IP \(bu 2
 \fBchrony reference ID:\fR The \fIReference ID\fR of \fBchronyc tracking\fR in \fIntp.txt\fR is the source's IPv4 address as hex digits (CB00710A for 203.0.113.10) and gets the fake of its dotted form. A reference clock's ID (its name in ASCII) and an IPv6 source's hash are left.
 .IP \(bu 2
-\fBAutomatic entity detection:\fR In pipe/file/stdin modes the tool pre-scans the text to auto-detect usernames (PAM log patterns, logname= fields), hostnames (NFS server lines, RFC\~5424 syslog), and domains (FQDN extraction with TLD validation).
+\fBAutomatic entity detection:\fR In all modes the tool pre-scans the text to auto-detect usernames (PAM log patterns, logname= fields), hostnames (/etc/hosts, known_hosts, DNS zones, a shell prompt or console login, the nodes of a cluster, the machine that wrote a log line, and the other machines that logs, settings and listings name), and domains (FQDN extraction with TLD validation, and the places that name one: resolv.conf, Kerberos realms, LDAP, Samba, NTP and repository servers, DNS zones). Another machine is learned when its name has a digit, a dash or a domain (web07, erp\-db): a learned name is replaced in every file, and one that is an ordinary word (jupiter) would take that word with it. \fB\-\-verify\fR reports those, unless they stand in a sentence only (cannot reach jupiter), and \fB\-\-hostname\fR replaces them. A machine called like a service or a package (nfs\-server, salt\-master) that only a log or a setting names is neither replaced nor reported: give it to \fB\-\-hostname\fR too. NFS netgroups (@build) are not recognised. The names of files, folders and archives are read too: a machine that only such a name shows is replaced when it is written in full (web17.corp.example.com.log), a short one (web18.log) is not. \fB\-\-verify\fR reports it when it looks like a machine of the run (web17). The name of a home folder is replaced (/home/jdoe, /Users/jdoe, C:\eUsers\ejdoe). Logins of two letters or of less than six digits are not learned, since they stand everywhere in a log: give them with \fB\-\-username\fR. With a login its owner goes too: the full name, room and phone in its passwd row, the name in an AutoYaST profile. So do the company, the contact and the phone number given to \fBsupportconfig \-O \-N \-P\fR; one of a single word (Target) is only reported by \fB\-\-verify\fR. A name that someone only tried to log in with ("Invalid user x") is not learned, and becomes \fIuser0\fR where it stands. The account of a package or a product (postgres, spacewalk, robot) is neither replaced nor reported: give it to \fB\-\-username\fR if it tells something.
 .IP \(bu 2
-\fBEmail address obfuscation:\fR Detects and replaces email addresses consistently. Systemd template units (e.g., user@1000.service) and vendor/upstream addresses are preserved.
+\fBRecorded sessions and excerpts:\fR The codes for colours, cursor and window title in a recorded terminal session cut names in two and are dropped from the output. Lines behind the file name that \fBgrep\fR writes, the number of \fBcat \-n\fR, the sign of \fBdiff\fR or the > of a quoted mail are read like the lines themselves.
 .IP \(bu 2
-\fBPassword value obfuscation:\fR Replaces password values in configuration lines (e.g., password=secret) while preserving the key prefix. Values already redacted by supportconfig are skipped.
+\fBEmail address obfuscation:\fR Detects and replaces email addresses consistently. Systemd template units (e.g., user@1000.service) and the addresses of SUSE (suse.com, suse.de, opensuse.org) are preserved, as are the authors of the modules that belong to the kernel in the output of \fBmodinfo\fR, unless the run replaces their domain. An address or a domain that a setting writes as a regular expression (jane\e.roe@corp\e.example\e.com) is replaced too, and so is jane.roe wherever it stands alone. A name of one word (doesmith@corp.example.com) may be an ordinary word: \fB\-\-verify\fR reports where one of the system's own domain is left.
 .IP \(bu 2
-\fBSAP System ID obfuscation:\fR SAP SIDs found in paths (/usr/sap/<SID>, /sapmnt/<SID>), cluster resource names (rsc_SAP_<SID>), SAPSYSTEMNAME variables, and <sid>adm usernames are replaced consistently.
+\fBPassword value obfuscation:\fR Replaces password values in configuration lines (e.g., password=secret, DB_PASS: secret) while preserving the key prefix, the ones given to a command (mysql \-uroot \-psecret, curl \-u user:secret, echo secret | passwd \-\-stdin bob), also where an audit record, a container listing or a log has the command as a list of its words, and the first password that a database or service prints to its log. A value on the line after its key is found too, of a block of several lines only the first. A file that holds nothing but secrets is recognised by its rows: .pgpass (port 5432 or *), ipsec.secrets, sasl_passwd (with [host]:port), chrony.keys and ntp.keys (rows with the type of the key, 1 SHA1 ...). Others (chap\-secrets) are not: supportconfig does not collect them, remove them from another archive. Values already redacted by supportconfig are skipped, and so is what is no secret itself: the name of a stored one (existingSecret: erp\-db), a variable ($DB_PASSWORD, self.password), a word such as none or on, and a lower\-case word in brackets ([hidden]).
 .IP \(bu 2
-\fBCompressed logs kept readable:\fR Rotated logs compressed on their own (\fI.gz\fR, \fI.xz\fR, \fI.bz2\fR) are decompressed, scrubbed, and written back in the same format; the rewritten stream is read back and validated before it replaces the original, so a name never ends up describing a format its content does not have. A file that carries a compression extension its content does not match is scrubbed as the plain text it is and the misleading extension is dropped. A compressed file with a non\-text payload is left untouched, and a stream that ends early is rewritten from the part that could be salvaged. Every such case is reported on stderr.
+\fBNot recognised:\fR names that were given to something other than a machine, an account or a domain (shares, containers, printers, cluster resources, databases, volumes, groups, scripts) and free text (descriptions, comments, a login banner). When one of them says who or what is behind it, give it to \fB\-\-keywords\fR or \fB\-\-keyword\-file\fR.
+.IP \(bu 2
+\fBSAP System ID obfuscation:\fR SAP SIDs found in paths (/usr/sap/<SID>, /sapmnt/<SID>), cluster resource names (rsc_SAP_<SID>), SAPSYSTEMNAME variables, and <sid>adm usernames are replaced consistently. An account like qx4adm is replaced also where nothing else names the SID.
+.IP \(bu 2
+\fBCompressed logs kept readable:\fR Rotated logs compressed on their own (\fI.gz\fR, \fI.xz\fR, \fI.bz2\fR) are decompressed, scrubbed, and written back in the same format; the rewritten stream is read back and validated before it replaces the original, so a name never ends up describing a format its content does not have. A file that carries a compression extension its content does not match is scrubbed as the plain text it is and the misleading extension is dropped. A compressed file with a non\-text payload is removed like any binary file, and a stream that ends early is rewritten from the part that could be salvaged. Every such case is reported on stderr.
 .IP \(bu 2
 \fBParallel processing:\fR \fB\-\-jobs\fR scrubs and verifies with multiple worker processes; large files are chunked across workers.
 .IP \(bu 2
-\fBJournals and login records removed:\fR systemd journal files and \fIutmp\fR, \fIwtmp\fR, \fIbtmp\fR and \fIlastlog\fR (also rotated and compressed) are binary and hold account names, host names and addresses the scrub cannot rewrite; like binary \fIsa\fR data they are removed from the output.
+\fBBinary files removed:\fR systemd journal files and \fIutmp\fR, \fIwtmp\fR, \fIbtmp\fR and \fIlastlog\fR (also rotated and compressed) are binary and hold account names, host names and addresses the scrub cannot rewrite; like binary \fIsa\fR data they are removed from the output. So is every other file of an archive or folder that is not text (captures, databases, images, zip and rpm files, UTF\-16 text, memory dumps); each one is named on the terminal. A dump (\fIvmcore\fR, \fIcore.<pid>\fR) holds whatever was in memory, passwords and customer data included, and cannot be scrubbed: if support needs one, send it on its own. A log with a few zero bytes, or with a hole of them because it was truncated while a program was writing to it, is text and is scrubbed. A file that supportconfig added in base64 (\fBuuencode \-m\fR) is decoded and scrubbed when it is text, and removed when it is not.
 .IP \(bu 2
 \fBConsistent multi-archive obfuscation:\fR Shared mappings across all archives in one run. Every folder and archive is unpacked and its names learned before any is scrubbed, so a host or user one input names is replaced in all of them; supportconfigs are read first, then crm_report and hb_report bundles, then other trees. Their files are scrubbed in one pool, the biggest first, and verified in one pool. Loose files follow, then captures. All of them are unpacked before the first is scrubbed, so the working space (RAM with \fB\-\-secure\-tmp\fR) is the sum of the unpacked inputs.
 .IP \(bu 2
 \fBtcprewrite Integration:\fR Exports mappings compatible with tcprewrite for pcap file obfuscation.
 .IP \(bu 2
-\fBSafe by Default:\fR Original files are never modified; obfuscated versions are created separately.
+\fBSafe by Default:\fR Original files are never modified; obfuscated versions are created separately. The one exception is an input whose name already ends in \fI_scrubbed\fR, a folder, an archive or a file: it is scrubbed in place, and the run says so. What cannot be scrubbed (a binary file, a damaged archive) is then removed from that folder, and a file that root scrubs belongs to root afterwards.
 
 .SH OPTIONS
 .SS General Options
@@ -95,19 +99,19 @@ Specify the path to the configuration file. Defaults to \fI/etc/supportutils-scr
 Enable verbose output with more detailed logging information. Also prints performance diagnostics to standard error: each pipeline phase (extract, pre-scan, scrub, repack/move, verify) is reported live as it completes, the slowest files of the scrub phase are listed, and a final phase table shows per-phase seconds, percentage share, and peak memory. Useful for troubleshooting long-running scrubs.
 .TP
 \fB\-\-jobs\fR \fIN\fR, \fB\-j\fR \fIN\fR
-Scrub and verify with \fIN\fR worker processes; \fIauto\fR uses all CPUs. Default is 1 (serial). Large files are split into line-aligned chunks so a single big file does not pin one core. Parallel mode allocates fake values with deterministic hashes, so the fake values differ from a serial run but remain consistent within and across the archives of the run.
+Scrub and verify with \fIN\fR worker processes; \fIauto\fR uses all CPUs. Without it one process scrubs, and up to four search the files for names and verify the result, which changes nothing in the output; 1 does everything in one process. Large files are split into line-aligned chunks so a single big file does not pin one core. Parallel mode allocates fake values with deterministic hashes, so the fake values differ from a serial run but remain consistent within and across the archives of the run. Two fake values that end in the same twelve characters stand for the same value, and the mapping file lists one of them.
 .TP
 \fB\-\-profile\fR
 Measure and print where scrub time is spent: per-scrubber totals, throughput, and the slowest files. Forces serial mode (implies \fB\-\-jobs\fR 1). For a cheaper per-phase overview that works with parallel mode, use \fB\-\-verbose\fR.
 .TP
 \fB\-\-mappings\fR \fIFILE\fR
-Load an existing obfuscation mapping file before processing. Accepts both plain \fI*.json\fR and encrypted \fI*.json.enc\fR files — prompts for the passphrase automatically when the file is encrypted. Ensures that any previously assigned fake values are reused for consistency.
+Load an existing obfuscation mapping file before processing. Accepts both plain \fI*.json\fR and encrypted \fI*.json.enc\fR files — prompts for the passphrase automatically when the file is encrypted, and encrypts the mapping of the new run too. Ensures that any previously assigned fake values are reused for consistency.
 .TP
 \fB\-\-preload\fR
-Learn names (hostnames, domains, users, serials, SIDs) from every input, write the mapping file, and scrub nothing. With \fB\-\-mappings\fR \fIFILE\fR the mapping is written to FILE (updated in place if it exists). Run it over all captures of a case first, then scrub each capture with \fB\-\-mappings\fR, so every scrub starts with the complete name set. Inputs are only read; archives are extracted to a temporary directory that is removed afterwards.
+Learn names (hostnames, domains, users, serials, SIDs) and networks from every input, write the mapping file, and scrub nothing. With \fB\-\-mappings\fR \fIFILE\fR the mapping is written to FILE (updated in place if it exists). Run it over all captures of a case first, then scrub each capture with \fB\-\-mappings\fR, so every scrub starts with the complete name set. A mail address, MAC address, password or token that only a later scrub meets gets the same pseudonym in every capture. New names and networks are numbered in each scrub: host\-7 of one capture may be another machine in the next. Inputs are only read; archives are extracted to a temporary directory that is removed afterwards.
 .TP
 \fB\-\-secure\-tmp\fR
-Extract archives to \fI/dev/shm\fR (tmpfs) to prevent sensitive data from touching persistent storage during processing. Falls back to \fI/var/tmp\fR with a warning if \fI/dev/shm\fR is not available. Guaranteed cleanup via try/finally even if the process is interrupted. Can also be enabled with \fIsecure_tmp = yes\fR in the configuration file.
+Extract archives to \fI/dev/shm\fR (tmpfs) to prevent sensitive data from touching persistent storage during processing. Falls back to \fI/var/tmp\fR with a warning if \fI/dev/shm\fR is not available. Without it they are extracted next to the archive, or in \fB\-\-output\-dir\fR: use an output folder that only you can read. The extracted data is removed at the end, also when the run is interrupted (SIGINT, SIGQUIT), terminated (SIGTERM) or loses its terminal (SIGHUP); only after SIGKILL it stays. Can also be enabled with \fIsecure_tmp = yes\fR in the configuration file.
 .TP
 \fB\-\-encrypt\-mappings\fR
 Encrypt the obfuscation mapping file with a user-supplied passphrase using AES-128 (Fernet). The encrypted file is saved with a \fI.enc\fR extension. Requires the Python \fBcryptography\fR package (\fBpip install cryptography\fR). Can also be enabled with \fIencrypt_mappings = yes\fR in the configuration file. Mutually exclusive with \fB\-\-no\-mappings\fR.
@@ -121,16 +125,16 @@ Decrypt and print the contents of an encrypted mapping file (\fI*.json.enc\fR) t
 .SS Obfuscation Options
 .TP
 \fB\-\-verify\fR
-After scrubbing, perform a multi-layer verification scan of the output. Checks include: (1) mapping-based — known real values from the obfuscation mapping, an address also as the hex a /proc/net table writes it in either byte order; (2) IP allowlist — every IPv4 must be in a known-safe range (fake pools, loopback, multicast); (3) MAC allowlist — every MAC must use the fake OUI prefix; (4) pattern scan — detects email addresses, private keys, certificates, API tokens, JWT tokens, passwords, LDAP DNs, and Kerberos principals independent of the mapping; (5) identity check (folder mode) — extracts hostname, IPs, MACs, DNS servers, serials, and UUIDs from the original supportconfig and verifies none survive in the scrubbed output. Prints the findings per category and the first 20 of them, and implies \fB\-\-report\fR: the report next to the mapping file lists every finding (with \fB\-\-no\-mappings\fR or an encrypted mapping no report is written unless \fB\-\-report\fR or \fB\-\-report\-file\fR asks for one: it holds the values it found in plain text). What a switch of \fBsupportutils-scrub.conf\fR(5) leaves in is not reported. Exits with code 3 if sensitive data remains; exits 0 if clean.
+After scrubbing, perform a multi-layer verification scan of the output. Checks include: (1) mapping-based — known real values from the obfuscation mapping, an address also as the hex a /proc/net table writes it in either byte order; (2) IP allowlist — every IPv4 must be in a known-safe range (fake pools, loopback, multicast); (3) MAC allowlist — every MAC must use the fake OUI prefix; (4) pattern scan — detects email addresses, private keys, certificates, API tokens, JWT tokens, passwords, LDAP DNs, and Kerberos principals independent of the mapping; (5) identity check (folder mode) — extracts hostname, IPs, MACs, DNS servers, serials, and UUIDs from the original supportconfig and verifies none survive in the scrubbed output; (6) names and passwords the run did not know: a host, account, domain or company name, a contact or a location that stands where only such a name can stand, in front of a mail address that was replaced or beside an address, reported once per file with the number of times it was seen, and as \fIunlisted password\fR a word of small and capital letters and digits on a line that speaks of a password or behind \fB\-p\fR. Prints the findings per category and the first 20 values, and implies \fB\-\-report\fR: the report next to the mapping file lists every finding (with \fB\-\-no\-mappings\fR or an encrypted mapping no report is written unless \fB\-\-report\fR or \fB\-\-report\-file\fR asks for one: it holds the values it found in plain text). What a switch of \fBsupportutils-scrub.conf\fR(5) leaves in is not reported. Exits with code 3 if sensitive data remains, with 2 if only names or passwords of (6) are left, which may be ordinary words and need a look, and with 0 if clean. A name of (6) that is confidential is given to a new scrub of the original with \fB\-\-hostname\fR, \fB\-\-domain\fR, \fB\-\-username\fR or \fB\-\-keywords\fR.
 .TP
 \fB\-\-verify\-output\fR \fIPATH\fR
-Scrub nothing: check an already scrubbed folder or archive, written by this tool or by another one, against \fB\-\-mappings\fR (the mapping a run of this tool saved for the same original). An original folder given as input adds the system identity check. Binary files are searched for the same values, and an archive is read member by member. Prints one row per category and exits 3 when anything was found.
+Scrub nothing: check an already scrubbed folder or archive, written by this tool or by another one, against \fB\-\-mappings\fR (the mapping a run of this tool saved for the same original). An original folder given as input adds the system identity check. Binary files are searched for the same values, and an archive is read member by member. Prints one row per category and exits as \fB\-\-verify\fR does.
 .TP
 \fB\-\-verify\-mapping\-only\fR
 With \fB\-\-verify\-output\fR: look only for the real values the mapping holds. The address allowlists and the pattern checks expect this tool's own pseudonyms and would report those of another tool.
 .TP
 \fB\-\-report\fR
-Write a JSON report alongside the mapping file. Includes the coverage report (which files contained each data category) and, when \fB\-\-verify\fR is used, the full list of verification findings. Useful for compliance evidence and auditing.
+Write a JSON report alongside the mapping file. Includes the coverage report (for each file of the output, which kinds of data were replaced in it) and, when \fB\-\-verify\fR is used, the full list of verification findings. Useful for compliance evidence and auditing.
 .TP
 \fB\-\-report\-file\fR \fIFILE\fR
 As \fB\-\-report\fR, but write the report to FILE instead of the auto-generated path. Implies \fB\-\-report\fR.
@@ -141,33 +145,33 @@ Note: prior versions accepted \fB\-\-report\fR \fIFILE\fR as a single argument. 
 Suppress the startup banner and per-file listing. In folder mode, standard output prints only the scrubbed output path (one line); the obfuscation summary, warnings, and version info are printed to standard error. This allows callers to capture the output path via command substitution while still displaying progress on the terminal. Useful when called from scripts or \fBsupportconfig\fR(8).
 .TP
 \fB\-\-stream\fR
-Enable streaming stdin mode. Instead of buffering all input before processing, the tool reads the first 500 lines to build entity maps (IP subnets, hostnames, usernames, domains), then scrubs and flushes each subsequent line immediately to stdout.
+Enable streaming stdin mode. Instead of reading all input first, the tool reads the first 500 lines, or those of the first 3 seconds, to learn the names in them (networks, hostnames, usernames, domains), then scrubs and flushes the lines to stdout as they come and goes on learning. The lines of a private key are held back until the key is complete, for one second at most after its last line.
 .sp
 Use this flag when piping a live log source that does not produce EOF, such as \fBjournalctl \-f\fR or \fBtail \-f\fR. Without \fB\-\-stream\fR, the tool waits for EOF before producing any output, which blocks indefinitely on a live pipe.
 .sp
 .B Limitation:
-Entities that first appear after the 500-line bootstrap window may not be detected and scrubbed. Use \fB\-\-hostname\fR, \fB\-\-domain\fR, or \fB\-\-username\fR to declare known entities explicitly when using streaming mode.
+After that window a name is replaced from the line on that shows it for certain, such as a login. Lines written before may hold it in a form that does not. Use \fB\-\-hostname\fR, \fB\-\-domain\fR, or \fB\-\-username\fR to declare known names, or give a mapping with \fB\-\-mappings\fR.
 .TP
 \fB\-\-unpacked\fR
 Leave the scrubbed output fully unpacked. Archives are not repacked into a \fI_scrubbed.txz\fR; the \fI_scrubbed/\fR folder is the output. Compressed files (\fI.gz\fR, \fI.xz\fR, \fI.bz2\fR) inside the tree, and compressed single-file inputs, are written back plain with the compression extension dropped (e.g. \fImessages.log.xz\fR becomes \fImessages_scrubbed.log\fR). Nested tar archives are always unpacked, and dated text sar (\fIsar20250101.xz\fR) is always written back plain as \fIsar20250101\fR, with or without this flag. Useful for reviewing the scrubbed result before sharing.
 .TP
 \fB\-\-output\-dir\fR \fIDIR\fR
-Write the scrubbed archive to DIR instead of alongside the input file.
+Write the scrubbed archives, files and captures to DIR instead of next to the input. The output of a folder always goes next to the folder.
 .TP
 \fB\-\-domain\fR \fIDOMAINS\fR
-Comma, semicolon, or space-separated list of additional domain names to obfuscate.
+Comma, semicolon, or space-separated list of additional domain names to obfuscate. A name with letters outside ASCII is replaced in its xn\-\- form too. What is no domain name is reported and not replaced; give it to \fB\-\-keywords\fR.
 .TP
 \fB\-\-username\fR \fIUSERNAMES\fR
-Comma, semicolon, or space-separated list of additional usernames to obfuscate.
+Comma, semicolon, or space-separated list of additional usernames to obfuscate. An everyday word (admin, test) is reported and not replaced; give it to \fB\-\-keywords\fR.
 .TP
 \fB\-\-hostname\fR \fIHOSTNAMES\fR
-Comma, semicolon, or space-separated list of additional hostnames to obfuscate.
+Comma, semicolon, or space-separated list of additional hostnames to obfuscate. A name that is never replaced (localhost, or one of \fBhostname_preserve\fR) is reported.
 .TP
 \fB\-\-keywords\fR \fIKEYWORDS\fR
 Comma, semicolon, or space-separated list of keywords to obfuscate. Keywords are replaced in both standalone and substring matches.
 .TP
 \fB\-\-keyword\-file\fR \fIFILE\fR
-File containing keywords to obfuscate, one per line.
+File containing keywords to obfuscate, one per line. A # followed by a blank starts a comment; #Falke and Summer#2026 are keywords. A file that is missing or cannot be read ends the run with exit code 1.
 
 .SS PCAP Options
 .TP
@@ -231,7 +235,7 @@ Tail the system journal in real time. Each line is scrubbed and flushed immediat
 \fBjournalctl \-f \-u pacemaker | supportutils-scrub \-\-stream \-\-hostname node1,node2 \-\-domain corp.example.com\fR
 Live stream of the pacemaker journal with known hostnames and domain declared explicitly so they are scrubbed from the first line.
 .TP
-\fBjournalctl \-f | supportutils-scrub \-\-stream \-\-mappings /var/tmp/obfuscation_mappings.json | ai\-agent \-\-listen\-stdin\fR
+\fBjournalctl \-f | supportutils-scrub \-\-stream \-\-mappings /var/tmp/obfuscation_20260309_142201_mappings.json | ai\-agent \-\-listen\-stdin\fR
 Feed a live scrubbed log stream to a local AI agent. Sensitive data is removed before the agent ever sees any input.
 
 .SS Encrypted mapping file
@@ -239,21 +243,21 @@ Feed a live scrubbed log stream to a local AI agent. Sensitive data is removed b
 \fBsupportutils-scrub\fR /var/log/scc_node1.txz \-\-encrypt\-mappings
 Scrubs the archive and saves an AES-encrypted mapping file (\fI*.json.enc\fR). Prompts for a passphrase at startup.
 .TP
-\fBsupportutils-scrub\fR /var/log/scc_node2.txz \-\-mappings /var/tmp/obfuscation_mappings_20260309_142201.json.enc
+\fBsupportutils-scrub\fR /var/log/scc_node2.txz \-\-mappings /var/tmp/obfuscation_20260309_142201_mappings.json.enc
 Reuses an encrypted mapping file from a prior run to scrub a second archive consistently. Prompts for the passphrase to decrypt the mapping file before processing.
 .TP
-\fBsupportutils-scrub\fR /var/tmp/obfuscation_mappings_20260309_142201.json.enc
+\fBsupportutils-scrub\fR /var/tmp/obfuscation_20260309_142201_mappings.json.enc
 Decrypts and prints the mapping file to stdout. The \fI.json.enc\fR extension is detected automatically.
 .TP
-\fBsupportutils-scrub\fR \-\-decrypt\-mappings /var/tmp/obfuscation_mappings_20260309_142201.json.enc
+\fBsupportutils-scrub\fR \-\-decrypt\-mappings /var/tmp/obfuscation_20260309_142201_mappings.json.enc
 Equivalent explicit form using the \fB\-\-decrypt\-mappings\fR flag.
 
 .SS PCAP Obfuscation
 .TP
 \fBsupportutils-scrub\fR scc_myhost_250815_1259.txz network.cap
-Scrubs the supportconfig, then rewrites the capture with the mapping this run built, as \fInetwork_scrubbed.cap\fR next to it (or in \fB\-\-output\-dir\fR, or \fB\-\-pcap\-out\-dir\fR when given). Captures (pcap or pcapng, recognised by content) may be given in any order among the inputs. A capture that cannot be rewritten (tcprewrite missing, no IPv4 subnet to map) gets no output and the run exits with 2.
+Scrubs the supportconfig, then rewrites the capture with the mapping this run built, as \fInetwork_scrubbed.cap\fR next to it (or in \fB\-\-output\-dir\fR, or \fB\-\-pcap\-out\-dir\fR when given). Captures (pcap or pcapng, recognised by content) may be given in any order among the inputs. A capture that cannot be rewritten (tcprewrite missing, no IPv4 subnet to map) gets no output and the run exits with 2, or with 1 when it was the only input.
 .TP
-\fBsupportutils-scrub\fR \-\-rewrite\-pcap \-\-mappings /var/tmp/obfuscation_mappings_20260223_120000.json \-\-pcap\-in trace.pcap
+\fBsupportutils-scrub\fR \-\-rewrite\-pcap \-\-mappings /var/tmp/obfuscation_20260223_120000_mappings.json \-\-pcap\-in trace.pcap
 Rewrites a single pcap file using existing mappings from a supportconfig obfuscation.
 .TP
 \fBsupportutils-scrub\fR \-\-rewrite\-pcap \-\-mappings mappings.json \-\-pcap\-in trace1.pcap trace2.pcap \-\-pcap\-out\-dir /var/log/
@@ -276,7 +280,7 @@ tcprewrite tool must be installed (package: tcpreplay)
 .IP \(bu 2
 PCAPs should be captured on specific interfaces (e.g., \-i eth0), not \-i any
 .IP \(bu 2
-Only IPv4 addresses are rewritten (IPv6 support pending)
+Only the IPv4 addresses of the packets are rewritten (IPv6 support pending). What the packets carry stays as it was sent: the names in DNS answers, logins, web pages. \fB\-\-verify\fR searches the rewritten captures for the real values of the mapping, so with unencrypted traffic it nearly always ends with 3. Look at such a capture before you send it.
 
 .SS Troubleshooting PCAP Rewriting
 .TP
@@ -300,21 +304,21 @@ Default configuration file. See
 .BR supportutils-scrub.conf (5)
 for details.
 .RE
-.I /var/tmp/obfuscation_mappings_*.json
+.I /var/tmp/obfuscation_*_mappings.json
 .RS
 JSON files containing obfuscation mappings. These files map real data to obfuscated data and must be kept secure. The subnet section is used for tcprewrite operations.
 .RE
-.I /var/tmp/obfuscation_mappings_*.json.enc
+.I /var/tmp/obfuscation_*_mappings.json.enc
 .RS
 AES-encrypted mapping files produced by \fB\-\-encrypt\-mappings\fR. Can be decrypted by passing the file directly to \fBsupportutils-scrub\fR or using \fB\-\-decrypt\-mappings\fR.
 .RE
-.I /var/tmp/obfuscation_audit_*.json
+.I /var/tmp/obfuscation_*_audit.json
 .RS
-Audit log written after every run. Records operator identity, hostname, UTC timestamp, input/output file paths with SHA-256 checksums, CLI arguments used, and the mapping file path. Mode 0600. Provides chain of custody for compliance purposes.
+Audit log written after every run. Records operator identity, hostname, UTC timestamp, input/output file paths with SHA-256 checksums, CLI arguments used, and the mapping file path. Mode 0600. Provides chain of custody for compliance purposes. It holds real names: keep it with the mapping file.
 .RE
-.I /var/tmp/obfuscation_report_*.json
+.I /var/tmp/obfuscation_*_report.json
 .RS
-Coverage report written by \fB\-\-report\fR. Lists which files in the archive contained each obfuscated data category.
+Coverage report written by \fB\-\-report\fR. Lists for each file of the output which kinds of data were replaced in it, and every finding of \fB\-\-verify\fR. Mode 0600. It holds real names: keep it with the mapping file.
 .RE
 
 .SH EXIT STATUS
@@ -324,17 +328,20 @@ These exit codes form the stable integration contract. Callers must only test fo
 Success. All files scrubbed without error.
 .TP
 .B 1
-Fatal error. Input not found, permission denied, or unrecoverable failure. Output must not be trusted.
+Fatal error. Unknown option, input not found, a damaged archive (its checksum is wrong or its end is missing), permission denied, disk full, a configuration or keyword file that cannot be read, another run on the same folder, an interrupt, or another unrecoverable failure. Output must not be trusted. With \fB\-\-quiet\fR such a run ends with 3 instead: \fBsupportconfig \-j\fR, which calls the tool that way, packs the original data on 1 and nothing on 3.
 .TP
 .B 2
-Completed with warnings. Some files were skipped or non-critical errors occurred. Treat the same as 0 — output is valid.
+Completed with warnings. Some files could not be copied, unpacked or scrubbed and are not in the output, or a capture given with other inputs could not be rewritten, or a report could not be written or \fB\-\-verify\fR not run (standard input), or \fB\-\-verify\fR found nothing but names or passwords the run did not know. Treat the same as 0 — output is valid.
 .TP
 .B 3
-Verify failed. \fB\-\-verify\fR detected remaining sensitive data in the scrubbed output. Scrubbing is complete but residual data was found.
+Verify failed. \fB\-\-verify\fR detected remaining sensitive data in the scrubbed output. Scrubbing is complete but residual data was found. With \fB\-\-quiet\fR also every fatal error.
+.TP
+.B 130
+\fB\-\-stream\fR was ended with Ctrl\-C, the usual end of a live pipe. What was written is scrubbed.
 
 .SH SECURITY CONSIDERATIONS
 .IP \(bu 2
-\fBNEVER\fR share the mapping file with SUSE Support or any third party. It contains the translation between obfuscated and real data.
+\fBNEVER\fR share the mapping file with SUSE Support or any third party. It contains the translation between obfuscated and real data. The audit log and the report hold real names too: keep them with it.
 .IP \(bu 2
 The obfuscation process is the customer's responsibility. Always review the obfuscated output before sharing.
 .IP \(bu 2
@@ -346,9 +353,9 @@ Use \fB\-\-secure\-tmp\fR on systems where disk forensics are a concern. Extract
 .IP \(bu 2
 Use \fB\-\-no\-mappings\fR when a one-shot obfuscation is sufficient and the mapping file must not exist on disk.
 .IP \(bu 2
-An audit log is written automatically to \fI/var/tmp/obfuscation_audit_*.json\fR after every run. It records operator, hostname, UTC timestamp, SHA-256 checksums of input and output files, and CLI arguments. Never delete this file before sharing the scrubbed archive — it is your chain of custody.
+An audit log is written automatically to \fI/var/tmp/obfuscation_*_audit.json\fR after every run. It records operator, hostname, UTC timestamp, SHA-256 checksums of input and output files, and CLI arguments. It is your chain of custody: keep it, but do not send it.
 .IP \(bu 2
-All sensitive files (\fI*.json\fR, \fI*.json.enc\fR, \fI*_audit_*.json\fR) are written with mode \fB0600\fR.
+All sensitive files (\fI*.json\fR, \fI*.json.enc\fR, \fI*_audit.json\fR) are written with mode \fB0600\fR.
 
 .SH INTEGRATION WITH SUPPORTCONFIG(8)
 This section describes the stable interface for tools and scripts that call \fBsupportutils-scrub\fR programmatically. \fBsupportconfig\fR(8) may invoke \fBsupportutils-scrub\fR after collecting its dataset when a scrub option is passed; the contract below is the one \fBsupportconfig\fR relies on and is considered stable across minor versions.
@@ -371,7 +378,7 @@ supportconfig -j
 Common values for \fBSUPPORTUTILS_SCRUB_OPTS\fR:
 .TP
 \fB\-\-verify\fR
-Re-scan the scrubbed output for residual sensitive data after scrubbing. Exit code 3 if leaks are found.
+Re-scan the scrubbed output for residual sensitive data after scrubbing. Exit code 3 if leaks are found, 2 if only names or passwords the run did not know are.
 .TP
 \fB\-\-encrypt-mappings\fR
 Encrypt the mapping file with a passphrase so the real-to-fake translation cannot be read without it.
@@ -388,9 +395,9 @@ If \fBsupportconfig \-j\fR is not available, call \fBsupportutils-scrub\fR direc
 supportutils-scrub --quiet /var/log/scc_hostname_250814_1549
 .fi
 .sp
-With \fB\-\-quiet\fR the only thing written to stdout is the absolute path of the scrubbed output directory.
+With \fB\-\-quiet\fR the only thing written to stdout is the path of the scrubbed output directory, absolute when the given path was.
 Hostnames in the directory name are replaced, so \fIscc_hostname_250814_1549\fR becomes
-\fIscc_hostname_1_250814_1549_scrubbed\fR. Exit codes: 0 or 2 = success, 1 = failure, 3 = verify found leaks.
+\fIscc_host\-1_250814_1549_scrubbed\fR. Exit codes: 0 or 2 = success, 3 = failure, or verify found leaks (1 = failure without \fB\-\-quiet\fR).
 
 .SS Output path convention
 The scrubbed directory is always named \fI{input_name}_scrubbed\fR alongside the input.
@@ -400,13 +407,13 @@ The \fI_scrubbed\fR suffix is stable across versions.
 .SS Exit codes for callers
 .TP
 .B 0 or 2
-Success. Use the path returned on stdout.
+Success. Use the path returned on stdout. No path means that nothing was scrubbed (\fB\-\-help\fR, for example): treat it as a failure.
 .TP
 .B 3
-\fB\-\-verify\fR found residual data. Output exists but may be incomplete; warn the operator.
+The run failed, and standard error says why, or \fB\-\-verify\fR found residual data. Do not use the output, and do not pass on the original in its place.
 .TP
 .B 1
-Fatal error. Do not use the output.
+The same failure when the call had no \fB\-\-quiet\fR.
 
 .SH DISCLAIMER
 supportutils-scrub is a best-effort obfuscation tool. It does not guarantee

@@ -16,9 +16,14 @@ passed to the tool:
 - **Files:** marker goes immediately before the file extension; a compression
   extension (`.gz`, `.xz`, `.bz2`) stays outermost.
 - **Folders and archives:** marker is appended to the base name.
-- Hostnames and domains appearing in any output name are obfuscated.
+- A hostname, domain, username, keyword or address in any output name is
+  obfuscated like the text is. The names supportconfig itself gives
+  (`ldap.txt`, `sar/`) and the file extensions always stay.
 - A name already carrying the marker is never marked again (idempotent);
-  re-running overwrites the previous output.
+  re-running overwrites the previous output. Where the names were obfuscated,
+  that output may be another input's: replacing it is reported.
+- Two inputs of one run never share an output name: the second one is
+  numbered in front of the marker (`host001_1_scrubbed.log`).
 - Extension matching is case-insensitive; original casing is preserved.
 
 ## Supportconfig archives (`.txz`, `.tar.xz`, `.tgz`, `.tar.gz`, `.tbz`, `.tbz2`, `.tar.bz2`)
@@ -43,8 +48,9 @@ marker. Exceptions:
 | Scenario | Result |
 |---|---|
 | name/dir contains a hostname (`myhost_boot.log`, `logs/myhost/`) | renamed with the fake hostname |
+| name/dir contains a username, keyword or address (`podman-jdoe.txt`) | renamed with its replacement (`podman-user1.txt`) |
 | `sar20250101.xz` / `.gz` / `.bz2` (dated text sar) | `sar20250101`: written plain, compression extension dropped (the archive compresses it); kept compressed when a plain `sar20250101` already exists |
-| `sa20250101[.xz]` (binary) | deleted from output |
+| `sa20250101[.xz]` and any other file that is not text | deleted from output |
 | nested archive (incl. plain `.tar`) | replaced by a folder named after it (ext stripped, `_1`, `_2` on collision), contents scrubbed, tar removed, stays unpacked |
 
 ## Loose folder
@@ -102,4 +108,5 @@ Output goes to stdout; no file is created.
 
 ## Tool artifacts (separate namespace, never `_scrubbed`)
 
-`obfuscation[_<fakehost>]_<timestamp>_{mappings,audit,report}.json`
+`obfuscation[_<fakehost>]_<timestamp>_{mappings,audit,report}.json`; a second run
+in the same second adds its process number behind the timestamp.
