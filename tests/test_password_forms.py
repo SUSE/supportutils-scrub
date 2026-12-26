@@ -434,9 +434,17 @@ def test_the_keys_of_snmp_users():
     ("podman run --no-hosts img --secret %s", "geheim"),
     ("smbpasswd -a bob '%s'", "&geheim"), ("smbpasswd -a bob %s 2>&1", "geheim"), ("bindpw %s", ">geheim"),
     ("password=%s", r"ab\ncd9"), ('"password": "%s"', r"ab\ncd"),
+    ("password=%s", "(abc12X"), ("wifi-sec.psk %s", "(abc12X"), ("cib.psk %s", "geheim"), ("/etc/x.conf: psk %s", "(abc12X"),
+    ("password = %s", "0x1234567890"), ("password: %s", "0x12345678"), ("psk=%s", "0x12345678"), ("lib_token= %s", "0x" + "1a2b3c4d5e" * 2),
+    ("psk=%s", "0x" + "1a2b3c4d5e" * 4), ("x --token %s", "123456"), ("token = %s", "0x1a2bgeheim"), ("password=%s", "0x%xgeheim"), ("password=%s", "%d,geheim"), ("password=%s", "%geheim"),
+    ("password = %s", "geheim 0x%x"), ("mount -o x,credentials=%s", "geheim"), ("https://example.com/?x=0&amp;password=%s", "geheim"), ("a;credentials=%s", "geheim"),
+    ("x password=%s %%d tries", "Sommerwind:"), ("x password=%s 0x%%x", "Sommerwind:"), ('psk = "%s"', "%d Geheim99xQ zz"), ("password: %s", "%i Geheim88"),
+    ("psk = %s", "%d geheim"), ("psk = %s", "0x%x Geheim99xQ"), ('psk = "%s"', "0x%x id=%d Geheim99xQ"), ("password=%s", "%pGeheim"), ("password=%s", "%p4geheim"),
+    ("password=%s", "%c%geheim"), ("password=%s", "(%xgeheim"),
+    ("isql -v -L300 MYDSN sa %s", "geheim"), ("isql -L300 -v MYDSN sa %s", "geheim"), ("isql -b -L MYDSN sa %s", "geheim"),
 ])
 def test_passwords_that_look_like_something_else(line, pw):
-    assert _scrub(line % pw).replace("scrubbed_pass_1", "%s").replace("%s;", "%s") == line
+    assert _scrub(line % pw).replace("scrubbed_pass_1", "%s").replace("%s;", "%s") == line.replace("%%", "%")
 
 
 @pytest.mark.parametrize("line,out", [
@@ -516,6 +524,9 @@ def test_a_line_with_two_secrets(line, out):
     (r'"x.conf": "auth_token = %s\r\nport = 5432\r\n"', r'"x.conf": "auth_token = scrubbed_pass_1\r\nport = 5432\r\n"'),
     (r'"x.conf": "password: |\n  %s\nport: 5432\n"', '"x.conf": "password: scrubbed_pass_1"'),
     ('["sh", "-c", "DB_PASSWORD=%s\\nls -l"]', '["sh", "-c", "DB_PASSWORD=scrubbed_pass_1\\nls -l"]'),
+    ("Banner User:x CMD:isql -Ujdoe -P%s -w999 Area:Service Request (Build, Upgrade, CSR, no switch) x",
+     "Banner User:x CMD:isql -Ujdoe -Pscrubbed_pass_1 -w999 Area:Service Request (Build, Upgrade, CSR, no switch) x"),
+    ("isql -Ujdoe -P%s -w999 Area:Service Request (Build", "isql -Ujdoe -Pscrubbed_pass_1 -w999 Area:Service Request (Build"),
 ])
 def test_the_rest_of_the_line_stays(line, out):
     out = out.replace("%%", "%")
@@ -740,9 +751,33 @@ def test_keys_in_a_notation_of_their_own(text):
     'Failed to get token: {"error": "invalid_client"} (401)', r'x="secret={\"id\": 5}"', "server=h;password={0}", 'f"token={token}"', '<ADD_USER PASSWORD="{1}">',
     "- {name: certs, secret: {secretName: web-tls}}", 'openssl x -passout "pass:$PW" -passin pass:${PW}',
     "nss_base_passwd\tou=ou_1,DC=dom1,DC=aaa?one", "rfc/reject_expired_passwd = 0", "log_passwd = 1", "validate_password = ON", "secure_password=off",
+    # a temporary file whose random name ends in a key word
+    "info: Reading cluster configuration file /var/lib/pacemaker/cib/cib.AbCpSk (digest: /var/lib/pacemaker/cib/cib.GhIjKl)",
+    # formats, and the addresses they print behind token
+    r'drivers/x.c:12 [mod]f =_ "x password = 0x%04x\012"', r'"  lib_token= 0x%x class id=%hd"', r'"Address of the context token:  0x%x \n"', "psk = addr: 0x%04x",
+    "password = addr: 0x%04x", 'password="0x%lx"', "x password=0x%x, flags=0x%x", r'"token = %d\n"', "password = %08x", "token: %p", "token 0x%x:0x%x",
+    "lib_token= 0x1a2b3c4d5e class id=1", "Creating, token = 0x12345678", "\tChange Token: 0x12345678", "token=0xffff8881a2b3c4d5, x", "(token: 0x12345678)",
+    r'drivers/x.c:13 [mod]f =_ "x token = %pK\012"', r'"x token = %pI4:%d\n"', "token = %px", "token = %pM", "token = %pISpc", "token = %*ph", "token = %5.2f",
+    "token = %c%c", "token = 0x%x%s", "token = %d%s", "token = [0x%x]", "token = (%x)", "token = 0x%x!", "password = %.*s", "token = %d, id=%d",
+    "x psk = addr: 0x%04x", "lib_token= 0x%x class id=%hd", "psk = 0x%x (%s)",
+    "x --token 0x12345678", "token 0x12345678", "<token>0x12345678</token>", '<x name="token" value="0x12345678"/>', '["x", "--token", "0x12345678"]',
+    # a credentials file in a URL that is part of another text
+    '<message type="error">[x|https://updates.example.com/repoindex.xml?cookies=0&amp;credentials=Basesystem_Module_15_SP6_x86_64&quot;: x</message>',
+    "&quot;https://updates.example.com/r?cookies=0&amp;amp;credentials=SUSE_x86_64&quot;", "https://updates.example.com/r?cookies=0&amp;credentials=SUSE_x86_64",
+    "https://updates.example.com/r%3Fcookies%3D0%26credentials=SUSE_x86_64", r'"https://updates.example.com/r?cookies=0\u0026credentials=SUSE_x86_64"',
+    "x CMD:ps -P 12 Area:x", "x:isql -w999 (Build, Upgrade)", "recommand:isql -P x",
 ])
 def test_lines_that_stay(line):
     assert _scrub(line) == line
+
+
+@pytest.mark.parametrize("line, value", [
+    ("Creating, token = %s", "0x12345678"), ("x --token %s", "0x12345678"), ("lib_token= %s id=1", "0x1a2b3c4d5e class"), ('["x", "--token", "%s"]', "0x12345678"),
+])
+def test_an_address_that_an_older_mapping_holds(line, value):
+    s = PasswordScrubber(mappings={"password": {value: "scrubbed_pass_7"}})
+    assert s.scrub(line % value) == line % "scrubbed_pass_7"
+    assert s.scrub("token = 0x87654321") == "token = 0x87654321"
 
 
 @pytest.mark.parametrize("text", [
@@ -801,7 +836,7 @@ def test_one_long_line_takes_linear_time():
                  "password:\n  ", "- value: a\n  name: password\n", "- [ mysql, -p, ", "passwd <<A\n", "a\\ ", "api key: ",
                  "/H/a/W/a", ";password={", "password]=x&", "password=$(echo a|", "set password for ", "connect a/", 'output "password" {', "assword for ",
                  "--[sqlplus -s ", "app --password " + "," * 150_000, "\\\n -p", "docker run -a" + "\\" * 12 + "b --secret x ", "echo a|", "echo 'a:|' | chpasswd ", "mysqladmin a ", 'value=--a-"password":DHHC-1:00:', '"password=$6$a*) 0xauthorization=["',
-                 "a0=", "\n" + " " * 199_980 + "masterauth ", "\necho" + " -echo" * 5000 + "|passwd" + "\n" * 160_000, "${a/"):
+                 "a0=", "\n" + " " * 199_980 + "masterauth ", "\necho" + " -echo" * 5000 + "|passwd" + "\n" * 160_000, "${a/", "0x%x a ", "%d a=%d ", "%d:"):
         assert takes_linear_time(secret_spans, "password=" + unit * (n // len(unit))), unit
     for unit in ("secret ", "user a password b "):
         assert takes_linear_time(secret_spans, unit * (500_000 // len(unit)), 4), unit

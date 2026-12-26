@@ -31,7 +31,7 @@ from supportutils_scrub.learn import apart, name_parts
 from supportutils_scrub.mac_scrubber import GROUP_OF_HOST, MACScrubber, joined_forms, macs_in, no_card
 from supportutils_scrub.password_scrubber import (
     _OPEN_QUOTE_RE, _POINTER_RE, _SMALL_RE, _is_placeholder, _not_a_secret, closes, is_error_text, is_kept, is_message, is_pam_rule,
-    is_reference, secret_spans,
+    is_no_token, is_reference, names_file, secret_spans,
 )
 from supportutils_scrub.scrubber import AFTER_ESCAPE, AT_SIGNS, dash_forms, in_pseudonym, is_pseudonym
 from supportutils_scrub.serial_scrubber import stands_out
@@ -235,8 +235,8 @@ _SECRET_PATTERNS = [
     (re.compile(r'eyJ[A-Za-z0-9_-]{10,}(?P<u>(?:\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]+)?)'), 'JWT token'),
     (re.compile(rf'(?i)(?<![\w.-])["\']?(?P<name>{_SECRET_NAME})["\']?\s*(?P<sep>::(?=[ \t])|:=|:(?!:)|=(?!~[ \t/"\']))\s*(?:(?<=credential=)[\w.-]+:\s*)?{_SECRET_VALUE}'),
      'password value'),
-    (re.compile(rf'(?i)<{_SECRET_NAME}>(?P<u>[^<\n]+)</'), 'password value'),
-    (re.compile(rf'(?i)name\s*=\s*(["\']){_SECRET_NAME}\1[^>]{{0,1000}}?value\s*=\s*(["\'])(?P<u>[^"\'<>]*)\2'),
+    (re.compile(rf'(?i)<(?P<tag>{_SECRET_NAME})>(?P<u>[^<\n]+)</'), 'password value'),
+    (re.compile(rf'(?i)name\s*=\s*(["\'])(?P<tag>{_SECRET_NAME})\1[^>]{{0,1000}}?value\s*=\s*(["\'])(?P<u>[^"\'<>]*)\3'),
      'password value'),
     # "if you set a bindpw you should", "The rootpw directive"
     (re.compile(r'(?i)(?<![\w.-])(?:bindpw|rootpw)\s+[:=]?(?P<u>(?!\W?(?-i:[a-z]+)\W?(?:\s|$))\S+)'), 'password value'),
@@ -353,11 +353,9 @@ def _find_secrets(line):
                     continue
             if name == 'passwd' and line[m.start() - 1:m.start()] == '/':
                 continue                           # grep -n bob /etc/passwd
-            # corosync "token: 3000" is a timeout; zypper's ?credentials=NAME
-            # names a credentials file
-            if name.endswith('token') and val and val.strip('"\'').isdigit():
+            if (name or (m.groupdict().get('tag') or '').lower()).endswith('token') and val and is_no_token(val.strip('"\'')):
                 continue
-            if name == 'credentials' and m.start() and line[m.start() - 1] in '?&':
+            if name.endswith('credentials') and names_file(line, m.end('name') - len('credentials')):
                 continue
             if _not_a_secret_name(name, m, val):
                 continue

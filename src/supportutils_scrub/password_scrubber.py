@@ -200,7 +200,7 @@ _COMMANDS = (
 #: What may stand in front of the letter in one word: curl -sku, ldapsearch -xw
 _FLAGS = {':': 'fgiklnsvSLNZ#', 'w': 'xLZvn'}
 _COMMAND_RE = re.compile(
-    r'(?i)(?<![^\s/"\'(\[=`,])(?:' + '|'.join('(%s)' % c[0] for c in _COMMANDS) + r')(?=[\s"\'])')
+    r'(?i)(?:(?<![^\s/"\'(\[=`,])|(?<=\bcmd:)|(?<=\bcommand:))(?:' + '|'.join('(%s)' % c[0] for c in _COMMANDS) + r')(?=[\s"\'])')
 
 _COMMAND_HINTS = ('sql', 'mariadb', 'sshpass', 'fence_', 'login', 'ipmi', 'connect', 'cloudguest', '-cli', 'snmp',
                   'ldap', 'curl', 'client', 'winexe', 'wmic', 'net ', 'net"', 'brbackup', 'brarchive', 'brre', 'brspace', 'brtools',
@@ -243,9 +243,10 @@ _ARGUMENT_RE = re.compile(
     r'|setcookie|secret-set-value[ \t]+(?:--secret[ \t]+)?[\w-]{1,99}(?:[ \t]+--base64)?'
     r'|aws[ \t][^\n|;]{0,99}?configure[ \t]+set[ \t]+\S{0,99}(?:secret_access_key|session_token))' + _NEXT_WORD)
 #: The same: more than 20 beginnings in one pattern are not searched for (fastsub.py)
+#: (isql -v DSN USER x of unixODBC: the one of Sybase has other capital options than -L, and no words behind them.)
 _ARGUMENT2_RE = re.compile(
     r'(?i)\b(?:cibsecret(?:[ \t]+-\S+)*[ \t]+set(?:[ \t]+-\S+)*(?:[ \t]+[^\s-]\S{0,99}){2}|ansible-vault[ \t]+encrypt_string|vault[ \t]+operator[ \t]+unseal'
-    r'|net[ \t]+(?:(?:rpc|ads)[ \t]+password|(?:rpc[ \t]+)?user[ \t]+add)[ \t]+[^\s-]\S{0,99}|isql(?:[ \t]+-\w+)+(?:[ \t]+[^\s-]\S{0,99}){2}'
+    r'|net[ \t]+(?:(?:rpc|ads)[ \t]+password|(?:rpc[ \t]+)?user[ \t]+add)[ \t]+[^\s-]\S{0,99}|isql(?:[ \t]+-(?-i:[a-z\dL])\w*)+(?:[ \t]+[^\s-]\S{0,99}){2}'
     r'|(?:redis|valkey)-cli[ \t](?:[^\n|;]{0,99}?[ \t])?(?:config[ \t]+set[ \t]+(?:requirepass|masterauth)|auth(?:[ \t]+[^\s-]\S{0,99}(?=[ \t]+[^\s;|&<>-]))?)'
     r'|wpa_cli[ \t][^\n|;]{0,99}?(?:set_network[ \t]+\d+[ \t]+(?:psk|password)|password[ \t]+\d+))' + _NEXT_WORD)
 #: What reads a password from its input: these commands, and any other by its option
@@ -425,6 +426,21 @@ _NO_VALUE_RE = re.compile(
     r'|\{(?:\d|\$?\w*(?:password|passwd|secret|token))\}|\(\d+(?: bit.*)?|Array|[\w\\]+ Object'
     r'|([%@]?)(?:[A-Z]{1,20}_){0,5}(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|PARAMETER|(?:SECRET_?|API_?)KEY)(?:\1|\])'
     r'|(?:XXX-)?REDACTED(?:-XXX)?|DATA\+OMITTED|\\f[BIPR]')
+#: 0x%04x, [%d:%d], %pK, %pI4 of the kernel
+_FORMAT = (
+    r'[(\[{]*(?:(?:0[xX])?%[-+#0-9.*]*(?:hh?|ll?|[jzt])?(?:[diouxXcsefg]|p(?:[iI][46S][a-z]{0,4}|OF[a-zA-Z]?|[SsBb][bR]|M[FR]|mR|[ku]s|a[dp]'
+    r'|[uU][bBlL]|bl|G[fgpv]|t[RT][a-z]{0,3}|[dD]\d|[A-Za-z])?)[,:/.-]?)+[.,;:!)\]}]*')
+_NEXT_FORMAT = r'(?:[\w.-]{1,40}[=:][ \t]*)?' + _FORMAT
+_ADDR = r'\w{0,20}(?i:addr|address|ptr|pointer):[ \t]+'
+#: What a program prints there, not what it printed: "0x%x class id=%d". Words behind a
+#: format may be the rest of a password, but none begins with 0x%x.
+_FORMAT_RE = re.compile(
+    r'(?:' + _ADDR + r')?(?:(?=[(\[{]*0[xX]%)' + _FORMAT + r'(?:[ \t]+(?:' + _NEXT_FORMAT + r'|[a-z]+[.,;:]?))*'
+    r'|' + _FORMAT + r'(?:[ \t]+' + _NEXT_FORMAT + r')*)(?:\\(?:[nrt]|0\d\d)?|["\'\s])*\Z')
+#: psk = addr: 0x%x, where the value may end with the label
+_LABELLED_RE = re.compile(_ADDR + _FORMAT + r'(?:[\s"\'\\]|\Z)')
+#: The address of a token, or a number on a board; a key has more digits
+_ADDRESS_RE = re.compile(r'0[xX][0-9a-fA-F]{1,16}[.,;:)\]}]*(?:[\s"\'\\]|\Z)')
 _NOT_SECRET = frozenset((
     'none null nil yes no y n on off 0 1 all true false bearer basic string required optional expired invalid missing disabled enabled'
     ' unset empty unknown undefined unchanged unauthorized eof always on_create str bytes bool int').split())
@@ -442,13 +458,24 @@ def _is_placeholder(value):
     return (value.strip('()[]').lower() in _NOT_SECRET or not value.strip('*')
             or value.startswith(('*REMOVED', '$(', '`', '-----BEGIN', '00:00:00:00:00:00', '<set to the key '))
             or (value.startswith('<') and value.endswith('>'))
-            or _NO_VALUE_RE.fullmatch(value) is not None
+            or _NO_VALUE_RE.fullmatch(value) is not None or _FORMAT_RE.match(value) is not None
             or value[:1] in '$%' and not _VAR_RE.sub('', value).strip(':;,/ "\'') or is_pseudonym(value.rstrip(')]}>')))
 
 
 def is_reference(text, pos):
-    """True when what stands at text[pos] names the place a secret comes from."""
-    return _REFERENCE_RE.match(text, pos) is not None
+    """True when what stands at text[pos] names the place a secret comes from, or is a format with its label."""
+    return _REFERENCE_RE.match(text, pos) is not None or _LABELLED_RE.match(text, pos) is not None
+
+
+def is_no_token(value):
+    """True for the timeout or the address that "token: " may have behind it."""
+    return value.isdigit() or _ADDRESS_RE.match(value) is not None
+
+
+def names_file(text, pos):
+    """True when "credentials" at text[pos] is the parameter of a repository URL
+    that names a file, also where the URL is part of XML, JSON or another URL."""
+    return text[max(0, pos - 6):pos].lower().endswith(('?', '&', 'amp;', '%3f', '%26', '\\u0026'))
 
 
 #: The names under which podman, docker and Kubernetes keep a secret: --secret NAME,type=env, --secret id=x,
@@ -732,8 +759,9 @@ _POINTER_RE = re.compile(r'(?:\w{1,60}@entry=)?(?:@0x[0-9a-f]+: )?0x[0-9a-f]{4,1
 _FRAME_RE = re.compile(r'\s*#\d+ +(?:0x[0-9a-f]+ in )?[^\n(]{1,200}\(')
 
 
-def _named(text, argv):
-    """Secrets behind a name. argv: text is what _word_lists wrote."""
+def _named(text, argv, known):
+    """Secrets behind a name. argv: text is what _word_lists wrote. known: the values of an
+    older mapping, which replaced the address of a token as well."""
     done = eol = -1
     low = fold(text) or text
     for m in walk(_PASSWORD_RE, low):
@@ -780,7 +808,7 @@ def _named(text, argv):
             if sep == '::' and m.end() == m.end('sep') and not (first and _LDIF_RE.match(text, m.end())):
                 continue                           # Token::next
             if loose in ('credential', 'credentials'):
-                if (loose[-1] == 's' and lead[-1:] in ('?', '&') or text[m.end():m.end() + 2].strip('"\'')[:1] == '/'
+                if (loose[-1] == 's' and (lead[-1:] in ('?', '&') or names_file(text, s)) or text[m.end():m.end() + 2].strip('"\'')[:1] == '/'
                         or prefix in ('load', 'import', 'condition', 'assert')):
                     continue                       # they name a file, also in a repository URL
                 if lead[-1:] not in ('"', "'"):
@@ -844,6 +872,8 @@ def _named(text, argv):
                 and not re.search(r'\s', value) and not text[end:eol].strip('"\' \r'))) or (m.group('any') and not (
                 _RANDOM_RE.match(value) or name[-1] == 's' or name == '_pin' and value.isdigit() and len(value) > 3)):
             skip = True
+        elif name == 'token' and _ADDRESS_RE.match(value):
+            skip = value not in known
         elif sep == ' ':
             # another option, or text about this one: "the --new-token option."
             bare = text[start - 1] in ' \t'
@@ -905,7 +935,8 @@ def _directive(text, m, word, lead, eol, whole, argv):
     """The span of the secret behind "name secret" on a configuration line."""
     name = m.group('name')
     pos = _NEXT_ARG_RE.match(text, m.end('name'), eol).end()
-    if whole and word in _DIRECTIVES and not lead.strip(' \t#') or name == 'psk' and (lead.rstrip()[-1:] == ':' or '.' in word):
+    if whole and word in _DIRECTIVES and not lead.strip(' \t#') or name == 'psk' and (
+            lead.rstrip()[-1:] == ':' or '.' in word and lead[-1:] != '/'):     # /x/cib.AbCpSk is a file
         return _argument(text, pos, eol, lead)
     if name == 'password_pbkdf2' and not lead.strip():
         user = _TOKEN_RE[''].match(text, pos, eol).end()
@@ -1122,16 +1153,16 @@ def _word_lists(text):
     return ''.join(lines), words
 
 
-def _find(text, argv=False):
-    yield from _named(text, argv)
+def _find(text, known, argv=False):
+    yield from _named(text, argv, known)
     yield from _optioned(text)
     yield from _listed(text)
 
 
-def _in_lists(text):
+def _in_lists(text, known):
     lines, words = _word_lists(text)
     starts = [w[0] for w in words]
-    for start, end in _find(lines, True) if words else ():
+    for start, end in _find(lines, known, True) if words else ():
         for i in range(bisect_right(starts, start) - 1, bisect_right(starts, end - 1)):
             at, first, last, coded = words[i]
             if coded:
@@ -1141,9 +1172,9 @@ def _in_lists(text):
                 yield begin + len(text[begin:last]) - len(text[begin:last].lstrip()), last
 
 
-def _behind_leads(text):
+def _behind_leads(text, known):
     lines, starts = bare_lines(text)
-    for start, end in _find(lines) if lines else ():
+    for start, end in _find(lines, known) if lines else ():
         first, last = (starts[bisect_right(starts, (at, len(text))) - 1] for at in (start, end - 1))
         yield start - first[0] + first[1] - 1, end - last[0] + last[1] - 1
 
@@ -1154,10 +1185,11 @@ _ANY_SCRIPT_RE = re.compile(
     r'(?!(?<!["\'])[\w.-]+@[A-Za-z])([\w@#!%&*?+^~.-]{8,64})\1(?![^\s"\';)])')
 
 
-def secret_spans(text):
+def secret_spans(text, known=()):
     """(start, end) of every secret in text, ascending and without overlap."""
     spans = []
-    for start, end in sorted([*_find(text), *_in_lists(text), *_behind_leads(text), *(m.span(2) for m in giter(_ANY_SCRIPT_RE, text))]):
+    for start, end in sorted([*_find(text, known), *_in_lists(text, known), *_behind_leads(text, known),
+                              *(m.span(2) for m in giter(_ANY_SCRIPT_RE, text))]):
         if spans and start < spans[-1][1]:
             spans[-1] = spans[-1][0], max(end, spans[-1][1])
         else:
@@ -1171,6 +1203,7 @@ class PasswordScrubber(Scrubber):
 
     def __init__(self, mappings=None, deterministic=False):
         self.password_dict = dict(mappings.get('password', {})) if mappings else {}
+        self._known = frozenset(self.password_dict)    # not what this run finds: the files come in any order
         self._counter = len(self.password_dict)
         self.deterministic = deterministic
 
@@ -1185,7 +1218,7 @@ class PasswordScrubber(Scrubber):
     def scrub(self, text):
         """Replaces password values in text. Returns scrubbed text."""
         edits = []
-        for start, end in secret_spans(text):
+        for start, end in secret_spans(text, self._known):
             fake = self._get_fake_password(text[start:end])
             key = text[start:end].isdigit() and _QUOTED_KEY_RE.search(text, max(0, start - 20), start)
             edits.append((start, end, key.group(1) + fake + key.group(1) if key else fake))

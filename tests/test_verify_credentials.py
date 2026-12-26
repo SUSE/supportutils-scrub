@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from supportutils_scrub.password_scrubber import PasswordScrubber
 from supportutils_scrub.unlisted import CATEGORIES
 from supportutils_scrub.verify import verify_scrubbed_folder
 
@@ -83,6 +84,19 @@ def test_a_placeholder_an_older_run_mapped_is_not_searched(tmp_path):
             "cloud_token": {"root@host-3": "SCRUBBED_SSH_COMMENT_1"}}
     f = verify_scrubbed_folder(str(d), maps, check_identity=False, jobs=1)
     assert [x["value"] for x in f if x["category"] in ("password", "cloud token")] == [SECRET], f
+
+
+@pytest.mark.parametrize("held", [{}, {"0x12345678": "scrubbed_pass_1", "0x1a2b3c4d5e class": "scrubbed_pass_2"}])
+def test_the_address_of_a_token_is_no_leak_in_any_form(tmp_path, held):
+    d = tmp_path / "scrubbed"
+    d.mkdir()
+    s = PasswordScrubber(mappings={"password": held})
+    for i, text in enumerate(["x --token 0x12345678\n", "Creating, token = 0x12345678\nDestroying, token = 0x12345678\n",
+                              "lib_token= 0x1a2b3c4d5e class id=1\n", "<token>0x12345678</token>\n",
+                              'x.c:13 [mod]f =_ "x token = %pK\\012"\ny.c:14 [mod]g =_ "y addr %pK\\012"\n']):
+        (d / f"{i}.txt").write_text(s.scrub(text))
+    assert not verify_scrubbed_folder(str(d), {"password": s.mapping}, check_identity=False, jobs=1)
+    assert s.mapping == held
 
 
 def test_exemptions_do_not_cover_a_real_value(tmp_path):
