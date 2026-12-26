@@ -43,6 +43,7 @@ def _run(tmp_path, files, monkeypatch, jobs=2, decompress=False):
     monkeypatch.setattr(parallel, "ProcessPoolExecutor", _Inline)
     monkeypatch.setattr(parallel, "_COMPRESSED_CHUNK_THRESHOLD", 1024)
     monkeypatch.setattr(parallel, "_CHUNK_MIN", 4096)
+    monkeypatch.setattr(parallel, "_CHUNK_MAX", 8192)
     _Inline.submitted.clear()
     cfg = ScrubConfig(obfuscate_private_ip=True, obfuscate_public_ip=True,
                       dataset_dir=str(tmp_path / "ds"))
@@ -108,6 +109,7 @@ def test_a_private_key_is_not_cut(tmp_path, monkeypatch):
     path.write_bytes(log)
     for size in range(900, 1900, 23):
         monkeypatch.setattr(parallel, "_CHUNK_MIN", size)
+        monkeypatch.setattr(parallel, "_CHUNK_MAX", size)
         ranges = parallel._chunk_bounds(str(path), 1000)
         for parts in ([log[a:b] for a, b in ranges], list(_iter_line_segments(io.BytesIO(log).read, size))):
             assert b"".join(parts) == log and len(parts) > 1 and any(key in part for part in parts), size

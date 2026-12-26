@@ -3,6 +3,7 @@ read again. The result has to be the one of a run that reads them all.
 """
 
 import random
+import re
 from argparse import Namespace
 from types import SimpleNamespace
 
@@ -148,3 +149,87 @@ def test_random_logs(tmp_path, monkeypatch):
         lines = [rnd.choice(pool).replace('{n}', str(rnd.randrange(10, 14))) for _ in range(160)]
         (tmp_path / str(turn)).mkdir()
         _same(tmp_path / str(turn), monkeypatch, _log(lines, iso=turn % 2, seed=turn))
+
+
+NUMBERS = ['kernel: [%d.%06d] eth0: rx %d tx %d', 'app[%d]: took %d ms, 12.%dkB in %d files (%d of %d)', 'cron: at 2026-01-01 10:%d:%d rc=%d',
+           'kernel: audit: type=1400 audit(17%d.%d:%d): pid=%d uid=%d', 'app[%d]: size <%d>, "%d" 0x%d, done.']
+
+
+def _numbered(line, rnd):
+    while '%' in line:
+        line = line.replace('%06d', '%d', 1).replace('%d', str(rnd.randrange(10, 100)), 1)
+    return line
+
+
+def _numbered_log(lines, seed=3, times=1500):
+    rnd = random.Random(seed)
+    return _log([_numbered(rnd.choice(NUMBERS), rnd) for _ in range(times)] + [_numbered(line, rnd) for line in lines], times=2 * times, seed=seed)
+
+
+def test_a_line_with_other_numbers_repeats_one():
+    text = _numbered_log([])
+    long, short = listings.shorten(text), listings.shorten(text, numbers=True)
+    assert len(short.text) < len(text) // 10 and (long is None or len(long.text) > len(text) // 3)
+    assert short.restore(short.text, None) == text
+
+
+@pytest.mark.parametrize('line', [
+    'app[7]: call %d to 203.0.113.9 took %d ms from srvdb08.acme.example, 12.%dkB', 'app: node srvdb%d joined', 'app: 203.0.113.%d is up',
+    'sshd[%d]: Accepted password for 4711%d from 203.0.113.9 port %d ssh2', 'su: (to 4711%d) 4712%d on pts/0', 'app[%d]: password=48291%d',
+    'app[%d]: password=0000%d', 'app[%d]: AccountId=4829134829%d', 'app[%d]: Serial Number: 482913%d', 'sudo:   4711%d : TTY=pts/0 ; USER=root ; COMMAND=/bin/ls',
+    'app[%d]: 52:54:00:aa:bb:%d is 2001:db8::7:%d', 'app: https://jane:Winter%d@web.acme.example:80%d/%d', 'app[%d]: d0%d and i%d in /home/x%d',
+    'app[%d]: mail 48%d@acme.example', 'CIFS: VFS: \\\\srv%d has not responded in %d seconds', 'app[%d]: peer=CB0071%d:0016',
+    'app: jdoe7 has %d of %d', 'app[%d]:  %d jdoe7 %d', 'app: %d', 'app[%d]: login %d', 'app: at 10:%d:%d jdoe7 10.%d.7.%d'])
+def test_a_line_whose_numbers_say_more(tmp_path, monkeypatch, line):
+    lines = [line] * 60 + ['sshd[9]: Accepted password for jdoe7 from 203.0.113.9 port 22 ssh2']
+    for name in ('messages.txt', 'app.log'):
+        (tmp_path / name).mkdir()
+        _same(tmp_path / name, monkeypatch, _numbered_log(lines), name=name)
+
+
+@pytest.mark.parametrize('known', ['55', '1234', '55 files', '12.55', 'rc=55', '10:55'])
+def test_a_number_that_is_known(monkeypatch, known):
+    text = _numbered_log(['app: rx 1234'] * 5)
+    done = []
+    for cut in (True, False):
+        with monkeypatch.context() as patch:
+            if not cut:
+                patch.setattr(listings, 'shorten', lambda *a, **k: None)
+            done.append(FileProcessor(ScrubConfig(), [KeywordScrubber(cmd_keywords=[known])]).process_text(text, LOG, False))
+    assert done[0] == done[1]
+
+
+def test_a_control_character_is_no_digit():
+    text = _numbered_log([]) + ''.join(f'Dec  4 23:59:0{i} srvweb07 app: call to srvdb{c}.acme.example\n' for i, c in enumerate('\x012\x00'))
+    assert 'srvdb2.acme.example' in listings.shorten(text, numbers=True).text
+
+
+@pytest.mark.parametrize('lines', [
+    ['app: enter', 'app: Winter2026x', 'app: password:', 'app: Winter2026x'],       # behind a line that leads on
+    ['app: hosts:', 'app:   - alpha', 'app:   - Winter2026x', 'app: users:', 'app:   - beta', 'app:   - Winter2026x'],   # a row of a list
+    ['app: node \u0436\u0443\u043a up', 'app: node Winter2026x up', 'app: node \u0434\u0443\u0431 up', 'app: node Winter2026x up']])
+def test_what_is_read_again(lines):
+    text = _numbered_log([]) + ''.join(f'Dec  4 23:59:0{i} srvweb07 {line}\n' for i, line in enumerate(lines + ['kernel: up']))
+    short = listings.shorten(text, numbers=True).text
+    if 'node' in text:
+        assert '\u0436\u0443\u043a' in short and '\u0434\u0443\u0431' in short and short.count('Winter') == 1
+    else:
+        assert short.count('Winter') == 2
+
+
+def test_a_number_that_was_changed():
+    text = _numbered_log(['app: rx %d'] * 9)
+    short = listings.shorten(text, numbers=True)
+    first = re.search(r'app: rx \d\d\n', short.text).group()
+    assert short.restore(short.text.replace(first, 'app: rx 7\n'), None) is None
+    assert short.restore(short.text.replace(first, first.replace('rx', 'user_1')), None) == text.replace('app: rx', 'app: user_1')
+
+
+def test_random_logs_with_numbers(tmp_path, monkeypatch):
+    rnd = random.Random(12)
+    words = ['%d', '%d', '%d', '4711', 'jdoe7', 'srvdb%d', 'user', 'for', '203.0.113.%d', 'port', 'password', 'uid=%d', '(%d)', '[%d]', '"%d"', 'x=%d,',
+             'took', '%d.%d', '%dms', 'acme.example', 'id', '10:%d:%d', '-', ':', '%d:', '/%d', '%d/%d', 'S/N', 'key', 'from', 'host']
+    for turn in range(40):
+        lines = [rnd.choice(['app[%d]: ', 'app: ', 'sshd[%d]: ']) + ' '.join(rnd.choice(words) for _ in range(rnd.randrange(2, 9))) for _ in range(40)]
+        (tmp_path / str(turn)).mkdir()
+        _same(tmp_path / str(turn), monkeypatch, _numbered_log(lines * 5, seed=turn, times=900))

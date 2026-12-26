@@ -10,12 +10,15 @@
 #
 # Four of five lines of a system log repeat another one but for the time and the
 # process they begin with. They are cut out as well, and get what the scrub made
-# of the first of them.
+# of the first of them. With numbers, nearly all do: a line then repeats one that
+# has other numbers in the same places, which are no part of a name and do not
+# stand behind a word for a login or a secret. verify does without: it checks this.
 
 import re
 from array import array
 from bisect import bisect_left
 from collections import Counter
+from functools import lru_cache
 from itertools import chain
 
 _PATH = r'/(?:sys|proc)/[\w./:+~-]*'
@@ -32,18 +35,32 @@ _TELLS_RE = re.compile(
     r'|(?=[^:]*:)(?![^:]*(?::(?:[\dA-Fa-f.]{1,7}|[A-Za-z]*-\d+))+ ?\Z)')
 _WORTH = 200
 
-_LOG_RE = re.compile(
-    r'\n(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)?|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?:\.\d{1,9})?)'
-    r'( +[^ \n]+)(?:([^\n\[]*)\[(\d{1,7})\])?([^\n]*)(?=\n)')
+_LOG = (r'\n(\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)?|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d(?:\.\d{1,9})?%s)'
+        r'( +[^ \n]+)(?:([^\n\[]*)\[(\d{1,7})\])?([^\n]*)(?=\n)')
+_LOG_RE = re.compile(_LOG % '')
+_TIMED_RE = re.compile(_LOG % r'|\d\d:\d\d:\d\d')       # the rows of sar too
 # The line behind one that ends so is read: it may be what this one speaks of.
 _LEADS_RE = re.compile(
     r'(?i)(?:[^\w.)\]}>;!/%*]|(?:pass\w*|pwd|secret|token|key|users?|login|hosts?|domain|name|for|by|from|to|is))[\s"\']*\Z')
 # a row of a list or a block, which is what the line above makes of it
-_BELOW_RE = re.compile(r':?(?:\s\s|\s*[-*\t"\'}\]])')
+_BELOW_RE = re.compile(r'(?: ?[^\s:]*:)?(?:\s\s|\s*[-*\t"\'}\]])')
 # what a term looks like that can lie in the time or the process, or across their end
 _IN_TIME_RE = re.compile(r'(?i)[\d:.,+\[\] tz-]{1,40}|jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec')
 _ACROSS_RE = re.compile(r'(?i)[\dz:.+-]*[\dz] |.*(?:\[\d|\d\])')
 _LOG_WORTH = 1 << 16
+
+# A number or a time that stands alone, without its unit
+_NUMBER_RE = re.compile(
+    r'(?<![^\s=(\[,;|<>"\'#])(\d{4}-\d\d-\d\d(?:[T ]\d\d:\d\d:\d\d(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)?)?|\d\d:\d\d:\d\d(?:[.,]\d{1,9})?|\d+(?:\.\d+)?)'
+    r'(?:[kKMGT]?i?B|[mnu]?s)?(?![^\s=)\],;|<>"\'%.:])(?![.:][^\s])'
+    r'|(?<=audit\()(\d+\.\d+:\d+)(?=\))|(?<= port )(\d+:\d+)(?=:)|(?<= session-)(\d+)(?=\.scope)', re.A)
+_NAMED_RE = re.compile(
+    r'(?i)pass|pwd|secret|token|credential|key|\bpin\b|code|seria|\bs/?n\b|user|log[io]n|logname|acc(?:oun)?t\b|account|sudo|\bsu\b|customer|phone')
+_COUNTED = (' port ', ' Session ', ' session ', ' pid ', ' session-')
+# a term that a number can be in, or a part of one
+_NUMERIC_RE = re.compile(r'(?:\A|[\s=(\[,;|<>"\'#])\d+(?:\.\d+)?(?:[kmgt]?i?b|[mnu]?s)?(?:\Z|[\s=)\],;|<>"\'%]|[.:](?:\Z|\s))')
+_ADDRESS_RE = re.compile(r'[\da-f]*(?:[:.][\da-f]*){3,}(?:/\d+)?')
+_NO_DIGITS = bytes(48 if 48 <= c < 58 else c for c in range(256))        # to 0
 
 
 def _parts(row):
@@ -59,9 +76,10 @@ def _spelled(text):
     return text.lower().replace('--', '-')      # LVM doubles the '-' of a name
 
 
-def shorten(text, terms=()):
+def shorten(text, terms=(), numbers=False):
     """The text without these rows, as a Listing; None when that is not worth it,
-    or when one of the terms is in it that more than one part can hold."""
+    or when one of the terms is in it that more than one part can hold.
+    numbers: a line of a log repeats one with other numbers."""
     listed = text.count('/sys/') + text.count('/proc/') >= _WORTH
     if not listed and len(text) < _LOG_WORTH:
         return None
@@ -70,7 +88,7 @@ def shorten(text, terms=()):
     if '-----BEGIN ' in text or '-----END ' in text or text.find('processed by supportutils-scrub', 1000) != -1:
         return None
     terms = list(terms)
-    return listed and _short_listing(text, terms) or _short_log(text, terms)
+    return listed and _short_listing(text, terms) or (_short_rows if numbers else _short_log)(text, terms)
 
 
 def _short_listing(text, terms):
@@ -155,6 +173,109 @@ def _short_log(text, terms=(), keep=frozenset()):
         if any(term in frames for term in ask):
             return None
     return Log(text, cuts, firsts, keep)
+
+
+def _study(row):
+    """What the shape of a line says of every line like it: (where its host
+    stands, where the digits that must be the same, whether it goes on with the
+    line above, whether it leads nowhere). () for what is no line of a log."""
+    m = _TIMED_RE.match('\n' + row + '\n')
+    if not m:
+        return ()
+    said, at = m.group(5), m.start(5) - 1
+    free = [(0, m.end(1) - 1)]
+    if m.group(4):
+        free.append((m.start(4) - 1, m.end(4) - 1))
+    for n in _NUMBER_RE.finditer(said):
+        start, stop = n.span(n.lastindex)
+        if said.endswith(_COUNTED, 0, start) or not _NAMED_RE.search(said, max(0, start - 30), start):
+            free.append((at + start, at + stop))
+    same = []
+    for (_, start), (stop, _) in zip(free, free[1:] + [(len(row), 0)]):
+        digits = [d.start() for d in re.finditer('[0-9]', row[start:stop])]
+        if digits:
+            same.append(slice(start + digits[0], start + digits[-1] + 1))
+    return slice(m.start(2) - 1, m.end(2) - 1), same, bool(_BELOW_RE.match(said)), not _LEADS_RE.search(said[-30:])
+
+
+@lru_cache(1 << 16)
+def _is_numeric(term):
+    term = term.lower()
+    return bool(re.search('[0-9]', term) and not _ADDRESS_RE.fullmatch(term)
+                and (in_time(term) or _NUMERIC_RE.search(term)))
+
+
+def _lines_with(terms, text):
+    """Where the lines begin that hold a term which a number can be a part of."""
+    terms = {term.lower() for term in filter(_is_numeric, terms)}
+    low = text.lower() if terms else ''
+    return {text.rfind('\n', 0, m.start()) + 1 for term in terms if term in low
+            for m in re.finditer(re.escape(term), text, re.I)}
+
+
+def _short_rows(text, terms=()):
+    """_short_log() where a line repeats one with other numbers."""
+    if len(text) < _LOG_WORTH or any('\n' in term for term in terms):
+        return None
+    try:
+        shape, odd = text.encode('latin-1'), False
+    except UnicodeEncodeError:
+        shape, odd = text.encode('latin-1', 'replace'), True
+    read = _lines_with(terms, text)
+    shapes, seen, hosts = {}, {}, {}
+    cuts, firsts = [], []                   # firsts: where the line begins that one repeats
+    start, above, plain, waits = 0, None, False, None
+    for row, form in zip(text.split('\n'), shape.translate(_NO_DIGITS).split(b'\n')):
+        says = shapes.get(form)
+        if says is None:
+            says = shapes[form] = _study(row)
+        if waits is not None:
+            if says and start:              # the line in front of another text is read
+                if cuts and cuts[-1][1] == waits:
+                    cuts[-1][1] = start - 1
+                    firsts[-1].append(first)
+                else:
+                    cuts.append([waits, start - 1])
+                    firsts.append([first])
+            waits = None
+        if says and start:
+            host, same, below, nowhere = says
+            key = (form, *[row[part] for part in same]) if same else form
+            if read and start in read or odd and b'?' in form:
+                key = row
+            line = (above, key) if below else key
+            above = key
+            first = seen.get(line)
+            host = row[host]
+            if first is None:
+                seen[line] = start
+            elif plain and hosts[host] > 2:
+                waits = start - 1
+            if waits is None:
+                hosts[host] = hosts.get(host, 0) + 1        # three lines make a host known
+            plain = nowhere
+        else:
+            plain = False
+        start += len(row) + 1
+    if sum(b - a for a, b in cuts) < len(text) >> 3:
+        return None
+    return Rows(text, cuts, firsts)
+
+
+def _plan(before, after):
+    """after, which was made of before, as [text, place of a number in before,
+    text, ...]: so a line with other numbers is made. None: one was changed."""
+    old, new = ([m.span(m.lastindex) for m in _NUMBER_RE.finditer(row)] for row in (before, after))
+    if [before[a:b] for a, b in old] != [after[a:b] for a, b in new]:
+        return None
+    plans = []
+    for row, places in ((before, old), (after, new)):
+        plan, end = [], 0
+        for (a, b), (c, d) in zip(old, places):
+            plan += row[end:c], slice(a, b)
+            end = d
+        plans.append(plan + [row[end:]])
+    return plans
 
 
 class Listing:
@@ -304,5 +425,43 @@ class Log(Listing):
                     else:
                         lines.append(m.group())
                 run = ''.join(lines)
+            out += run, after
+        return ''.join(out)
+
+
+class Rows(Listing):
+    """The same where a line repeats one with other numbers."""
+
+    def __init__(self, text, cuts, firsts):
+        super().__init__(text, cuts, ())
+        self.firsts = firsts
+
+    def restore(self, text, scrub):
+        done = text.split('\n' + self.mark)
+        if len(done) != len(self.kept):
+            return None
+        firsts, plans = set().union(*self.firsts), {}
+        for start, before, after in zip(self._ends, self.kept, done):
+            if before != after:
+                before, after = before.split('\n'), after.split('\n')
+                if len(before) != len(after):
+                    return None
+                for a, b in zip(before, after):
+                    if a != b and start in firsts:
+                        plans[start] = _plan(a, b)
+                    start += len(a) + 1
+        out = [done[0]]
+        for run, firsts, after in zip(self.rows, self.firsts, done[1:]):
+            if not plans.keys().isdisjoint(firsts):
+                rows = run.split('\n')
+                for i, first in enumerate(firsts, 1):
+                    if first in plans:
+                        if plans[first] is None:
+                            return None
+                        old, new = ([rows[i][part] if type(part) is slice else part for part in plan] for plan in plans[first])
+                        if ''.join(old) != rows[i]:         # more than its numbers is not the same
+                            return None
+                        rows[i] = ''.join(new)
+                run = '\n'.join(rows)
             out += run, after
         return ''.join(out)

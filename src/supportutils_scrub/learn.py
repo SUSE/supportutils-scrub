@@ -2,6 +2,7 @@
 
 import re
 from bisect import bisect_right
+from itertools import islice
 
 from supportutils_scrub import fastsub, listings
 from supportutils_scrub.domain_scrubber import (
@@ -831,9 +832,10 @@ class Names:
             if not _is_file_name(name):
                 self.place(name)
 
-    def read(self, base, text):
-        listing = listings.shorten(text)
-        text = as_lines(listing.text if listing else text)
+    def read(self, base, text, numbers=True):
+        listing = listings.shorten(text, numbers=numbers)
+        users, hosts, stamped = len(self.users), len(self.hosts), dict(self.stamped)
+        whole, text = text, as_lines(listing.text if listing else text)
         for lines in filter(None, (bare_lines(text)[0], text)):
             self.read_lines(base, lines)
         addresses = IPScrubber.addresses(text)
@@ -847,7 +849,12 @@ class Names:
             addresses, macs, sids = ([v for v in found if v not in fakes] for found in (addresses, macs, sids))
         self.addresses.update(dict.fromkeys(addresses))
         self.macs.update(macs)
-        self.serials.update(serial_numbers(text, base, self.loose))
+        serials = serial_numbers(text, base, self.loose)
+        self.serials.update(serials)
+        if listing and numbers and any(map(str.isdigit, (*self.users[users:], *serials, *islice(self.hosts, hosts, None)))):
+            del self.users[users:]          # the numbers of the lines that were not read may be names too
+            self.stamped = stamped
+            return self.read(base, whole, False)
         self.sids.update(dict.fromkeys(sids))
         self.agents.update(agents)
 

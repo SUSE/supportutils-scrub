@@ -92,12 +92,11 @@ def test_sid_pre_scan_reads_in_segments_and_still_finds_a_late_sid(tmp_path, mon
         fh.write("rsc_SAP_PRD_HDB00 started on node1\n")
     monkeypatch.setattr(pipeline, "_PRESCAN_SEG_BYTES", 1 << 20)
     seen = []
-    real = pipeline._iter_line_segments
-    monkeypatch.setattr(pipeline, "_iter_line_segments",
-                        lambda read, n: (seen.append(n) or real(read, n)))
+    real = pipeline.read_piece
+    monkeypatch.setattr(pipeline, "read_piece", lambda path, start, end: (seen.append((start, end)), real(path, start, end))[1])
     sids = pipeline.extract_sids([str(log)], {})
     assert "PRD" in sids
-    assert seen and seen[0] == 1 << 20
+    assert len(seen) > 7 and all(end - start <= 1 << 20 for start, end in seen[:-1])
 
 
 # One decode pass instead of two, and the bzip2 decoder that is parallel on

@@ -2,7 +2,7 @@
 
 from supportutils_scrub import fastsub
 from supportutils_scrub.processor import (
-    _iter_line_segments, compressed_opener, compression_magic_ok,
+    _iter_line_segments, compressed_opener, compression_magic_ok, text_pieces,
     is_binary_head, looks_binary, plain_text, single_file_compression,
     text_probe, _CONFIG_GATES, _SCRUB_INFO_HEADER,
 )
@@ -235,9 +235,27 @@ def _reader(f):
     return read
 
 
+def learn_pieces(path):
+    """The (start, end) of the pieces a plain text is read in. The last one
+    ends where the file does by then: a log goes on growing."""
+    pieces = text_pieces(path, min(_LEARN_PIECE, _PRESCAN_SEG_BYTES), _PRESCAN_SEG_BYTES)
+    return pieces[:-1] + [(pieces[-1][0], None)]
+
+
+def read_piece(path, start, end):
+    """(base name, text) of a piece of a plain text."""
+    with open(path, 'rb') as f:
+        head = etc_path(path) and f'# {etc_path(path)}\n'
+        if start and b'processed by supportutils-scrub' in f.read(1000):
+            head = _SCRUB_INFO_HEADER
+        f.seek(start)
+        text = f.read(-1 if end is None else end - start).decode('utf-8', 'ignore')
+    return os.path.basename(path), head + plain_text(text)
+
+
 def _text_segments(report_files):
-    """(base name, text) of the text files, in line-aligned segments; a
-    compressed log is read as the log it is."""
+    """(base name, text) of the text files, in pieces; a compressed log is
+    read as the log it is."""
     for path in report_files:
         base, opener = os.path.basename(path), open
         comp = single_file_compression(base)
@@ -246,10 +264,14 @@ def _text_segments(report_files):
         elif looks_binary(path):
             continue
         try:
-            if opener is not open:
-                with opener(path, 'rb') as f:
-                    if is_binary_head(text_probe(_reader(f))):
-                        continue
+            if opener is open:
+                for start, end in learn_pieces(path):
+                    yield read_piece(path, start, end)
+                    fastsub.forget()
+                continue
+            with opener(path, 'rb') as f:
+                if is_binary_head(text_probe(_reader(f))):
+                    continue
             with opener(path, 'rb') as f:
                 head = etc_path(path) and f'# {etc_path(path)}\n'
                 for seg in _iter_line_segments(_reader(f), _PRESCAN_SEG_BYTES):
@@ -536,6 +558,7 @@ def extract_usernames(report_files, additional_usernames, mappings, found=None, 
 #: discovery pattern matches within one line, and a multi-hundred-MB
 #: pacemaker.log no longer lands whole in the parent's memory.
 _PRESCAN_SEG_BYTES = 8 * 1024 * 1024
+_LEARN_PIECE = 2 * 1024 * 1024      # of a plain text, where one ends well
 
 
 def extract_serials(report_files, mappings, config=None, found=None):
@@ -559,6 +582,60 @@ def extract_sids(report_files, mappings, reclaim_agent=False, config=None, found
     return scrubber.sid_dict
 
 
+_PROC = ('/proc/meminfo', '/proc/self/cgroup', '/sys/fs/cgroup')
+
+
+def cpus():
+    """How many CPUs this process may use."""
+    return len(os.sched_getaffinity(0))
+
+
+def free_memory():
+    """The bytes that are free, for this container too; None: not known."""
+    meminfo, cgroup, top = _PROC
+    try:
+        with open(meminfo) as f:
+            free = int(re.search(r'MemAvailable: *(\d+)', f.read()).group(1)) * 1024
+    except (OSError, AttributeError):
+        return None
+    try:
+        with open(cgroup) as f:
+            group = re.search('^0::(.*)', f.read(), re.M).group(1)
+    except (OSError, AttributeError):
+        group = '/'
+    while True:         # each level may have a limit of its own
+        try:
+            with open(top + group + '/memory.max') as f, open(top + group + '/memory.current') as g:
+                free = min(free, int(f.read()) - int(g.read()))
+        except (OSError, ValueError):       # none: "max"
+            pass
+        if group in ('/', ''):
+            return max(0, free)
+        group = os.path.dirname(group)
+
+
+def spare_jobs(size):
+    """How many processes may scrub size bytes of text on a machine that has
+    other work to do: half of the CPUs, 500 MB of memory for each, no fewer
+    than 2 MB of text each, 16 at most."""
+    return max(1, min(cpus() // 2, (free_memory() or 0) // 500000000, size // 2000000, 16))
+
+
+def _choose_jobs(args, report_files):
+    """Without --jobs, as many as the machine can spare, behind all else that runs."""
+    size = 0
+    for path in report_files:
+        try:
+            size += os.path.getsize(path) * (8 if single_file_compression(os.path.basename(path)) else 1)
+        except OSError:
+            pass
+    jobs = spare_jobs(size)
+    if jobs > args.jobs:
+        if args.jobs == 1:
+            os.nice(10)
+        args.jobs, args.readers = jobs, max(jobs, args.readers)
+
+
 def with_readers(args, work):
     """work(n) for what only reads and may be shared by n processes. When nobody
     asked for --jobs and the system does not let them run, one does it."""
@@ -569,6 +646,7 @@ def with_readers(args, work):
         return work(readers)
     except (OSError, RuntimeError) as e:
         logging.info(f"Going on in one process: {e}")
+        args.jobs = args.readers = 1
         return work(1)
 
 
@@ -576,6 +654,9 @@ def read_names(report_files, args, loose=False):
     """What the texts of the files name; loose as in Names."""
     if loose:       # a log may go on growing, and what comes later is not learned
         vars(args).setdefault('_learned', {}).update((f, os.stat(f)) for f in report_files)
+
+    if getattr(args, 'readers', None):
+        _choose_jobs(args, report_files)
 
     def read(jobs):
         if jobs > 1 and len(report_files) > 1:

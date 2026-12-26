@@ -1,5 +1,4 @@
-# parallel.py — process-parallel search for names (up to four processes
-# by default) and, opt-in (--jobs), scrubbing.
+# parallel.py — process-parallel search for names and scrubbing.
 #
 # Why processes and not threads: the scrub phase is CPU-bound regex and Python's
 # `re` holds the GIL, so threads give no speedup. Why this particular shape: the
@@ -17,8 +16,8 @@
 #      with deterministic=True so each worker independently produces the same
 #      fake for the same input. Merging the per-worker dicts is then a union.
 #
-# Files larger than _CHUNK_THRESHOLD are split at line boundaries and their
-# chunks scrubbed by multiple workers, so one huge messages.txt no longer pins
+# Files larger than _CHUNK_THRESHOLD are split where nothing behind the cut
+# needs what is in front of it (processor.text_pieces) and their chunks scrubbed by multiple workers, so one huge messages.txt no longer pins
 # a single core. This is safe because by that point every mapping is either
 # frozen or allocated deterministically.
 #
@@ -26,9 +25,11 @@
 # per worker process (ProcessPoolExecutor has no initializer on Python 3.6),
 # instead of pickling the multi-MB dict into every task.
 #
-# Without --jobs the scrub itself is serial and does not use this module.
+# Without --jobs a run takes what the machine can spare (pipeline.spare_jobs);
+# a small one is serial and does not use this module.
 
 import concurrent.futures
+import logging
 import os
 import sys
 import time
@@ -50,14 +51,14 @@ from supportutils_scrub.processor import (
     FileProcessor, BINARY_SA_PATTERN, BINARY_OBJ_PATTERN, _SCRUB_INFO_HEADER,
     compressed_opener, compression_magic_ok,
     looks_binary, is_binary_head, text_probe, _gzip_header_names, written, COMPRESS_LEVEL, open_compressed_out, writes_plain,
-    line_cut, single_file_compression, stop_if_disk_full,
+    text_pieces, single_file_compression, stop_if_disk_full,
 )
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 from supportutils_scrub.translator import open_private
 
 _BATCHES_PER_WORKER = 8   # small-file tasks per worker
-_CHUNK_THRESHOLD = 32 * 1024 * 1024
-_CHUNK_MIN = 8 * 1024 * 1024
+_CHUNK_THRESHOLD = 4 * 1024 * 1024
+_CHUNK_MIN = 2 * 1024 * 1024
 _CHUNK_MAX = 64 * 1024 * 1024      # a worker takes about eight times its piece of memory
 # A compressed single-file log above this many bytes ON DISK is staged to a
 # plain temporary file and scrubbed across the pool like any big file. Below
@@ -75,6 +76,9 @@ def _build_chain(frozen, config, deterministic, include_ldap):
 
 # --- IPv4 discovery pre-pass (workers) -------------------------------------
 
+_RUN = {}           # the config of the run and an IPScrubber, which the workers have as forks
+
+
 class _IPDiscoverCollector:
     """Duck-typed 'ip' scrubber for FileProcessor(learn_only=True): records
     IPScrubber.discover() output per file instead of allocating, so the sar/
@@ -83,7 +87,8 @@ class _IPDiscoverCollector:
     skip_files = frozenset()
 
     def __init__(self, config):
-        self._ip = IPScrubber(config, mappings={})
+        # to make its tables of what the run knows takes longer than to read a piece of a text
+        self._ip = IPScrubber(config, mappings={}) if config else _RUN['ip']
         self.current = None
         self.results = {}
 
@@ -110,7 +115,7 @@ def _discover_batch(payload):
     batch, config, verbose = payload
     logger = SupportutilsScrubLogger(log_level="verbose" if verbose else "normal")
     collector = _IPDiscoverCollector(config)
-    fp = FileProcessor(config, [collector], learn_only=True)
+    fp = FileProcessor(config or _RUN['config'], [collector], learn_only=True)
     for path in batch:
         collector.current = path
         try:
@@ -129,7 +134,7 @@ def _discover_chunk(payload):
     with open(path, 'rb') as f:
         f.seek(start)
         data = f.read(end - start)
-    FileProcessor(config, [collector], learn_only=True)._scrub_content(
+    FileProcessor(config or _RUN['config'], [collector], learn_only=True)._scrub_content(
         data.decode('utf-8', errors='surrogateescape'), os.path.basename(path), None)
     return collector.results.get(None, ([], []))
 
@@ -224,24 +229,9 @@ def _scrub_chunk(payload):
 
 
 def _chunk_bounds(path, jobs):
-    """Split a file into line-aligned (start, end) byte ranges."""
-    size = os.path.getsize(path)
-    target = min(max(_CHUNK_MIN, size // (jobs * 2) + 1), _CHUNK_MAX)
-    bounds = []
-    with open(path, 'rb') as f:
-        pos = 0
-        while pos < size:
-            end = min(pos + target, size)
-            if end < size:
-                near = max(pos, end - (1 << 20))
-                f.seek(near)
-                cut = line_cut(f.read(end - near))
-                if not cut:
-                    f.readline()
-                end = near + cut if cut else f.tell()
-            bounds.append((pos, end))
-            pos = end
-    return bounds
+    """The (start, end) byte ranges a big file is scrubbed in."""
+    target = min(max(_CHUNK_MIN, os.path.getsize(path) // (jobs * 2) + 1), _CHUNK_MAX)
+    return text_pieces(path, target, max(target, _CHUNK_MAX // 2))
 
 
 def _is_chunkable(path):
@@ -500,28 +490,60 @@ def _balanced_batches(files, n, size=_size):
 
 
 def _learn_batch(payload):
-    """(file, segment number, its names), for every parts-th segment."""
-    files, part, parts, loose = payload
-    return [(path, n, Names([segment], loose)) for path in files for n, segment in
+    """[(place, what these pieces name)]: they follow one another."""
+    place, pieces, loose = payload
+    return [(place, Names((pipeline.read_piece(*piece) for piece in pieces), loose))]
+
+
+def _learn_stream(payload):
+    """The same for every parts-th segment of a compressed log."""
+    i, path, part, parts, loose = payload
+    return [((i, n), Names([segment], loose)) for n, segment in
             itertools.islice(enumerate(_text_segments([path])), part, None, parts)]
 
 
+def _learn_tasks(report_files, jobs, loose):
+    """(function, payload) for each share of the texts. Of a plain one a
+    process reads its share only; a big compressed log it has to unpack, which
+    costs little next to the search."""
+    share = max(pipeline._LEARN_PIECE, sum(map(_size, report_files)) // (jobs * _BATCHES_PER_WORKER))
+    pieces, size = [], 0
+    for i, path in enumerate(report_files):
+        try:
+            comp = single_file_compression(path)
+            if comp and compression_magic_ok(path, comp[0]):
+                parts = jobs if _size(path) > _COMPRESSED_CHUNK_THRESHOLD else 1
+                for part in range(parts):
+                    yield _learn_stream, (i, path, part, parts, loose)
+                if pieces:              # what a share holds follows one another
+                    yield _learn_batch, (place, pieces, loose)
+                    pieces, size = [], 0
+                continue
+            found = [] if looks_binary(path) else pipeline.learn_pieces(path)
+        except OSError as e:
+            logging.error(f"Error reading file {path}: {e}")
+            continue
+        for n, (start, end) in enumerate(found):
+            if not pieces:
+                place = i, n
+            pieces.append((path, start, end))
+            size += (_size(path) if end is None else end) - start
+            if size >= share:
+                yield _learn_batch, (place, pieces, loose)
+                pieces, size = [], 0
+    if pieces:
+        yield _learn_batch, (place, pieces, loose)
+
+
 def learn_in_parallel(report_files, jobs, loose=False):
-    """Names(_text_segments(report_files), loose), read by several processes.
-    A big log is shared out by segment: each process unpacks it, which costs
-    little next to the search."""
-    big = [p for p in report_files if os.access(p, os.R_OK) and _size(p) > (
-        _COMPRESSED_CHUNK_THRESHOLD if single_file_compression(p) else pipeline._PRESCAN_SEG_BYTES)]
-    small = sorted(set(report_files) - set(big))
-    tasks = [([p], part, jobs, loose) for p in big for part in range(jobs)]
-    tasks += [(batch, 0, 1, loose)
-              for batch in _balanced_batches(small, jobs * _BATCHES_PER_WORKER)]
+    """Names(_text_segments(report_files), loose), read by several processes."""
+    tasks = list(_learn_tasks(report_files, jobs, loose))
     with ProcessPoolExecutor(max_workers=jobs) as pool:
-        found = [names for part in pool.map(_learn_batch, tasks) for names in part]
+        futures = [pool.submit(work, payload) for work, payload in tasks]
+        found = [names for future in futures for names in future.result()]
     # in the order one process reads them, so the pseudonyms are the same
-    place = {path: i for i, path in enumerate(report_files)}
     merged = Names(loose=loose)
-    for _path, _n, names in sorted(found, key=lambda f: (place[f[0]], f[1])):
+    for _place, names in sorted(found, key=lambda f: f[0]):
         merged.add(names)
     return merged
 
@@ -545,6 +567,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
     seconds)] per scrubbed file (chunked files summed).
     """
     jobs = max(1, jobs)
+    _RUN.update(config=config, ip=IPScrubber(config, mappings={}))
     # Side threads for work that is I/O or runs outside the interpreter lock
     # (decompressing, copying parts together, xz): done on the parent's one
     # thread it held the whole run back while the pool sat idle.
@@ -585,11 +608,11 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         disc_chunk_futs = {}  # path -> [future per chunk, in order]
         for path in disc_big:
             disc_chunk_futs[path] = [
-                ex.submit(_discover_chunk, (path, start, end, config))
+                ex.submit(_discover_chunk, (path, start, end, None))
                 for start, end in _chunk_bounds(path, jobs)]
         discovered = {}
         for results in ex.map(_discover_batch,
-                              [(b, config, verbose)
+                              [(b, None, verbose)
                                for b in _balanced_batches(disc_small, jobs)]):
             discovered.update(results)
         for path, futs in disc_chunk_futs.items():

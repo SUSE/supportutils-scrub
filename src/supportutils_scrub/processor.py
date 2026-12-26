@@ -106,6 +106,61 @@ def line_cut(block):
     return cut
 
 
+_STAMP = rb'(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d )'
+_SYS_ROW = rb'[-bcdlps][-rwxsStT]{9}[^\n]* /(?:sys|proc)/'
+# In front of a heading of supportconfig, between two seconds of a log, two
+# rows of ls -l /sys or of find / and two tables of sar
+_SAFE_CUT_RE = re.compile(rb'\n(?=#==\[ )|\n(' + _STAMP + rb')[^\n]*\n(?!\1)(?=' + _STAMP + rb')|\n'
+                          + _SYS_ROW + rb'[^\n]*\n(?=' + _SYS_ROW + rb')|\n/[^\s:]*\n(?=/[^\s:]*\n)|\n\r?\n(?=\d\d:\d\d:\d\d )')
+
+
+def _safe_cut(block, start):
+    """The first place from start on where nothing behind it needs what is in
+    front. Not in a private key. 0: nowhere."""
+    for m in _SAFE_CUT_RE.finditer(block, start):
+        near = max(0, m.end() - 16384)
+        if block.rfind(b'-----BEGIN ', near, m.end()) <= block.rfind(b'-----END ', near, m.end()):
+            return m.end()
+    return 0
+
+
+def text_pieces(path, size, limit):
+    """The (start, end) of the pieces a text is worked on in: of about size
+    bytes, and more where a listing goes on, but no more than limit."""
+    total = os.path.getsize(path)
+    pieces, pos = [], 0
+    with open(path, 'rb') as f:
+        while total - pos > size:
+            near = max(pos, pos + size - 16384)
+            last = min(total, pos + limit)
+            f.seek(near)
+            block, start, end = b'', pos + size - near, 0
+            while not end and near + len(block) < last:
+                more = f.read(min(max(65536, len(block)), last - near - len(block)))
+                if not more:
+                    break
+                block += more
+                end = _safe_cut(block, start)
+                # the two lines a place needs may not be whole yet
+                start = max(start, block.rfind(b'\n', 0, max(0, block.rfind(b'\n'))))
+            if end:
+                end += near
+            elif last == total:
+                break
+            else:
+                near = max(pos, last - (1 << 20))
+                f.seek(near)
+                cut = line_cut(f.read(last - near))
+                if not cut:
+                    f.readline()
+                end = near + cut if cut else f.tell()
+            pieces.append((pos, end))
+            pos = end
+    if pos < total or not pieces:
+        pieces.append((pos, total))
+    return pieces
+
+
 def _iter_line_segments(read, seg_bytes):
     """Yield decompressed bytes from read(n) in line-aligned segments of
     roughly seg_bytes; a single line longer than a segment is yielded whole.
@@ -439,10 +494,20 @@ _MOVES_RE = re.compile(r'(?m)' + _QUOTED + r'(^)?(?:' + _ESC + r'\[[\d;]*[A-Hdf]
 
 def drop_codes(text):
     """text without the codes a terminal takes for itself."""
-    if not any(esc in text for esc in ('\x1b', '#033[', 'u001b[', 'u001B[')):
-        return text
-    return _MOVES_RE.sub(lambda m: m.group(1) or (' ' if m.group(2) is None else ''),
-                         _CODES_RE.sub(lambda m: m.group(1) or '', text))
+    lines = set()
+    for esc in ('\x1b', '#033[', 'u001b[', 'u001B['):
+        pos = text.find(esc)
+        while pos != -1:
+            end = text.find('\n', pos)
+            end = len(text) if end == -1 else end
+            lines.add((text.rfind('\n', 0, pos) + 1, end))
+            pos = text.find(esc, end)
+    out, last = [], 0
+    for start, end in sorted(lines):
+        line = _CODES_RE.sub(lambda m: m.group(1) or '', text[start:end])
+        out += text[last:start], _MOVES_RE.sub(lambda m: m.group(1) or (' ' if m.group(2) is None else ''), line)
+        last = end
+    return ''.join(out) + text[last:] if out else text
 
 
 # The audit system writes a value that holds a blank, a zero byte or a quote
@@ -1177,12 +1242,16 @@ class FileProcessor:
             _AUDIT_HEX_RE, lambda m: '=' + swap.get(m.group(1), m.group(1)), text, spans)
 
     def _run_chain(self, text, basename, logger):
-        listing = listings.shorten(text, (term for s in self.scrubbers for term in s.mapping))
-        if listing:
-            done = listing.restore(self._run_scrubbers(listing.text, basename, logger),
-                                   lambda rows: self._run_scrubbers(rows, basename, logger))
-            if done is not None:
-                return done
+        if self.learn_only:         # takes less time than to look for repeats
+            return self._run_scrubbers(text, basename, logger)
+        terms = [term for s in self.scrubbers for term in s.mapping]
+        for numbers in (True, False):
+            listing = listings.shorten(text, terms, numbers)
+            if listing:
+                done = listing.restore(self._run_scrubbers(listing.text, basename, logger),
+                                       lambda rows: self._run_scrubbers(rows, basename, logger))
+                if done is not None:
+                    return done
         return self._run_scrubbers(text, basename, logger)
 
     def _run_scrubbers(self, text, basename, logger):

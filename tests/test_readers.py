@@ -46,7 +46,7 @@ def _run(tmp_path, monkeypatch, name, *options):
 @pytest.fixture
 def pools(monkeypatch):
     """The number of processes of each pool a run starts."""
-    monkeypatch.setattr(cli, '_cpus', lambda: 16)
+    monkeypatch.setattr(cli, 'cpus', lambda: 16)
     started, pool = [], parallel.ProcessPoolExecutor
 
     def start(max_workers=None, **kw):
@@ -65,7 +65,7 @@ def test_what_only_reads_is_shared(tmp_path, monkeypatch, pools):
 
 
 def test_no_more_than_there_are_cpus(tmp_path, monkeypatch, pools):
-    monkeypatch.setattr(cli, '_cpus', lambda: 1)
+    monkeypatch.setattr(cli, 'cpus', lambda: 1)
     _run(tmp_path, monkeypatch, 'a')
     assert pools == []
 

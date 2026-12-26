@@ -79,7 +79,7 @@ All obfuscations are performed consistently, ensuring that sensitive information
 .IP \(bu 2
 \fBCompressed logs kept readable:\fR Rotated logs compressed on their own (\fI.gz\fR, \fI.xz\fR, \fI.bz2\fR) are decompressed, scrubbed, and written back in the same format; the rewritten stream is read back and validated before it replaces the original, so a name never ends up describing a format its content does not have. A file that carries a compression extension its content does not match is scrubbed as the plain text it is and the misleading extension is dropped. A compressed file with a non\-text payload is removed like any binary file, and a stream that ends early is rewritten from the part that could be salvaged. Every such case is reported on stderr.
 .IP \(bu 2
-\fBParallel processing:\fR \fB\-\-jobs\fR scrubs and verifies with multiple worker processes; large files are chunked across workers.
+\fBParallel processing:\fR multiple worker processes scrub and verify, by default as many as the machine can spare; large files are chunked across workers. \fB\-\-jobs\fR sets their number.
 .IP \(bu 2
 \fBBinary files removed:\fR systemd journal files and \fIutmp\fR, \fIwtmp\fR, \fIbtmp\fR and \fIlastlog\fR (also rotated and compressed) are binary and hold account names, host names and addresses the scrub cannot rewrite; like binary \fIsa\fR data they are removed from the output. So is every other file of an archive or folder that is not text (captures, databases, images, zip and rpm files, UTF\-16 text, memory dumps); each one is named on the terminal. A dump (\fIvmcore\fR, \fIcore.<pid>\fR) holds whatever was in memory, passwords and customer data included, and cannot be scrubbed: if support needs one, send it on its own. A log with a few zero bytes, or with a hole of them because it was truncated while a program was writing to it, is text and is scrubbed. A file that supportconfig added in base64 (\fBuuencode \-m\fR) is decoded and scrubbed when it is text, and removed when it is not.
 .IP \(bu 2
@@ -99,7 +99,7 @@ Specify the path to the configuration file. Defaults to \fI/etc/supportutils-scr
 Enable verbose output with more detailed logging information. Also prints performance diagnostics to standard error: each pipeline phase (extract, pre-scan, scrub, repack/move, verify) is reported live as it completes, the slowest files of the scrub phase are listed, and a final phase table shows per-phase seconds, percentage share, and peak memory. Useful for troubleshooting long-running scrubs.
 .TP
 \fB\-\-jobs\fR \fIN\fR, \fB\-j\fR \fIN\fR
-Scrub and verify with \fIN\fR worker processes; \fIauto\fR uses all CPUs. Without it one process scrubs, and up to four search the files for names and verify the result, which changes nothing in the output; 1 does everything in one process. Large files are split into line-aligned chunks so a single big file does not pin one core. Parallel mode allocates fake values with deterministic hashes, so the fake values differ from a serial run but remain consistent within and across the archives of the run. Two fake values that end in the same twelve characters stand for the same value, and the mapping file lists one of them.
+Scrub and verify with \fIN\fR worker processes; \fIauto\fR uses all CPUs. Without it the tool takes as many as the machine can spare: up to half of the CPUs and 16, with 500 MB of free memory and 2 MB of text for each, at a lower priority (nice 10). 1 does everything in one process. Large files are split into line-aligned chunks so a single big file does not pin one core. With more than one process the fake values are deterministic hashes, so they differ from those of one process but remain consistent within and across the archives of the run. Two fake values that end in the same twelve characters stand for the same value, and the mapping file lists one of them.
 .TP
 \fB\-\-profile\fR
 Measure and print where scrub time is spent: per-scrubber totals, throughput, and the slowest files. Forces serial mode (implies \fB\-\-jobs\fR 1). For a cheaper per-phase overview that works with parallel mode, use \fB\-\-verbose\fR.
@@ -204,7 +204,7 @@ Processes all three archives in one run, with one mapping: any IP, hostname, or 
 .SS Large archive, parallel with verification
 .TP
 \fBsupportutils-scrub\fR /var/log/scc_bignode.txz \-\-jobs 8 \-\-verify \-\-secure\-tmp
-Scrubs and verifies with 8 worker processes, extracting to RAM. On large supportconfigs this is several times faster than the serial default.
+Scrubs and verifies with 8 worker processes, extracting to RAM. On large supportconfigs this is several times faster than \fB\-\-jobs\fR 1.
 
 .SS Folder mode
 .TP

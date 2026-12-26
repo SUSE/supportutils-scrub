@@ -40,7 +40,7 @@ both = pytest.mark.parametrize('cut', [False, True])
 
 def _read_all(monkeypatch, cut=False):
     if not cut:
-        monkeypatch.setattr(listings, 'shorten', lambda *a: None)
+        monkeypatch.setattr(listings, 'shorten', lambda *a, **k: None)
 
 
 def _scrub(text, *scrubbers):

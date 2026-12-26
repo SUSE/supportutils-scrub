@@ -17,7 +17,7 @@ from supportutils_scrub.config_reader import ConfigReader
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 from supportutils_scrub.audit import get_encryption_passphrase, get_secure_tmp_base, load_mappings_file
 from supportutils_scrub.extractor import is_archive_path, remove_unfinished, unfinished
-from supportutils_scrub.pipeline import is_pcap
+from supportutils_scrub.pipeline import cpus, is_pcap
 from supportutils_scrub.processor import append_scrubbed
 
 
@@ -123,8 +123,9 @@ def parse_args():
              "pseudonyms and would report another tool's.")
     parser.add_argument("--jobs", "-j", metavar="N",
         help="Scrub files across N worker processes (use 'auto' for all CPUs). "
-             "By default one process scrubs, and up to four search for names and "
-             "verify; 1 does all in one. Parallel mode uses deterministic hash-based "
+             "By default as many as the machine can spare: up to half of the CPUs "
+             "and 16, and 500 MB of free memory for each; 1 does all in one. "
+             "Parallel mode uses deterministic hash-based "
              "fake values, so obfuscated values differ from serial mode but stay "
              "consistent across the archive.")
     parser.add_argument("--profile", action="store_true",
@@ -216,11 +217,6 @@ def _inputs(paths):
     return list(once.values())
 
 
-def _cpus():
-    """How many CPUs this process may use."""
-    return len(os.sched_getaffinity(0))
-
-
 def main():
     env_opts = os.environ.get('SUPPORTUTILS_SCRUB_OPTS', '')
     if env_opts:
@@ -237,7 +233,7 @@ def main():
 
     if args.report_file:
         args.report = True
-    args.readers = min(4, _cpus()) if args.jobs is None else None
+    args.readers = min(4, cpus()) if args.jobs is None else None
     if args.jobs is None:
         args.jobs = 1
     elif str(args.jobs).lower() == 'auto':
