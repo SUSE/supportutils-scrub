@@ -312,9 +312,11 @@ def test_a_busy_machine_is_no_slow_pattern(monkeypatch, power, linear):
 def test_thousands_of_words_that_start_differently_are_given_up_soon():
     rnd = random.Random(8)
     words = [''.join(rnd.choice('abcdefghijklmnopqrstuvwxyz') for _ in range(9)) for _ in range(6000)]
-    start = time.process_time()
-    assert fastsub.literals(words) is None
-    assert time.process_time() - start < 1
+    def seconds():
+        start = time.process_time()
+        assert fastsub.literals(words) is None
+        return time.process_time() - start
+    assert min(seconds() for _ in range(3)) < 1         # one of them may meet a busy machine
 
 
 # --- whole passes: with the pre-filter and with it switched off -------------

@@ -140,7 +140,7 @@ if ! python3 -c 'import pytest' 2>/dev/null; then
     python3 -m venv "$WORK/venv" > /dev/null 2>&1 && "$WORK/venv/bin/pip" install -q pytest > "$WORK/pip.log" 2>&1 \
         && PY="$WORK/venv/bin/python" || { tail -3 "$WORK/pip.log"; bad "no pytest and none could be installed"; }
 fi
-$PY -m pytest -q -p no:cacheprovider tests > "$WORK/pytest.log" 2>&1 || { grep -E '^(FAILED|ERROR)' "$WORK/pytest.log" | head -20; bad "unit tests"; }
+$PY -m pytest -q -p no:cacheprovider tests > "$WORK/pytest.log" 2>&1 || { grep -E '^(FAILED|ERROR|E  )' "$WORK/pytest.log" | head -20; bad "unit tests"; }
 say "unit tests: $(tail -1 "$WORK/pytest.log")"
 
 [ "$FAIL" = 0 ] && say "ALL CHECKS PASSED" || say "CHECKS FAILED"
