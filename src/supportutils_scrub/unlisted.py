@@ -46,6 +46,10 @@ _PUBLIC_CA = (
     r'|internet widgits|default c(?:ity|ompany)|some-?(?:state|city|organization))')
 _TOOLS = 'user(?:add|mod|del)|passwd|chage|chfn|chsh'        # whose last word is an account
 _CORP = r'(?:[A-Z][A-Z0-9-]+[+/])?'                          # CORP\jdoe is found wherever it stands
+# initrd-%c.service of mdmon@initrd-%c.service, a template of systemd. A ':' in it is a bus address's, not scp's.
+_IN_UNIT = (r'(?:[\w.\\${}%-]|:(?=\d|[\da-f]{2}[:.]\d)){1,255}?\.(?:service|socket|target|timer|mount|automount|path|slice|scope'
+            r'|device|swap)(?!\w|-\w|\.(?!d/)\w)')
+_NO_UNIT = r'(?<!\bunit=)'                                   # audit writes it without the ending
 # Only a name can stand here, but it may be an ordinary word, so a scrub does
 # not learn from these: a person has to say which of them are confidential.
 # The places of the hosts are in learn.py.
@@ -81,7 +85,7 @@ _PLACES = _compiled({
         r'(?:802-1x\.identity:|connection\.permissions:[ \t]+user:)[ \t]*([\w.-]+)',
         r'(?m)^([^\s:]+):[^\s:]{0,200}:\d{4,}:\d+:[^:\n]*:/',
         # in front of a replaced host (stonith_admin.12@host-1 is a process) or an address
-        r'(?<![^/]/)' + START + r'(?![\w.+-]*\.\d+@)([A-Za-z_][\w.+-]*)["\'`]?' + AT +
+        r'(?<![^/]/)' + START + _NO_UNIT + r'(?![\w.+-]*\.\d+@)([A-Za-z_][\w.+-]*)["\'`]?' + AT + '(?!' + _IN_UNIT + ')'
         r'["\'`]?(?:(?:[\w-]+\.){0,6}(?:host-|hostname_|dom(?:ain_)?)\d+(?![^\W_])|\[?(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|\[[\da-f:]+\])',
         # the full name of an account
         r'(?m)^(?!\w{3}adm:|nobody:)[^\s:]+:[^\s:]{0,200}:\d{4,}:\d+:'
@@ -162,7 +166,8 @@ _MIXED, _PLAIN = (''.join('(?=%s{0,63}?%s)' % (char, kind) for kind in kinds) + 
 _SECRETS = tuple(map(re.compile, (
     r'(?i:passw(?:or)?[dt]|passphrase|passcode|(?<![a-z])(?:pass|pwd?)(?![a-z]|=/)|secret|credential|community|psk|token(?!" (?:content|value)="))'
     r'(?=[^\n]{0,143}?\d)(?=[^\n]{0,143}?[A-Z])[^\n]{0,80}?(?:(?<=\\)[nrt]|(?<![\w./+=@$%#\\-]))' + _MIXED,
-    r'(?i:key|auth|login|(?<![a-z])pin)["\']?[ \t=:]{1,3}["\']?(?:0x)?' + _MIXED,
+    # but not the option behind /etc/vnc/tls.key
+    r'(?i:key|auth|login|(?<![a-z])pin)["\']?[ \t=:]{1,3}(?!(?<=\.key )-)["\']?(?:0x)?' + _MIXED,
     r'(?<![\w-])--?(?:[kKwWxXz]|ap|xp|pw)[ \t=]+["\']?' + _MIXED, r'(?<![\w`|-])-(?:hp|[pP])[ \t=]*["\']?' + _MIXED,
     r'(?:<<<|<\([ \t]*echo[ \t])[ \t]*["\']?' + _MIXED,
     r'(?i:passw(?:or)?d|passphrase|secret|psk|community)["\']?[ \t]+["\']?' + _PLAIN)))
@@ -201,7 +206,7 @@ _LOGIN_LISTS = _compiled({USER: (
 )})[USER]
 # jdoe@db21, which nothing else may name
 _LOGIN_AT_RE = re.compile(
-    r'(?<![^/]/)' + START + r'(?![\w.+-]*\.\d+@|SYSTEMDB@)([A-Za-z_][\w.-]*)(?:\+[\w.+-]*)?@(?!dev-disk-by)(?!(?:'
+    r'(?<![^/]/)' + START + _NO_UNIT + r'(?![\w.+-]*\.\d+@|SYSTEMDB@)([A-Za-z_][\w.-]*)(?:\+[\w.+-]*)?@(?!dev-disk-by|' + _IN_UNIT + r')(?!(?:'
     # a level in sudo.conf, a locale, a terminal, a database, a frame of gdb, a symbol, an interface, an object of Java
     r'priority|debug|euro|latin|cyrillic|(?:bold)?quot|valencia|pts|notty|template\d|entry|plt|got|[A-Z]+_[\d_]+'
     r'|(?:if|eth|em|bond|br|team|vlan|wlan|ib|wg|tun|tap)\d+|en[opsx]\w*\d|(?=[a-f]*\d)[0-9a-f]{5,})(?![\w-]))'
@@ -249,6 +254,41 @@ _PUBLIC_CA_RE = re.compile(r'\W?' + _PUBLIC_CA)
 _SAMPLE_CONTACT_RE = re.compile(r'(?:unknown|server room|sysadmin|root|me|right here)\b')
 # whose author is no contact of the customer
 _NOTICE_RE = re.compile(r'(?i)copyright|\(c\)|\bauthor|written by')
+
+# The path that supportconfig and systemctl cat write above a file
+_HEADING_RE = re.compile(r'\n#(?:==\[| (/\S+)(?=\n))')
+_ABOVE_RE = re.compile(r'#==\[|# (?:/\S*/)?systemctl |\Z')
+_PACKAGED_RE = re.compile(r'/(?:usr/)?lib/(?:systemd|(udev/rules\.d))/')
+_AS_SHIPPED_RE = re.compile(r'\n(?:[ \t]*[#;]|User[ \t]*=)([^\n]*)')
+_FONTS_END_RE, _TARGET_RE = re.compile('</fontconfig>'), re.compile(r'\btarget="([^"\n]*)"')
+
+
+def _of_packages(text):
+    """The spans of what a package has written: the rules of udev, the comments and the accounts
+    of units below /usr/lib. An administrator's are in /etc, also those of a copy."""
+    heads = [*fastsub.giter(_HEADING_RE, text)]
+    for m, after in zip(heads, heads[1:] + [None]):
+        packaged = m.group(1) and _PACKAGED_RE.match(m.group(1))
+        if packaged and _ABOVE_RE.match(_line_before(text, m.start())):
+            end = after.start() if after else len(text)
+            if packaged.group(1):
+                yield m.end(), end
+            else:
+                yield from (row.span(1) for row in _AS_SHIPPED_RE.finditer(text, m.end(), end))
+
+
+def _targets(text):
+    """And of the targets in a file of fontconfig: a font or a pattern."""
+    last = 0
+    for m in fastsub.giter(_FONTS_END_RE, text):
+        start = text.rfind('<fontconfig>', last, m.start())
+        last = m.end()
+        if start != -1:
+            yield from (target.span(1) for target in _TARGET_RE.finditer(text, start, last))
+
+
+def _without(text, spans):
+    return fastsub._edited(text, [(start, end, re.sub(r'[^\n]', '#', text[start:end])) for start, end in spans])
 
 
 def _is_identifier(value):
@@ -366,13 +406,16 @@ def _learned(names, places):
 
 def unlisted_names(path, text, known, alike=(), persons=(), repeats=None):
     """{(category, name): [line, how often]} for a file. Line 0 is its name.
-    known: the names another check looks for, in lower case. alike: named_alike()
-    of its hosts, persons: named_in_addresses(). repeats: {line: how many like it
-    were cut out of text}."""
+    known: the names another check looks for, in lower case, and the SIDs the run
+    gave. alike: named_alike() of its hosts, persons: named_in_addresses().
+    repeats: {line: how many like it were cut out of text}."""
     # to the readers the name of the file is a comment
     base = os.path.basename(path).replace('_scrubbed', '')
     head = as_lines(f'# {etc_path(path) or apart(base)}')[:-1]
-    text = fastsub._edited(as_lines(join_trace_rows(text)), [(0, 0, head)])
+    text = as_lines(join_trace_rows(text))
+    if not etc_path(path):
+        text = _without(text, _of_packages(text))
+    text = fastsub._edited(_without(text, _targets(text)), [(0, 0, head)])
     commands, starts = as_commands(text)
     bare, at = bare_lines(text)
     read = Names()
@@ -391,7 +434,7 @@ def unlisted_names(path, text, known, alike=(), persons=(), repeats=None):
         """The name to report, or None. Asked before the search for its place, which takes longer."""
         if category == USER and value.lower() not in known:        # home/jdoe may be
             value = UsernameScrubber.account(value).rsplit('/', 1)[-1]
-        return None if value.lower() in known or _says_nothing(category, value) else value
+        return None if value in known or value.lower() in known or _says_nothing(category, value) else value
 
     def add(category, value, pos):
         value = value.strip(' \t."\'')

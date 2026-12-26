@@ -1845,7 +1845,9 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         # the names that are looked for as such, or kept on purpose
         'known': preserved_hostnames(config) | {
             str(name).lower() for key in ('hostname', 'domain', 'user', 'keyword', 'ldap_dn')
-            for name in mappings.get(key) or ()} | {sid.lower() + 'adm' for sid in mappings.get('sid') or ()},
+            for name in mappings.get(key) or ()} | {sid.lower() + 'adm' for sid in mappings.get('sid') or ()}
+        # as they are written: a host may be called ha1
+        | {fake for sid, fake in (mappings.get('sid') or {}).items() if fake != sid},
         'own': (mappings.get('state') or {}).get('own_domains') or (),
         # sorted: the order findings on one line come out in
         'identity_lower': {t: fastsub.key(t) for t in sorted(identity_tokens)},

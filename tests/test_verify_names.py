@@ -1159,10 +1159,10 @@ def test_a_file_of_etc_without_the_heading_of_supportconfig(tmp_path):
 
 
 @pytest.mark.parametrize('line', ['iqn.2020-01.' * 10000, '3fff:' * 20000, 'user_name=' + 'a' * 120000, '\nsearch' + ' ' * 40000 + '!',
-                                  'erp-' * 30000, 'eyJ' * 40000, 'name="password" ' * 8000, '(USER=' * 15000,
+                                  'erp-' * 30000, 'eyJ' * 40000, 'a@b' + '-c' * 60000, 'a@b-%c$' * 20000, '</fontconfig>' * 9000, '\n# /usr/lib/systemd/x' * 6000, 'name="password" ' * 8000, '(USER=' * 15000,
                                   'orig_to=<' * 20000, 'UID=' * 30000, ' '.join('AKIA%016d' % i for i in range(30000)), '5m' * 90000,
                                   ''.join('Authorization: Basic %s x\n' % b64encode(b'max%d:geheim' % i).decode() for i in range(8000))],
-                         ids=['iqn', 'address', 'login', 'search', 'host', 'token', 'tag', 'oracle', 'mail', 'db2', 'keys', 'colour', 'credentials'])
+                         ids=['iqn', 'address', 'login', 'search', 'host', 'token', 'unit', 'units', 'fonts', 'headings', 'tag', 'oracle', 'mail', 'db2', 'keys', 'colour', 'credentials'])
 def test_one_long_line_takes_linear_time(tmp_path, line):
     assert takes_linear_time(
         lambda text: _verify(tmp_path, {'messages.txt': LOG + text + '\n'}, {'hostname': {'erp-web02': 'host-1'}}), line)
@@ -1211,6 +1211,100 @@ def test_names_like_many_hosts_are_looked_for_by_their_beginnings():
     'Before="growpart@dev-disk-by\\\\x2dpath-pci\\\\x2d0000:84:00.0\\\\x2dpart1.target"'])
 def test_what_every_system_has_is_no_finding(tmp_path, line):
     assert _names(_verify(tmp_path, {'etc.txt': line + '\n'})) == []
+
+
+def _found(text, known=(), alike=()):
+    return {(category, name) for category, name in unlisted_names('etc.txt', text, set(known), alike)}
+
+
+CONF, CAT = '#==[ Configuration File ]===========================#\n# %s\n', "#==[ Command ]===#\n# /usr/bin/systemctl cat 'x'\n# %s\n"
+UNIT, RULES = '/usr/lib/systemd/system/x.service', '/usr/lib/udev/rules.d/63-x.rules'
+
+
+@pytest.mark.parametrize('line', [
+    r'Before="blockdev@dev-mapper-system\\x2droot.target"', r'"blockdev@dev-mapper-system\\\\x2droot.target"',
+    'ENV{SYSTEMD_WANTS}+="mdmonitor@$env{MD_DEVICE}.service"', 'TEST=="/etc/initrd-release", ENV{SYSTEMD_WANTS}+="mdmon@initrd-%c.service"',
+    'ENV{SYSTEMD_WANTS}="configure-printer@usb-$env{BUSNUM}-$env{DEVNUM}.service"', 'systemd[1]: supportdemo@host-1.service: Deactivated',
+    'systemd[1]: some-unit-name@host-4:12-0000:65:00.0-2147:0.service', 'systemd[1]: some-unit-name@host-4:12-0000:af:00.0.service: up',
+    "audit: SERVICE_START msg='unit=getty@tty1 comm=\"systemd\"", "msg='unit=backup-run@host-1 comm=\"systemd\"", '/x/demo@host-1.service.d/a.conf'])
+def test_the_name_of_a_template_unit_is_no_login(line):
+    assert _found(line + '\n') == set()
+
+
+@pytest.mark.parametrize('line, names', [
+    ('ask jdoesmith@db21.', {'jdoesmith', 'db21'}), ('scp x.service jdoesmith@db21:x.service', {'jdoesmith', 'db21'}),
+    ('scp x.service jdoesmith@host-1:db.service', {'jdoesmith'}), ('jdoesmith@host-1:/srv/x.service', {'jdoesmith'}),
+    ('jdoesmith@host-1.service-desk', {'jdoesmith'}), ('jdoesmith@host-1 runs x.service', {'jdoesmith'}), ('unit x, jdoesmith@db21 comm', {'jdoesmith', 'db21'}),
+    ('# jdoesmith@db21 did this', {'jdoesmith', 'db21'}), ('ENV{SYSTEMD_WANTS}+="x@%k.service", RUN+="/usr/bin/ssh jdoesmith@db21"', {'jdoesmith', 'db21'})])
+def test_a_login_beside_a_unit_is_one(line, names):
+    assert {name for _, name in _found(line + '\n')} == names
+
+
+def test_the_account_in_a_unit_that_a_package_brings():
+    user = '[Service]\nUser=demoagent\n'
+    for head in CAT, CONF, '%.0s\n# ' + UNIT + '\n':
+        assert _found(head % UNIT + user) == set()
+    assert _found('# ' + UNIT + '\n' + user) == set()
+    # in what an administrator adds to it or copies
+    jdoe = '[Service]\nUser=jdoesmith\n'
+    for text in (CAT % '/etc/systemd/system/x.service' + jdoe, CAT % UNIT + user + '\n# /etc/systemd/system/x.service.d/a.conf\n' + jdoe,
+                 CAT % UNIT + user + '# /etc/systemd/system/x.service.d/a.conf\n' + jdoe, CAT % UNIT + user + '\n' + CONF % '/etc/x.conf' + jdoe,
+                 CONF % '/etc/systemd/system/x.service' + '# ' + UNIT + '\n' + jdoe, CONF % '/etc/x.service' + '# like\n# ' + UNIT + '\n' + jdoe,
+                 CAT % '/usr/local/lib/systemd/system/x.service' + jdoe, jdoe):
+        assert _found(text) == {(USER, 'jdoesmith')}, text
+    assert _found(CAT % UNIT + 'ExecStart=/usr/bin/ssh jdoesmith@db21\n') == {(USER, 'jdoesmith'), (HOST, 'db21')}
+    # the file itself in a tree
+    copy = '# ' + UNIT + '\n' + jdoe
+    assert {name for _, name in unlisted_names('scc/etc/systemd/system/x.service', copy, set())} == {'jdoesmith'}
+
+
+def test_the_rules_of_udev_that_a_package_brings():
+    names = ['fuse.corp.example.com', 'corp.example.com', 'example.com']
+    alike = named_alike([], names)
+    rules = 'KERNEL=="fuse[0-9]", MODE="0660"\n# Demo Sm@rtScan Slim\n#   Jane Roe <email_0123456789ab@scrubbed.local>\n'
+    assert _found(CONF % RULES + rules, alike=alike) == _found(CONF % RULES[4:] + rules, alike=alike) == set()
+    assert _found(CONF % '/etc/udev/rules.d/63-x.rules' + rules, alike=alike) == {
+        (HOST, 'fuse'), (HOST, 'rtScan'), (COMPANY, 'Jane Roe')}
+    assert _found(CONF % RULES + rules + '\n' + CONF % '/etc/x.conf' + 'jdoesmith@db21\n', alike=alike) == {(USER, 'jdoesmith'), (HOST, 'db21')}
+
+
+def test_the_target_in_a_file_of_fontconfig():
+    fonts = '<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">\n<fontconfig>\n <match target="%s">\n  <test target="pattern" name="x"/>\n </match>\n</fontconfig>\n'
+    for target in 'font', 'pattern', 'scan':
+        assert _found(fonts % target) == set()
+    hosts = '<rules>\n <match target="jupiter">\n</rules>\n'
+    for text in hosts, fonts % 'font' + hosts, hosts + fonts % 'font', '<fontconfig>\n#==[ Command ]===#\n' + hosts + fonts % 'scan':
+        assert _found(text) == {(HOST, 'jupiter')}, text
+
+
+def test_a_name_of_dbus_is_no_domain():
+    assert _found('<allow send_destination="net.hadess.SensorProxy"\n  send_interface="net.hadess.SensorProxy"/>\n') == set()
+    assert _found('<allow send_destination="web01.example.de"/>\n') == {(DOMAIN, 'example.de')}
+
+
+@pytest.mark.parametrize('line', [
+    '# [user@laptopA ~]$ ssh -v -N -T -L 5901:localhost:5901 remoteB', '# ask jdoesmith@db21', '; Jane Roe <email_0123456789ab@scrubbed.local>',
+    '  # the server jupiter (198.16.0.9)'])
+def test_a_comment_that_a_package_brings(line):
+    assert _found(CAT % UNIT + '[Unit]\n' + line + '\n') == set()
+    assert _found(CAT % '/etc/systemd/system/x.service' + '[Unit]\n' + line + '\n')
+    assert _found(line + '\n')
+
+
+def test_an_option_behind_a_key_file_is_no_password():
+    assert _found('ExecStart=/usr/bin/x11vnc -X509Key /etc/vnc/tls.key -X509Cert /etc/vnc/tls.cert\n') == set()
+    assert _found('x11vnc -inetd -sslkey /etc/vnc/tls.key -x509cert /etc/vnc/tls.cert\n') == set()
+    for line in 'db.key Qx7vB2mK9pLd', 'db.key = -Qx7vB2mK9pLd', 'the key -Qx7vB2mK9pLd':
+        assert [category for category, _ in _found(line + '\n')] == [SECRET], line
+
+
+def test_the_name_a_run_gave_to_an_sap_system(tmp_path):
+    text = 'su - HA1\n/opt/run --sid HA1 --app --user HA1 --host HA1\n'
+    assert _verify(tmp_path, {'a.txt': text}, {'sid': {'S01': 'HA1'}}) == []
+    # one that it did not replace, one that it left, and hosts
+    for maps in {'sid': {'S01': 'HA2'}}, {}, {'sid': {'HA1': 'HA1'}}:
+        assert (USER, 'HA1') in _names(_verify(tmp_path, {'a.txt': text}, maps)), maps
+    assert (HOST, 'ha1') in _names(_verify(tmp_path, {'a.txt': 'ask jdoesmith@ha1\n'}, {'sid': {'S01': 'HA1'}}))
 
 
 @pytest.mark.parametrize('line', ['mysql -PWinter7ab', 'connect to 13.9.4.2 x', 'cn=user1,dc=ldap,DC=jupiter,DC=com'])
