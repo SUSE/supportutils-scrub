@@ -255,6 +255,10 @@ def test_the_fingerprint_of_a_key_leads_to_its_owner(print_):
 @pytest.mark.parametrize('line', [
     'arn:aws:iam::%s:role/ha', 'arn:aws-cn:ec2:eu-central-1:%s:instance/i-0123456789abcdef0', '"AccountId" : "%s",', 'account-id: %s',
     'owner-id: %s', '"OwnerId": "%s"', 'https://h.example.com/arn%%3Aaws%%3Acloudformation%%3Aus-east-1%%3A%s%%3Astack/x',
+    'INFO | (pkg/util/cloudproviders/cloudproviders.go:60 in DetectX) | Detected cloud provider account ID from AWS: "%s"',
+    'Account ID is %s', 'account id = %s', 'AWS_ACCOUNT_ID=%s', '"awsAccountId":"%s"',
+    'Account ID          : %s', 'AccountId:                 "%s"', 'account ID from EC2 is %s', 'Account ID for AWS   = %s', 'Account IDs: %s',
+    '"OwnerIds": ["%s"]', 'x?accountId%%3D%s&y', 'x?accountId%%3D%%22%s%%22', '<key>accountId</key><value>%s</value>',
 ])
 def test_the_number_of_an_aws_account(line):
     assert _make().scrub(line % '123456789012') == line % 'SCRUBBED_ACCOUNT_1'
@@ -263,9 +267,17 @@ def test_the_number_of_an_aws_account(line):
 @pytest.mark.parametrize('line', [
     'params subscriptionId=%s', '<nvpair id="x-tenantId" name="tenantId" value="%s"/>', '"subscription_id": "%s"',
     '/subscriptions/%s/resourceGroups/rg1/providers', 'tenant=%s',
+    './start.sh src/main.py --workspaceId %s --x', '{"key":"subscription","value":"%s"}', r'{\"key\": \"tenantId\", \"value\": \"%s\"}',
+    'AZURE_TENANT_ID=%s', 'https://portal.example.com/?r=%%2Fsubscriptions%%2F%s%%2Fx',
+    'INFO | (pkg/util/cloudproviders/cloudproviders.go:60 in DetectX) | Detected cloud provider account ID from Azure: "%s"',
+    'Tenant ID is %s', 'Subscription ID from metadata: %s', 'Tenant ID          : %s', 'Tenant IDs: %s', 'x?subscriptionId%%3D%s&y',
+    r'"\/subscriptions\/%s\/x"', '<key>tenantId</key><value>%s</value>', '"accountId": "%s"',
 ])
 def test_the_subscription_and_the_tenant_of_azure(line):
     assert _make().scrub(line % '1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f') == line % 'SCRUBBED_ACCOUNT_1'
+    for nobodys in ('00000000-0000-0000-0000-000000000000', 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF', '9188040d-6c67-4c5b-b112-36a304b66dad'):
+        s = _make()
+        assert s.scrub(line % nobodys) == line % nobodys and not s.mapping
 
 
 def test_a_known_account_goes_wherever_it_stands():
@@ -273,12 +285,28 @@ def test_a_known_account_goes_wherever_it_stands():
     text = 'https://sqs.example.com/123456789012/q1 1123456789012 x\naccount-id: 123456789012\n'
     assert s.scrub(text) == text.replace('/123456789012', '/SCRUBBED_ACCOUNT_1').replace(': 123456789012', ': SCRUBBED_ACCOUNT_1')
     assert s.scrub('id 123456789012') == 'id SCRUBBED_ACCOUNT_1'
+    assert s.scrub('"tenant": "1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f"') == '"tenant": "SCRUBBED_ACCOUNT_2"'
+    assert s.scrub('vm-1A2B3C4D-1111-4222-8333-9A8B7C6D5E4F_x tenant=1A2B3C4D-1111-4222-8333-9A8B7C6D5E4F') \
+        == 'vm-SCRUBBED_ACCOUNT_2_x tenant=SCRUBBED_ACCOUNT_2'
+    assert s.scrub('x-123456789012us/q backup123456789012eu 123456789012Z') \
+        == 'x-SCRUBBED_ACCOUNT_1us/q backupSCRUBBED_ACCOUNT_1eu SCRUBBED_ACCOUNT_1Z'
+    assert s.scrub('email_123456789012@scrubbed.local') == 'email_123456789012@scrubbed.local'
 
 
 def test_other_numbers_and_uuids_stay():
     text = ('account 123456789012 x\narn:aws:s3:::bucket\nUUID=1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f / xfs\n'
-            'subscription-manager 1.2\naccount id=123456789012345\n')
+            'subscription-manager 1.2\naccount id=123456789012345\naccount id 7 is locked since 123456789012 us\n'
+            'account id missing at 202612261200\nthe owner idles, size 123456789012\nworkspace 3 1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f\n'
+            'Account ID lookup took (555666777888 us)\naccount id last changed at: 202612261200\naccount id for AWS 202612261200\n'
+            'the tenant moved from disk: 1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f\nowner id: 1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f\n')
     assert _make().scrub(text) == text
+
+
+def test_what_an_older_mapping_took_for_an_account():
+    nobodys = ['00000000-0000-0000-0000-000000000000', '0' * 12, 'FFFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF', '9188040d-6c67-4c5b-b112-36a304b66dad']
+    s = CloudTokenScrubber(mappings={'cloud_token': {n: f'SCRUBBED_ACCOUNT_{i}' for i, n in enumerate(nobodys, 1)}})
+    text = ''.join(f'boot id {n} ok\n' for n in nobodys)
+    assert s.scrub(text) == text
 
 
 @pytest.mark.parametrize('deterministic', [False, True])

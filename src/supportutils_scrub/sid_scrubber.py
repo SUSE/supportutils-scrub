@@ -11,9 +11,10 @@
 # skip SAP's reserved words; then we substitute the discovered SID everywhere it appears.
 import re
 from supportutils_scrub.fastsub import gsub, literals
-from supportutils_scrub.scrubber import Scrubber, in_pseudonym
+from supportutils_scrub.scrubber import AFTER_ESCAPE, Scrubber, in_pseudonym
 
 _SID = r'[A-Z][A-Z0-9]{2}'
+_LEFT = r'(?:(?<![A-Za-z0-9])|' + AFTER_ESCAPE + ')'
 
 # SAP forbids these as SIDs (reserved). Several are also common all-caps tokens that
 # would be false positives -- never treat them as a customer SID.
@@ -172,11 +173,11 @@ class SIDScrubber(Scrubber):
         if key not in self._compiled:
             alt = '|'.join(re.escape(s) for s in sorted(sids, key=len, reverse=True))
             rx = re.compile(r'SAP(?P<sap>' + alt + r')(?![A-Za-z0-9])'
-                            r'|(?<![A-Za-z0-9])(?:(?P<adm>' + alt.lower() + r')adm'
+                            r'|' + _LEFT + r'(?:(?P<adm>' + alt.lower() + r')adm'
                             r'|(?P<sid>' + alt + r'))(?![A-Za-z0-9])'
                             # hana_prx_roles, lpa_prx_lpt and a database's account
-                            r'|(?:(?<=hana_)|(?<=lpa_)|(?<=(?<![A-Za-z0-9])ora)(?!cle)|(?<=(?<![A-Za-z0-9])db2)'
-                            r'|(?<=(?<![A-Za-z0-9])syb)(?!ase))(?P<low>' + alt.lower() + r')(?![A-Za-z0-9])')
+                            r'|(?:(?<=hana_)|(?<=lpa_)|(?<=' + _LEFT + r'ora)(?!cle)|(?<=' + _LEFT + r'db2)'
+                            r'|(?<=' + _LEFT + r'syb)(?!ase))(?P<low>' + alt.lower() + r')(?![A-Za-z0-9])')
             # a match starts with SAP<SID> or with the SID in either case
             self._compiled[key] = (rx, literals(
                 [s for s in sids] + ['sap' + s for s in sids]))

@@ -740,6 +740,11 @@ def learn_names(report_files, args, mappings, config=None, roots=(), found=None)
     build_hierarchical_domain_map(words, dict(mappings, domain=domain_dict, tld_map=tld_map),
                                   found.taken)
     hostname_dict = extract_hostnames(report_files, hosts, mappings, config, found)
+    if found.accounts and getattr(config, 'obfuscate_token', True):
+        token = next(s for s in build_chain(mappings, config) if s.name == 'cloud_token')
+        for number in found.accounts:
+            token.name_account(number)
+        mappings['cloud_token'] = token.mapping
     # verify looks for mueller when mueller@corp.example.com was replaced
     state = mappings.get('state') or {}
     mappings['state'] = dict(state, own_domains=sorted(found.own.union(state.get('own_domains') or ())))

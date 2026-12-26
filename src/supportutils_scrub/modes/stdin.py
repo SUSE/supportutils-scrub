@@ -110,9 +110,10 @@ def _drop_stdout():
 def _prepare(args, config, text, mappings, keyword_scrubber, found=None, processor=None):
     """The processor for the names of text or found: the one there is, unless
     they say a name it does not know."""
-    size = [len(mappings.get(k) or ()) for k in _LEARNED]
+    kinds = (*_LEARNED, 'cloud_token')
+    size = [len(mappings.get(k) or ()) for k in kinds]
     learn_mappings([], args, mappings, config, found or Names([('stdin', plain_text(text))], loose=True))
-    if processor and size == [len(mappings[k]) for k in _LEARNED]:
+    if processor and size == [len(mappings.get(k) or ()) for k in kinds]:
         return processor
     re.purge()                          # the patterns of the names known before
     seed = chain_seed(mappings, *(mappings[k] for k in _LEARNED), keyword_scrubber)

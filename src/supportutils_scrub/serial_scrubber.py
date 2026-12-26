@@ -49,6 +49,7 @@ _OTHER_RE = re.compile(
 
 # IBM Power in lscfg and lparcfg (behind 02) and in location codes, IBM Z in /proc/sysinfo
 _IBM_RE = re.compile(r'(?:Serial N(?:o|umber)\.{2,}|serial_number=IBM,(?:02)?|Sequence Code: +'
+                     r'|\bHscName=[^\s;*]{1,20}\*'                                            # of its management console
                      r'|\bU(?:[5789]|E(?:MX|NZ|SL))\w{1,3}\.\w{3}\.(?=\w{7}\b))(?P<value>\w{5,})')
 # of a guest in its XML, on the command line of qemu, from libvirtd and in the
 # audit log; of a NetApp filer, an NVMe disk (behind which nvme list shows how full

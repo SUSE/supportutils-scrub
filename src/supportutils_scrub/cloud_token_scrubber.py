@@ -1,8 +1,8 @@
 # cloud_token_scrubber.py
 
 import re
-from supportutils_scrub.fastsub import _edited, fold, giter, gsub
-from supportutils_scrub.scrubber import Scrubber, is_pseudonym
+from supportutils_scrub.fastsub import WordList, _edited, fold, giter, gsub
+from supportutils_scrub.scrubber import FAKE_RE, Scrubber, is_pseudonym
 
 
 _JWT_RE = re.compile(
@@ -117,14 +117,23 @@ _OFFERED_KEY_RE = re.compile(
     r'(\b(?:Offering public key: |Server accepts key: |Will attempt key: |Authenticating with public key "))(?!/)'
     r'([^"\n]{1,200}?)(?= (?:RSA|DSA|ECDSA|ED25519)\S* SHA256:|")')
 
-# Whose cloud this is: the number of an AWS account, the subscription and the
-# tenant of Azure.
+# Whose cloud this is: the number of an AWS account, the subscription, the
+# tenant and the workspace of Azure.
+_GUID = r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
+# "account ID from AWS: ", but not "account ID lookup took (": that is a time
+_IDS = r'[ _-]?ids?(?:[ \t]+(?:from|for|of|in|on)[ \t]+[a-z]\w{0,19}(?=[ \t]*[:=("\'\[]|[ \t]+is\b))?(?:[ \t]+is\b)?'
+_GAP = r'(?:[^\w\s]|%(?:3[ad]|2[02])|[ \t]{1,40}(?![ \t])){1,6}'
+_TO = r'(?:</\w{1,20})?' + _GAP + '(?:value' + _GAP + ')?'
 _ACCOUNT_RES = (
     re.compile(r'(?i)(\barn(?::|%3A)aws[\w-]*(?:(?::|%3A)[\w-]*){2}(?::|%3A))(\d{12})(?!\d)'),
-    re.compile(r'(?i)(\b(?:account|owner)[_-]?id[^\w\n]{1,6})(\d{12})(?!\d)'),
-    re.compile(r'(?i)(\b(?:subscription|tenant)(?:[_-]?id)?[^\w\n]{1,6}(?:value=")?|/subscriptions/)'
-               r'([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})'),
+    re.compile('(?i)((?:account|owner)' + _IDS + _TO + r')(\d{12})(?!\d)'),
+    re.compile(r'(?i)((?:(?:subscription|tenant|workspace)(?:' + _IDS + ')?|account' + _IDS + ')' + _TO
+               + r'|subscriptions(?:\\{0,3}/|%2F))(' + _GUID + ')'),
 )
+_ACCOUNT_RE = re.compile(r'(?i)\d{12}|' + _GUID)
+# the same everywhere: no account, that of all private logins at Microsoft, its services
+_NOBODYS = {'0' * 12, 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+            '9188040d-6c67-4c5b-b112-36a304b66dad', 'f8cdef31-a31e-4b4a-93e4-5f571e91255a'}
 
 # The fingerprint of a key: whoever holds the public key, as GitHub publishes
 # it for an account, knows whose it is.
@@ -135,6 +144,19 @@ _FINGERPRINT_RE = re.compile(
 _FAKE_HOST_RE = re.compile(
     r'(?:host-\d+|hostname_\d+)(?:(?:\.(?:sub_\d+|dom\d+|domain_\d+))+\.[A-Za-z]{2,24})?',
     re.IGNORECASE)
+
+
+def is_nobodys(number):
+    return number.lower() in _NOBODYS or FAKE_RE.fullmatch(number) is not None
+
+
+def is_account(value):
+    return _ACCOUNT_RE.fullmatch(value) is not None and not is_nobodys(value)
+
+
+def accounts_in(text):
+    """{number: None} of the cloud accounts the text names."""
+    return {m.group(2).lower(): None for rx in _ACCOUNT_RES for m in giter(rx, text) if not is_nobodys(m.group(2))}
 
 
 def is_scrubbed_comment(comment):
@@ -187,6 +209,7 @@ class CloudTokenScrubber(Scrubber):
         self._counter = len(self.token_dict)
         self.deterministic = deterministic
         self._auth = auth
+        self._size = -1
 
     @property
     def mapping(self):
@@ -200,6 +223,20 @@ class CloudTokenScrubber(Scrubber):
         if prefix == 'BEARER' and self._auth and real_value not in self.token_dict:
             return self._auth._get_fake(real_value, prefix)
         return self._pseudonym('SCRUBBED_' + prefix, real_value)
+
+    def name_account(self, number):
+        # Azure writes them in either case; an older mapping has them as they stood
+        same = next((n for n in (number, number.lower(), number.upper()) if n in self.token_dict), number.lower())
+        return self._get_fake(same, 'ACCOUNT')
+
+    def _replace_accounts(self, text):
+        for rx in _ACCOUNT_RES:
+            text = gsub(rx, lambda m: m.group() if is_nobodys(m.group(2)) else m.group(1) + self.name_account(m.group(2)), text)
+        if self._size != len(self.token_dict):
+            self._size = len(self.token_dict)
+            self._numbers = {n.lower(): fake for n, fake in self.token_dict.items() if is_account(n)}
+            self._list = WordList(self._numbers, frozenset('0123456789'), end=r'(?!\d)')
+        return self._list.sub(lambda word, found: self._numbers[word], text)
 
     def _replace_body(self, body, kind):
         key = body.strip()
@@ -266,10 +303,7 @@ class CloudTokenScrubber(Scrubber):
 
         for rx in (_PREFIXED_RE, _CLUSTER_RE):
             text = gsub(rx, lambda m: self._get_fake(m.group()), text)
-        for rx in _ACCOUNT_RES:
-            text = gsub(rx, lambda m: m.group(1) + self._get_fake(m.group(2), 'ACCOUNT'), text)
-        for number in [v for v in self.token_dict if len(v) == 12 and v.isdigit() and v in text]:
-            text = re.sub(r'(?<!\d)' + number + r'(?!\d)', self.token_dict[number], text)
+        text = self._replace_accounts(text)
         text = gsub(_FINGERPRINT_RE, lambda m: m.group(1) + self._get_fake(m.group(2), 'FINGERPRINT'), text)
 
         if '"private_key"' in text:

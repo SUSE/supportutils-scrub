@@ -1,5 +1,7 @@
 """SID scrubber: discover SAP System IDs from strong contexts and substitute them
 everywhere, without touching random 3-letter uppercase tokens."""
+import pytest
+
 from supportutils_scrub.sid_scrubber import SIDScrubber
 
 
@@ -153,3 +155,19 @@ def test_every_file_is_read_for_sids(tmp_path):
     assert list(extract_sids([str(tmp_path / 'messages.txt')], {})) == ['PRD']
     (tmp_path / 'ha.txt').write_text("Started ABC_D00 on node1\n")
     assert list(extract_sids([str(tmp_path / 'ha.txt')], {})) == ['ABC']
+
+
+@pytest.mark.parametrize('text', [
+    r'dev-mapper-vg_HB1\x2d%s_data.device', r'dev-disk-by\x2did-dm\x2dname\x2dvg_HB1\x2d%s_data1.device', r'run-user\x2dSAP%s.mount',
+    r'srv\x2d%sadm.slice', r'home-ora%s.mount x\x2dora%s.mount', 'cd /x\\n%s\\n', 'path=%2F%s%2Fx', 'app[7]: up#012%s down'])
+def test_a_sid_behind_an_escape(text):
+    s = SIDScrubber(mappings={'sid': {'S01': 'HA1'}})
+    low = 'adm.' in text or 'ora' in text
+    old, new = ('s01', 'ha1') if low else ('S01', 'HA1')
+    assert s.scrub(text.replace('%s', old)) == text.replace('%s', new)
+
+
+def test_a_word_that_only_holds_a_sid_stays():
+    s = SIDScrubber(mappings={'sid': {'S01': 'HA1', 'OLL': 'HA2', 'ATA': 'HA3'}})
+    kept = r'vgdS01 x\x2dS01A a\x2dbS01 dS01_data d\x2ddata\x2ds01admin rollover \x2ddATA'
+    assert s.scrub(kept) == kept

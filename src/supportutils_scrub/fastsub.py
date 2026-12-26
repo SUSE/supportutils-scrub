@@ -802,17 +802,19 @@ class WordList:
     `behind` is passed over and the search goes on one character further, which
     is what the lookbehind does inside the pattern.
 
-    front: what else than an escape a word may follow, as a pattern of no width."""
+    front: what else than an escape a word may follow, as a pattern of no width.
+    end: what may not follow it, when that is not any letter or digit."""
 
-    def __init__(self, words, behind, front=None):
+    def __init__(self, words, behind, front=None, end='(?![a-z0-9])'):
         self._behind = behind
+        self._end = end
         self._escape = AFTER_ESCAPE + ('|' + front if front else '')
         self._front = re.compile(front, re.IGNORECASE).match if front else lambda low, s: None
         self._first = literals(words)
         self._trie = build_trie_pattern(words)
         self._rx = self._low = None
         if self._trie and foldable(words):
-            self._low = re.compile('(?:' + self._trie + ')(?![a-z0-9])')
+            self._low = re.compile('(?:' + self._trie + ')' + end)
             self._words = list(words)
 
     def sub(self, repl, text):
@@ -823,7 +825,7 @@ class WordList:
         if low is None:
             if self._rx is None:
                 self._rx = re.compile('(?:(?<![' + ''.join(sorted(self._behind)) + '])|' + self._escape + ')(?:' + self._trie
-                                      + ')(?![a-z0-9])', re.IGNORECASE)
+                                      + ')' + self._end, re.IGNORECASE)
             return gsub(self._rx, lambda m: m.group() if in_pseudonym(m.string, *m.span())
                         else repl(key(m.group()), m.group()), text, first=self._first)
         # but a text holds only a few of them

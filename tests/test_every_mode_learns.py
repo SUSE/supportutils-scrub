@@ -22,6 +22,7 @@ from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.scrubber import bare_lines
 from supportutils_scrub.unlisted import unlisted_names
 from supportutils_scrub.username_scrubber import UsernameScrubber
+from supportutils_scrub.verify import verify_scrubbed_folder
 
 from test_review_modes import _args, _Logger, _mappings_file, _saved_mapping
 from test_verify_names import HOST_LOGS, HOST_SETTINGS, HOST_TOOLS
@@ -815,3 +816,106 @@ def test_a_contact_of_one_word_may_be_an_ordinary_one():
     r'{"error": "\u001b[31m", "reset": "\u001b[0m"}'])
 def test_the_colours_a_program_names_stay(line):
     assert plain_text(line) == line and plain_text(line.replace("u001b[", "u001b[32mOK")).count("u001b") < line.count("u001b")
+
+
+HMC = "hmc0=x=0;HscName=9000CR9*1234567;HscHostName=%s;HscIPAddr=192.0.2.9;"
+
+
+@pytest.mark.parametrize("base", ["hardware.txt", "trace.out"])
+def test_the_console_that_manages_a_power_system(base):
+    names = Names([(base, f"x\n{HMC % 'ab-hmc-one'}\n04/12 10:00 {HMC % 'hmc7.example.org'}\n")])
+    assert set(names.hosts) == {"ab-hmc-one"} and "hmc7.example.org" in names.runs and "example.org" in names.domains
+    for word in "console", "localhost", "none", "host-3", "":
+        assert not Names([(base, f"x\n{HMC % word}\n")]).hosts, word
+    assert [n for _, n in unlisted_names(base, HMC % "jupiter", set())] == ["jupiter"]
+
+
+AWS, AZURE, SPACE = "210987654321", "1a2b3c4d-1111-4222-8333-9a8b7c6d5e4f", "00112233-4455-6677-8899-aabbccddeeff"
+CLOUD = {"a.txt": f"queue {AWS}/q1 {AWS}\nstarted at 555666777888 us, size 987654321098\nid {AZURE.upper()} x {SPACE}\n"
+                  "dev-mapper-vg_HB1\\x2dS01_data.device\nroot@ab-hmc-one   *   rw\n",
+         "b.txt": f'| Detected cloud provider account ID from AWS: "{AWS}"\n{{"key":"subscription","value":"{AZURE}"}}\n'
+                  f"./start.sh src/main.py --workspaceId {SPACE} --x\n/usr/sap/S01/D00\n{HMC % 'ab-hmc-one'}\n"
+                  "tenant=00000000-0000-0000-0000-000000000000\n"}
+
+
+def scrubbed_cloud(tmp_path, name, **kw):
+    folder.run_folder_mode(_args([tree(tmp_path / name, CLOUD)], tmp_path, **kw), _Logger())
+    return [(tmp_path / (name + "_scrubbed") / f).read_text() for f in CLOUD]
+
+
+def test_what_only_the_second_file_names_is_replaced_in_the_first(tmp_path):
+    one, four = (scrubbed_cloud(tmp_path, f"case{jobs}", jobs=jobs) for jobs in (1, 4))
+    assert one == four
+    assert one[0].endswith("queue SCRUBBED_ACCOUNT_1/q1 SCRUBBED_ACCOUNT_1\nstarted at 555666777888 us, size 987654321098\n"
+                           "id SCRUBBED_ACCOUNT_2 x SCRUBBED_ACCOUNT_3\n"
+                           "dev-mapper-vg_HB1\\x2dHA1_data.device\nroot@host-1   *   rw\n")
+    assert "tenant=00000000-0000-0000-0000-000000000000\n" in one[1] and "SERIAL_0;HscHostName=host-1;" in one[1]
+    assert not re.findall(f"(?i){AWS}|{AZURE}|{SPACE}|S01|ab-hmc|1234567;", "".join(one))
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_an_account_keeps_the_name_the_mapping_has(tmp_path, jobs):
+    mapping = _mappings_file(tmp_path, {"cloud_token": {AZURE.upper(): "SCRUBBED_ACCOUNT_0123456789ab", "x" * 40: "SCRUBBED_BEARER_1"}})
+    out = scrubbed_cloud(tmp_path, "case1", jobs=jobs, mappings=mapping)
+    assert "queue SCRUBBED_ACCOUNT_3/q1" in out[0] and "id SCRUBBED_ACCOUNT_0123456789ab x SCRUBBED_ACCOUNT_4\n" in out[0]
+    assert '"value":"SCRUBBED_ACCOUNT_0123456789ab"' in out[1]
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_a_preload_teaches_the_accounts_of_all_inputs(tmp_path, jobs):
+    first, second = (tree(tmp_path / name, {name: CLOUD[name], "x.txt": "x\n"}) for name in CLOUD)
+    preload.run_preload_mode(_args([first, second], tmp_path), _Logger())
+    learned = _saved_mapping(tmp_path)
+    assert list(learned["cloud_token"]) == [AWS, AZURE, SPACE]
+    folder.run_folder_mode(_args([first], tmp_path, jobs=jobs, mappings=_mappings_file(tmp_path, learned)), _Logger())
+    out = (tmp_path / "a.txt_scrubbed" / "a.txt").read_text()
+    assert f"queue {learned['cloud_token'][AWS]}/q1" in out and not re.findall(f"(?i){AZURE}|{SPACE}", out)
+
+
+@pytest.mark.parametrize("mode", ["file", "folder", "stdin"])
+def test_an_account_among_the_repeated_lines_of_a_log(tmp_path, monkeypatch, mode):
+    """A line that differs in its numbers alone is not read, unless one is known."""
+    row = "Dec 22 10:00:01 dbalpha app[7]: %s %s of the queue is worked on, wait\n"
+    rows = [row % ("item", 100000000000 + i) for i in range(2000)] + [row % ("item", AWS), row % ("item", AWS + "us")]
+    out = in_mode(mode, tmp_path, monkeypatch, "app.log", "".join(rows) + f"account-id: {AWS}\n")
+    assert AWS not in out and " item SCRUBBED_ACCOUNT_1 of" in out and " item SCRUBBED_ACCOUNT_1us of" in out and " item 100000001999 of" in out
+    rows = [row % ("owner-id:", 100000000000 + i) for i in range(2000)]
+    assert len(Names([("app.log", "".join(rows))]).accounts) == 2000
+
+
+def test_the_accounts_stay_when_tokens_do(tmp_path):
+    config = ScrubConfig(dataset_dir=str(tmp_path / "ds"), obfuscate_token=False)
+    out = scrubbed_cloud(tmp_path, "case1", cfg=config)
+    assert f"queue {AWS}/q1" in out[0] and not _saved_mapping(tmp_path).get("cloud_token")
+
+
+@pytest.mark.parametrize("with_mapping", [True, False])
+def test_verify_finds_what_is_put_back(tmp_path, with_mapping):
+    scrubbed_cloud(tmp_path, "case1")
+    out, maps = tmp_path / "case1_scrubbed", _saved_mapping(tmp_path) if with_mapping else {}
+    assert not verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)
+    tree(out, CLOUD)
+    found = [(f["file"], f["value"].lower()) for f in verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)]
+    everywhere = [("a.txt", v) for v in (AWS, AZURE, SPACE, "s01", "ab-hmc-one")] if with_mapping else []
+    for name, value in everywhere + [("b.txt", v) for v in ("ab-hmc-one", AWS, AZURE, SPACE)]:
+        assert [v for f, v in found if f == name and value in v], (name, value, found)
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_verify_knows_an_account_beside_a_letter_and_the_guids_of_nobody(tmp_path, jobs):
+    zeros, ones = "00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff"
+    text = f"bucket backup{AWS}eu\nvm-{AZURE.upper()}_x\nboot id {zeros} {ones} {'0' * 12}\n"
+    maps = {"cloud_token": {n: f"SCRUBBED_ACCOUNT_{i}" for i, n in enumerate((AWS, AZURE, zeros, ones, "0" * 12), 1)}}
+    top = tree(tmp_path / "case", {"a.txt": text, "b.txt": f"email_{AWS}@scrubbed.local 1{AWS} {AWS}1\n"})
+    found = verify_scrubbed_folder(str(top), maps, config=ScrubConfig(), jobs=jobs)
+    assert [(f["file"], f["category"], f["value"]) for f in found] == [("a.txt", "cloud token", AWS), ("a.txt", "cloud token", AZURE.upper())]
+    folder.run_folder_mode(_args([str(top)], tmp_path, jobs=jobs, mappings=_mappings_file(tmp_path, maps)), _Logger())
+    out = (tmp_path / "case_scrubbed" / "a.txt").read_text()
+    assert out.endswith(text.replace(AWS, "SCRUBBED_ACCOUNT_1").replace(AZURE.upper(), "SCRUBBED_ACCOUNT_2"))
+
+
+def test_the_azure_account_an_agent_names(tmp_path):
+    top = tree(tmp_path / "case", {"a.txt": f"id {AZURE} x\n", "b.txt": f'| Detected cloud provider account ID from Azure: "{AZURE}"\n'})
+    assert [f["file"] for f in verify_scrubbed_folder(str(top), {}, config=ScrubConfig(), jobs=1)] == ["b.txt"]
+    folder.run_folder_mode(_args([str(top)], tmp_path), _Logger())
+    assert "id SCRUBBED_ACCOUNT_1 x" in (tmp_path / "case_scrubbed" / "a.txt").read_text()

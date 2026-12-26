@@ -5,6 +5,7 @@ from bisect import bisect_right
 from itertools import chain, islice
 
 from supportutils_scrub import fastsub, listings
+from supportutils_scrub.cloud_token_scrubber import accounts_in
 from supportutils_scrub.domain_scrubber import (
     LABEL, _DC_RE, _PUBLIC_SUFFIXES, _VALID_TLDS, DomainScrubber, _dc_to_domain, _dotted_runs,
     _is_valid_domain, is_preserved_domain, is_windows_domain, name_start,
@@ -117,6 +118,7 @@ _PLACES = _compiled(
     r'(?<![A-Za-z])/H/' + _HOST,                                            # an SAP router string
     r'\bcurlftpfs(?:\\?#|[ \t](?=\S{1,200}@))(?:[^\s/@"\'<>]{1,200}@)?' + _HOST,
     r'(?:LPAR|VM\d\d|Partition) Name *: +' + _HOST,                         # IBM Power and Z
+    r'\bHscHostName=' + _HOST,                                              # the console of an IBM Power server
     r'<(?:hostname|(?:nis|ldap|ntp|smb|nfs)_server|remote_syslog|kdc)>' + _HOST + r'</',
     r'(?i)(?:(?<![a-z.])|(?<=\b(?:pg|as|ms|gw)))(?:host(?:[._]?name)?|node(?<!_node))'
     r'(?:=["\']?|\\{0,3}["\']?[ \t]*(?::|=>)[ \t]*\\{0,3}["\'])(?!0x[\da-f]{4}|' + _CPU + r'-)' + _WORD + r'(?![\w.%(/\[-])',
@@ -731,6 +733,7 @@ class Names:
         self.serials = {}
         self.sids = {}
         self.agents = set()         # the SIDs of the SAP Diagnostics Agent
+        self.accounts = {}          # the numbers of cloud accounts
         for base, text in texts:
             self.read(base, text)
             fastsub.forget()
@@ -754,6 +757,7 @@ class Names:
         self.serials.update(other.serials)
         self.sids.update(other.sids)
         self.agents |= other.agents
+        self.accounts.update(other.accounts)
         for host, n in other.stamped.items():
             self.stamped[host] = self.stamped.get(host, 0) + n
 
@@ -857,6 +861,7 @@ class Names:
             return self.read(base, whole, False)
         self.sids.update(dict.fromkeys(sids))
         self.agents.update(agents)
+        self.accounts.update(accounts_in(whole if listing else text))
 
     def read_names(self, base, text, log=False, commands=''):
         typed = _logins(commands, _LOGIN_LINES) if commands else ()

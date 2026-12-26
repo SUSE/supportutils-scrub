@@ -161,6 +161,13 @@ def test_an_ibm_power_system(line):
     assert "21ABCD7" not in s.scrub(line)
 
 
+def test_the_management_console_of_a_power_system():
+    s = _make()
+    s.pre_scan("hmc0=x=0;HscName=9000CR9*1234567;HscHostName=ab-hmc-one;HscIPAddr=192.0.2.9;\nHscName=V1.2*aaaaaaa1;HscName=;\n")
+    assert list(s.mapping) == ["1234567", "aaaaaaa1"]
+    assert s.scrub("HscName=9000CR9*1234567;x 9000-CR9*1234567 12345678") == "HscName=9000CR9*SERIAL_0;x 9000-CR9*SERIAL_0 12345678"
+
+
 def test_the_enclosure_in_an_ibm_location_code():
     s = _make()
     s.pre_scan("  ent0             U78D3.ND1.WZS0ABC-P0-C5-T1  4-Port Gigabit Ethernet PCI-Express Adapter\n")

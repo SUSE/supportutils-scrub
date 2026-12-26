@@ -17,7 +17,7 @@ from supportutils_scrub.processor import (
 )
 from supportutils_scrub.auth_scrubber import AuthScrubber
 from supportutils_scrub.cloud_token_scrubber import (
-    LOGGED_ROW_RE, PEM_KIND, CloudTokenScrubber, is_no_key, is_scrubbed_comment,
+    LOGGED_ROW_RE, PEM_KIND, CloudTokenScrubber, is_account, is_nobodys, is_no_key, is_scrubbed_comment,
 )
 from supportutils_scrub.domain_scrubber import DOT_FORMS, is_preserved_domain, _VALID_TLDS
 from supportutils_scrub.email_scrubber import EMAIL_RE, address, is_public_address, is_url_password
@@ -686,6 +686,7 @@ _MODES = {
     'sid':         (_ALNUM_L, _ALNUM_R, False),
     'rdn':         (r'(?:(?<=\bcn=)|(?<=\bou=)|(?<=\bdc=))', _ALNUM_R, True),    # ou=sudoers, not every "sudoers"
     'secret':      (_ALNUM_L, _ALNUM_R, False),
+    'account':     (rf'(?:(?<!\d)|{AFTER_ESCAPE})', r'(?!\d)', True),      # as the scrub: backup210987654321eu
     'substring_i': ('', '', True),
     # an address in a /proc/net table, written as hex digits (see above);
     # the places are tried only where 8 hex digits start (a pattern run over
@@ -722,7 +723,6 @@ def _collect_terms(mappings: dict):
     by_mode = {}
     labels = {}
     for key, label, mode, min_len in _CATEGORIES:
-        ci = _MODES[mode][2]
         for real_val in mappings.get(key) or {}:
             if not isinstance(real_val, str) or len(real_val) < min_len:
                 continue
@@ -744,7 +744,7 @@ def _collect_terms(mappings: dict):
                 continue
             # what an older run learned by mistake: (null), root@host-3
             if (key == 'password' and (_C_NULL_RE.fullmatch(real_val) or _is_placeholder(real_val))) \
-                    or (key == 'cloud_token' and is_scrubbed_comment(real_val)):
+                    or (key == 'cloud_token' and (is_scrubbed_comment(real_val) or is_nobodys(real_val))):
                 continue
             terms = [real_val]
             if mode == 'secret' and '\n' in real_val.strip():      # a key: one of its lines tells of a copy
@@ -761,9 +761,10 @@ def _collect_terms(mappings: dict):
                 terms.append(real_val[:7] + '+')        # as ps cuts it
             if key in ('hostname', 'domain', 'user', 'keyword'):
                 terms += dash_forms(real_val)
+            how = 'account' if key == 'cloud_token' and is_account(real_val) else mode
             for t in terms:
-                t = fastsub.key(t) if ci else t
-                by_mode.setdefault(mode, set()).add(t)
+                t = fastsub.key(t) if _MODES[how][2] else t
+                by_mode.setdefault(how, set()).add(t)
                 labels.setdefault(t, label)
             if mode in ('ip', 'ipv6'):
                 for t in _hex_forms(real_val) - fake_hex:
@@ -806,7 +807,7 @@ class _Terms:
         # those that loose_runs may cut short, for the modes in which a term
         # starts and ends where such a run does
         self._by_run = {}
-        if plain and not self.by_line and mode not in ('ip', 'ipv6', 'mac', 'substring_i'):
+        if plain and not self.by_line and mode not in ('ip', 'ipv6', 'mac', 'account', 'substring_i'):
             for t in terms:
                 runs = {run for run in fastsub.runs(fastsub._fold(t)) if len(run) < 99}
                 self._by_run.setdefault(max(runs, key=len), []).append((t, runs))
