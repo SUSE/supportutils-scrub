@@ -23,7 +23,7 @@
 - **Coverage & Verification Report** (v1.3+): `--report` writes a JSON file listing which files contained each data category and, when combined with `--verify`, includes the full list of verification findings — useful for compliance evidence and auditing.
 - **Parallel Scrubbing** (v1.6+): `--jobs N` scrubs and verifies with N worker processes (`--jobs auto` uses all CPUs). On large supportconfigs this cuts total runtime roughly by the worker count; big files are split into chunks so a single huge `messages.txt` no longer pins one core.
 - **Unpacked Output** (v1.6+): `--unpacked` skips the repack — the `_scrubbed/` folder is the output, and compressed files inside the tree are written back plain. Faster, much lower peak memory, and convenient for reviewing the result before sharing.
-- **SAP System ID Obfuscation** (v1.6+): SAP SIDs are detected in paths (`/usr/sap/<SID>`, `/sapmnt/<SID>`), cluster resource names (`rsc_SAP_<SID>`), environment variables (`SAPSYSTEMNAME`), and `<sid>adm` usernames, and replaced consistently. An account like `qx4adm` is replaced also where nothing else names the SID.
+- **SAP System ID Obfuscation** (v1.6+): SAP SIDs are detected in paths (`/usr/sap/<SID>`, `/sapmnt/<SID>`), cluster resource names (`rsc_SAP_<SID>`), environment variables (`SAPSYSTEMNAME`), and `<sid>adm` usernames, and replaced consistently (`QX4` and `qx4adm` become `HA1` and `ha1adm`). Off by default since v1.17, switch it on with `obfuscate_sap_sid = yes`. An account like `qx4adm` is replaced in both cases where nothing else names the SID.
 - **Binary Files Removed** (v1.9+): systemd journal files and `utmp`, `wtmp`, `btmp` and `lastlog` (also rotated and compressed) are binary: the scrub cannot rewrite them, and they hold the account names, host names and addresses it removes everywhere else. Like binary `sa` data they are removed from the output, and so is every other file inside an archive or folder that is not text: captures, databases, images, `zip` and `rpm` files, UTF-16 text and memory dumps (`vmcore`, `core.<pid>`). Each one is named on the terminal. A dump holds whatever was in memory, passwords and customer data included, and cannot be scrubbed: if support needs one, send it on its own. A log with a few zero bytes, or with a hole of them because it was truncated while a program was writing to it, is text and is scrubbed. A file that supportconfig added in base64 (`uuencode -m`) is decoded and scrubbed when it is text, and removed when it is not.
 - **Check Any Output** (v1.9+): `--verify-output PATH --mappings MAP` scrubs nothing and checks an already scrubbed folder or archive, of this tool or another one.
 - **Performance Diagnostics** (v1.6+): `--verbose` prints live phase times, the slowest files, and a final phase table with peak memory; `--profile` gives a per-scrubber timing breakdown.
@@ -314,7 +314,7 @@ obfuscate_password = yes
 obfuscate_token = yes
 obfuscate_http_auth = yes
 obfuscate_ldap = yes
-obfuscate_sap_sid = yes
+obfuscate_sap_sid = no        # Set 'yes' to also obfuscate SAP system IDs and <sid>adm
 
 # Hostnames that must never be obfuscated (extends the built-in preserve set:
 # localhost and product-default container names like uyuni-server)

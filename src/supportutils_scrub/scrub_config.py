@@ -32,7 +32,7 @@ class ScrubConfig:
         obfuscate_token=True,
         obfuscate_http_auth=True,
         obfuscate_ldap=True,
-        obfuscate_sap_sid=True,
+        obfuscate_sap_sid=False,
         dataset_dir='/var/tmp',
         secure_tmp=False,
         encrypt_mappings=False,

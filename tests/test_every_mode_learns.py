@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tarfile
+from functools import partial
 from ipaddress import ip_network
 
 import pytest
@@ -263,23 +264,40 @@ def test_a_name_that_looks_like_a_pseudonym_stays_free_without_a_login_too(tmp_p
 
 
 @pytest.mark.parametrize("mode", ["file", "folder", "stdin"])
-@pytest.mark.parametrize("more, login", [("", "user1"), ("/usr/sap/QX4/D00\n", "ha1adm")])
-def test_the_administrator_of_an_sap_system(tmp_path, monkeypatch, mode, more, login):
-    """Is an account like any other where nothing says that QX4 is a system."""
+@pytest.mark.parametrize("switch, more, login, system", [
+    (True, "", "user1", ""), (True, "/usr/sap/QX4/D00\n", "ha1adm", "/usr/sap/HA1/D00\n"),
+    (False, "", "user1", ""), (False, "/usr/sap/QX4/D00\n", "qx4adm", "/usr/sap/QX4/D00\n")])
+def test_the_administrator_of_an_sap_system(tmp_path, monkeypatch, mode, switch, more, login, system):
+    """Goes with the system ID, and is an account like any other where nothing says that QX4 is a system."""
+    monkeypatch.setattr("test_review_modes.ScrubConfig", partial(ScrubConfig, obfuscate_sap_sid=switch))
     out = in_mode(mode, tmp_path, monkeypatch, "messages",
                   "Dec 23 12:00:00 dbalpha sshd[1]: Accepted publickey for qx4adm from 192.0.2.7 port 22 ssh2\n"
                   "Dec 23 12:01:01 dbalpha CRON[2]: (qx4adm) CMD (/home/qx4adm/bin/check.sh)\n" + more)
-    assert f"for {login} from" in out and f"({login}) CMD (/home/{login}/" in out
+    assert f"for {login} from" in out and f"({login}) CMD (/home/{login}/" in out and out.endswith(system)
 
 
-@pytest.mark.parametrize("sid, switch", [("dev", True), ("qx4", False)])      # DEV is one of the IDs that SAP reserves
-def test_an_administrator_whose_system_id_stays_is_a_login(tmp_path, monkeypatch, sid, switch):
-    args = _args([tree(tmp_path / "case7", {"x.txt": f"Accepted publickey for {sid}adm from 192.0.2.7 port 22 ssh2\n/usr/sap/{sid.upper()}/D00\n"})],
+@pytest.mark.parametrize("switch", [True, False])
+def test_an_administrator_whose_system_id_is_reserved_is_a_login(tmp_path, switch):
+    args = _args([tree(tmp_path / "case7", {"x.txt": "Accepted publickey for devadm from 192.0.2.7 port 22 ssh2\n/usr/sap/DEV/D00\n"})],
                  tmp_path)
     args._preloaded_config.obfuscate_sap_sid = switch
     folder.run_folder_mode(args, _Logger())
     out = (tmp_path / "case7_scrubbed" / "x.txt").read_text()
-    assert "for user1 from" in out and f"/usr/sap/{sid.upper()}/D00" in out
+    assert "for user1 from" in out and "/usr/sap/DEV/D00" in out
+
+
+def test_verify_knows_the_administrator_that_stays(tmp_path):
+    """Another account that is put back is still reported."""
+    args = _args([tree(tmp_path / "case7", {
+        "pam.txt": "# /etc/passwd\nqx4adm:x:1001:79:SAP admin:/home/qx4adm:/bin/sh\njdoesmith:x:1002:100::/home/jdoesmith:/bin/sh\n",
+        "x.txt": "Accepted publickey for qx4adm from 192.0.2.7 port 22 ssh2\n/usr/sap/QX4/D00\n"})], tmp_path)
+    folder.run_folder_mode(args, _Logger())
+    out, maps = tmp_path / "case7_scrubbed", _saved_mapping(tmp_path)
+    assert "\nqx4adm:x:1001:79:SAP admin:/home/qx4adm:" in (out / "pam.txt").read_text()
+    assert verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1) == []
+    with open(str(out / "x.txt"), "a") as f:
+        f.write("Accepted publickey for kbrandt from 198.16.0.7 port 22 ssh2\n")
+    assert [f["value"] for f in verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)] == ["kbrandt"]
 
 
 @pytest.mark.parametrize("mode", ["file", "folder", "stdin"])
@@ -559,7 +577,7 @@ def test_a_scrubbed_folder_scrubbed_again_stays_as_it_is(tmp_path, monkeypatch, 
     gets pseudonyms that stand for nothing else."""
     monkeypatch.setattr(pipeline, "_PRESCAN_SEG_BYTES", 400)      # a big file has its header in the first piece only
     first = tree(tmp_path / "in" / "case7", dict(REPORT, **{"etc/hosts": HOSTS}, **SAP))
-    config = ScrubConfig(dataset_dir=str(tmp_path / "ds"), obfuscate_private_ip=private)
+    config = ScrubConfig(dataset_dir=str(tmp_path / "ds"), obfuscate_private_ip=private, obfuscate_sap_sid=True)
     folder.run_folder_mode(_args([first], tmp_path, jobs=jobs, cfg=config), _Logger())
     mapping = _mappings_file(tmp_path, _saved_mapping(tmp_path)) if known else None
     again = tmp_path / "in" / "case8"
@@ -839,6 +857,7 @@ CLOUD = {"a.txt": f"queue {AWS}/q1 {AWS}\nstarted at 555666777888 us, size 98765
 
 
 def scrubbed_cloud(tmp_path, name, **kw):
+    kw.setdefault("cfg", ScrubConfig(dataset_dir=str(tmp_path / "ds"), obfuscate_sap_sid=True))
     folder.run_folder_mode(_args([tree(tmp_path / name, CLOUD)], tmp_path, **kw), _Logger())
     return [(tmp_path / (name + "_scrubbed") / f).read_text() for f in CLOUD]
 
@@ -893,9 +912,9 @@ def test_the_accounts_stay_when_tokens_do(tmp_path):
 def test_verify_finds_what_is_put_back(tmp_path, with_mapping):
     scrubbed_cloud(tmp_path, "case1")
     out, maps = tmp_path / "case1_scrubbed", _saved_mapping(tmp_path) if with_mapping else {}
-    assert not verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)
+    assert not verify_scrubbed_folder(str(out), maps, config=ScrubConfig(obfuscate_sap_sid=True), jobs=1)
     tree(out, CLOUD)
-    found = [(f["file"], f["value"].lower()) for f in verify_scrubbed_folder(str(out), maps, config=ScrubConfig(), jobs=1)]
+    found = [(f["file"], f["value"].lower()) for f in verify_scrubbed_folder(str(out), maps, config=ScrubConfig(obfuscate_sap_sid=True), jobs=1)]
     everywhere = [("a.txt", v) for v in (AWS, AZURE, SPACE, "s01", "ab-hmc-one")] if with_mapping else []
     for name, value in everywhere + [("b.txt", v) for v in ("ab-hmc-one", AWS, AZURE, SPACE)]:
         assert [v for f, v in found if f == name and value in v], (name, value, found)

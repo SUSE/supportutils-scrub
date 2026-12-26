@@ -181,7 +181,7 @@ def test_lone_sap_log_loses_its_sid_like_it_would_inside_a_bundle(tmp_path):
     path = tmp_path / "sapstartsrv.log"
     path.write_text("starting SAPPRD instance for /usr/sap/PRD/SYS by prdadm\n")
 
-    _run(path, tmp_path)
+    _run(path, tmp_path, _preloaded_config=ScrubConfig(dataset_dir=str(tmp_path / "ds"), obfuscate_sap_sid=True))
 
     body = (tmp_path / "sapstartsrv_scrubbed.log").read_text()
     assert "PRD" not in body

@@ -164,7 +164,7 @@ def _stdin_args(tmp_path, mapping=None, **kw):
         verbose=False, mappings=str(m) if m else None, keywords=None,
         keyword_file=None, domain=None, username=None, hostname=None,
         no_mappings=False, _enc_passphrase=None, stream=False,
-        _preloaded_config=ScrubConfig(dataset_dir=str(tmp_path / 'ds')))
+        _preloaded_config=ScrubConfig(dataset_dir=str(tmp_path / 'ds'), obfuscate_sap_sid=True))
     for k, v in kw.items():
         setattr(ns, k, v)
     return ns

@@ -766,7 +766,7 @@ _CONFIG_GATES = {
     'cloud_token': lambda cfg: getattr(cfg, 'obfuscate_token', True),
     'auth':        lambda cfg: getattr(cfg, 'obfuscate_http_auth', True),
     'ldap_dn':     lambda cfg: getattr(cfg, 'obfuscate_ldap', True),
-    'sid':         lambda cfg: getattr(cfg, 'obfuscate_sap_sid', True),
+    'sid':         lambda cfg: getattr(cfg, 'obfuscate_sap_sid', False),
 }
 
 

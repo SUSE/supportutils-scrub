@@ -477,6 +477,10 @@ def _package_words(report_files, suse=False):
     return words
 
 
+def sap_admins(found, mappings):
+    return {sid.lower() + 'adm' for sid in (*found.sids, *found.agents, *(mappings.get('sid') or ())) if _valid(sid)}
+
+
 def extract_usernames(report_files, additional_usernames, mappings, found=None, config=None):
     for name in additional_usernames:
         if name.lower() in UsernameScrubber.COMMON_WORDS:
@@ -514,9 +518,8 @@ def extract_usernames(report_files, additional_usernames, mappings, found=None, 
     if found.samba:
         words = _package_words(report_files)
         all_usernames.extend(n for n in found.samba if '\\' in n or not ordinary(n))
-    # prdadm is the SID scrubber's, once PRD is known and one it takes
-    sids = {sid.lower() + 'adm' for sid in (*found.sids, *found.agents, *(mappings.get('sid') or ()))
-            if _valid(sid) and getattr(config, 'obfuscate_sap_sid', True)}
+    # prdadm goes with PRD: the SID scrubber's, or it stays like the SID
+    sids = sap_admins(found, mappings)
     all_usernames = [u for u in all_usernames if UsernameScrubber.account(u.rsplit('/', 1)[-1]).lower() not in sids]
     all_usernames.extend(additional_usernames)
     if found.taken:
@@ -576,7 +579,7 @@ def extract_sids(report_files, mappings, reclaim_agent=False, config=None, found
     substitutes the SID across ALL files.
     reclaim_agent: the Diagnostics Agent takes its SID back from a fake the
     mapping holds (--preload, before anything is scrubbed)."""
-    if config is not None and not getattr(config, 'obfuscate_sap_sid', True):
+    if config is not None and not getattr(config, 'obfuscate_sap_sid', False):
         return dict(mappings.get('sid', {}))
     scrubber = SIDScrubber(mappings=mappings, reclaim_agent=reclaim_agent)
     found = found or Names(_text_segments(report_files))
@@ -750,6 +753,8 @@ def learn_names(report_files, args, mappings, config=None, roots=(), found=None)
     # verify looks for mueller when mueller@corp.example.com was replaced
     state = mappings.get('state') or {}
     mappings['state'] = dict(state, own_domains=sorted(found.own.union(state.get('own_domains') or ())))
+    if not getattr(config, 'obfuscate_sap_sid', False):
+        mappings['state']['sap_admins'] = sorted(sap_admins(found, mappings).union(state.get('sap_admins') or ()))
     return domain_dict, tld_map, username_dict, hostname_dict
 
 

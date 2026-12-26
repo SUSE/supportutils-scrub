@@ -139,7 +139,9 @@ def test_a_sid_keeps_one_name_in_every_capture_of_the_case(tmp_path, sap_first):
                {"ps.txt": _AGENT_PS, "systemd.txt": _SYSTEMD})
     mapping = tmp_path / "shared.json"
     inputs = [sap, sc] if sap_first else [sc, sap]
-    preload_mode.run_preload_mode(_args(inputs, mapping, tmp_path), _Logger())
+    args = _args(inputs, mapping, tmp_path)
+    args._preloaded_config.obfuscate_sap_sid = True
+    preload_mode.run_preload_mode(args, _Logger())
 
     # then each capture is scrubbed on its own with the shared mapping, and
     # what its run learned is saved for the next one

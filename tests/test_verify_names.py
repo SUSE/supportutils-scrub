@@ -1313,11 +1313,11 @@ def test_our_own_name_does_not_speak_of_a_password(ours):
 
 def test_the_name_a_run_gave_to_an_sap_system(tmp_path):
     text = 'su - HA1\n/opt/run --sid HA1 --app --user HA1 --host HA1\n'
-    assert _verify(tmp_path, {'a.txt': text}, {'sid': {'S01': 'HA1'}}) == []
+    assert _verify(tmp_path, {'a.txt': text}, {'sid': {'S01': 'HA1'}}, obfuscate_sap_sid=True) == []
     # one that it did not replace, one that it left, and hosts
     for maps in {'sid': {'S01': 'HA2'}}, {}, {'sid': {'HA1': 'HA1'}}:
-        assert (USER, 'HA1') in _names(_verify(tmp_path, {'a.txt': text}, maps)), maps
-    assert (HOST, 'ha1') in _names(_verify(tmp_path, {'a.txt': 'ask jdoesmith@ha1\n'}, {'sid': {'S01': 'HA1'}}))
+        assert (USER, 'HA1') in _names(_verify(tmp_path, {'a.txt': text}, maps, obfuscate_sap_sid=True)), maps
+    assert (HOST, 'ha1') in _names(_verify(tmp_path, {'a.txt': 'ask jdoesmith@ha1\n'}, {'sid': {'S01': 'HA1'}}, obfuscate_sap_sid=True))
 
 
 @pytest.mark.parametrize('line', ['mysql -PWinter7ab', 'connect to 13.9.4.2 x', 'cn=user1,dc=ldap,DC=jupiter,DC=com'])

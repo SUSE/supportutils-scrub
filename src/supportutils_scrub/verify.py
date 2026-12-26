@@ -1847,6 +1847,7 @@ def verify_scrubbed_folder(folder_path, mappings, original_folder=None,
         'known': preserved_hostnames(config) | {
             str(name).lower() for key in ('hostname', 'domain', 'user', 'keyword', 'ldap_dn')
             for name in mappings.get(key) or ()} | {sid.lower() + 'adm' for sid in mappings.get('sid') or ()}
+        | set((mappings.get('state') or {}).get('sap_admins') or ())
         # as they are written: a host may be called ha1
         | {fake for sid, fake in (mappings.get('sid') or {}).items() if fake != sid},
         'own': (mappings.get('state') or {}).get('own_domains') or (),

@@ -164,6 +164,7 @@ def test_the_account_whose_home_or_file_is_in_the_output(tmp_path, given, path, 
             src.mkdir()
             (tmp_path / "x.txz").rename(src / "x.txz")
     args = _args([src], tmp_path, jobs=2 if form == "jobs" else 1)
+    args._preloaded_config.obfuscate_sap_sid = True
     if form == "txz":
         archive.run_archive_mode([str(src)], args, _Logger())
         [out] = tmp_path.glob("*_scrubbed.txz")
@@ -271,7 +272,7 @@ def test_the_name_of_a_file_given_on_its_own(tmp_path):
 def test_a_name_keeps_its_ending(name, scrubbed):
     seed = {"hostname": {"dbalpha": "host-1"}, "domain": {"example.org": "dom1.aaa"},
             "keyword": {"log.": "keyword_1", "xz": "keyword_2", "bed": "keyword_3", "network": "keyword_4"}, "sid": {"PRD": "HA1"}}
-    config = ScrubConfig()
+    config = ScrubConfig(obfuscate_sap_sid=True)
     assert scrub_name(name, build_chain(seed, config), config) == scrubbed
 
 

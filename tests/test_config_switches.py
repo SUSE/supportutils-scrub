@@ -2,6 +2,7 @@
 does not report it, the default still scrubs it."""
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -24,9 +25,9 @@ CASES = [
 ]
 
 
-def _run(tmp_path, switch, text, seed):
+def _run(tmp_path, switch, text, seed, value='no'):
     conf = tmp_path / 'scrub.conf'
-    conf.write_text(f'{switch} = no\n' if switch else '\n')
+    conf.write_text(f'{switch} = {value}\n' if switch else '\n')
     cfg = ConfigReader(str(conf)).read_config()
     chain = build_chain(dict(seed), cfg)
     out = FileProcessor(cfg, chain).process_text(text, logging.getLogger('t'), False)
@@ -56,11 +57,23 @@ def test_switched_off_no_word_is_taken_for_a_password(tmp_path, switch):
     assert [f['category'] for f in found[True]] == ['unlisted password'] and found[False] == []
 
 
-@pytest.mark.parametrize('switch,text,value,seed', CASES)
+@pytest.mark.parametrize('switch,text,value,seed', [c for c in CASES if c[0] != 'obfuscate_sap_sid'])
 def test_by_default_the_value_is_scrubbed(tmp_path, switch, text, value, seed):
     out, findings = _run(tmp_path, None, text, seed)
     assert value not in out, out
 
+
+def test_a_sap_system_id_is_scrubbed_only_when_it_is_switched_on(tmp_path):
+    text, seed = 'cd /usr/sap/QX1/HDB00\n', {'sid': {'QX1': 'S01'}}
+    assert _run(tmp_path, None, text, seed) == (text, [])
+    out, findings = _run(tmp_path, 'obfuscate_sap_sid', text, seed, 'yes')
+    assert 'QX1' not in out and findings == []
+
+
+def test_the_shipped_configuration_has_the_defaults_of_the_program():
+    shipped = ConfigReader(str(Path(__file__).parents[1] / 'config/supportutils-scrub.conf')).read_config()
+    assert vars(shipped) == vars(ScrubConfig())
+    assert not shipped.obfuscate_sap_sid
 
 
 def test_with_email_off_a_url_login_that_is_an_address_is_still_a_credential(tmp_path):
