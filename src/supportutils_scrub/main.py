@@ -1,7 +1,7 @@
 import sys
 
-SCRIPT_VERSION = "1.15"
-SCRIPT_DATE = "2026-12-18"
+SCRIPT_VERSION = "1.16"
+SCRIPT_DATE = "2026-12-26"
 
 EXIT_OK           = 0   # success
 # fatal error. supportconfig -j calls with --quiet: on 1 it packs the original

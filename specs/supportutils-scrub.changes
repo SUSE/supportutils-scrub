@@ -1,4 +1,26 @@
 -------------------------------------------------------------------
+Sat Dec 26 20:38:47 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.16
+  + A long, random looking password, key or token is replaced in
+    every file of a run once one of them has named it; short ones
+    are replaced where they are named, as before
+  + The numbers of AWS accounts and of Azure subscriptions, tenants
+    and workspaces are found in more forms and then replaced in
+    every file
+  + The SAP system ID in an escaped unit name of systemd (\x2d) and
+    the host name of an IBM management console (HscHostName=) are
+    replaced
+  + A format string, the address of a token, the name of a
+    temporary file and the text around isql are no longer taken for
+    a password, so --verify does not report every line with them
+  + --verify no longer reports the accounts and comments in units
+    and udev rules below /usr/lib, the targets of fontconfig and
+    the instances of template units
+  + Less work for each text: patterns whose words are not in it are
+    skipped
+
+-------------------------------------------------------------------
 Sat Dec 26 12:09:19 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.15
