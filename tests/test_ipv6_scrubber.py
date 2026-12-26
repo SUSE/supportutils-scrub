@@ -245,9 +245,8 @@ def test_the_addresses_of_a_site_stay_in_its_networks(det):
 
 
 def test_many_networks_take_linear_time():
-    v6, _ = _with_mac()
     text = "".join("from 2001:%x:%x::7\n" % (0x1000 + i // 1000, i % 1000) for i in range(8000))
-    assert takes_linear_time(v6.scrub, text)
+    assert takes_linear_time(lambda text: _with_mac()[0].scrub(text), text)     # an old one knows half of them
 
 
 def test_a_line_of_dots_and_colons_takes_linear_time():

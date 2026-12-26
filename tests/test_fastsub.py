@@ -291,20 +291,23 @@ def test_start_literals_for_a_word_list():
 
 def takes_linear_time(work, text, limit=2):
     """True when work(text) ends in time. A busy machine takes longer, but then
-    for half of the text too, where a pattern that backtracks is four times as fast."""
+    for half of the text too, where a pattern that backtracks is four times as fast.
+    When it was busy for a moment only, the next round is right."""
     def seconds(part):
         start = time.process_time()
         work(part)
         return time.process_time() - start
-    took = seconds(text)
-    return took < limit or took < 3 * seconds(text[:len(text) // 2])
+    def in_time():
+        took = seconds(text)
+        return took < limit or took < 3 * seconds(text[:len(text) // 2])
+    return any(in_time() for _ in range(3))
 
 
-@pytest.mark.parametrize('power, linear', [(1, True), (2, False)])
-def test_a_busy_machine_is_no_slow_pattern(monkeypatch, power, linear):
-    clock = [0]
+@pytest.mark.parametrize('power, busy, linear', [(1, 0, True), (1, 900, True), (2, 0, False), (2, 90000, False)])
+def test_a_busy_machine_is_no_slow_pattern(monkeypatch, power, busy, linear):
+    clock, moment = [0], [busy]
     def work(text):
-        clock[0] += len(text) ** power
+        clock[0] += len(text) ** power + moment.pop() if moment else len(text) ** power
     monkeypatch.setattr(time, 'process_time', lambda: clock[0])
     assert takes_linear_time(work, 'a' * 100) is linear
 
