@@ -1,4 +1,30 @@
 -------------------------------------------------------------------
+Sat Dec 26 12:09:19 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.15
+  + Domains, hosts and users are learned from every text of a
+    supportconfig before the scrub, in every mode, and no longer
+    from a few files only: also second domains, account lists,
+    commands of the audit log, prompts and recorded sessions
+  + Users, hosts and keywords are replaced in the names of files,
+    folders and archives too
+  + Mail addresses, passwords, tokens, private keys, serial numbers
+    and MAC addresses are found in many more forms, also a MAC
+    address without separators or inside an IPv6 address
+  + --verify reports names and passwords the run did not know
+    ("unlisted ..."); these alone end with exit code 2
+  + With --quiet a run that failed ends with exit code 3
+  + Files that are not text (journals, captures, databases, memory
+    dumps) are removed from the output and named
+  + Without --jobs the tool takes as many processes as the machine
+    can spare: up to half of the CPUs and 16, with 500 MB of free
+    memory for each. More than one process makes hash-based
+    pseudonyms, as --jobs does; --jobs 1 counts them up as before
+  + Big files are shared between the processes, and log lines that
+    differ only in time, process and plain numbers are read once
+    (not by --verify)
+
+-------------------------------------------------------------------
 Fri Dec 18 10:50:14 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.14.1

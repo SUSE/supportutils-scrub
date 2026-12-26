@@ -1,6 +1,6 @@
 import sys
 
-SCRIPT_VERSION = "1.14.1"
+SCRIPT_VERSION = "1.15"
 SCRIPT_DATE = "2026-12-18"
 
 EXIT_OK           = 0   # success
