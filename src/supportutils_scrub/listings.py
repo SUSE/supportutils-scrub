@@ -17,9 +17,10 @@
 import re
 from array import array
 from bisect import bisect_left
-from collections import Counter
+from collections import Counter, defaultdict
 from functools import lru_cache
-from itertools import chain
+from itertools import accumulate, chain
+from operator import itemgetter
 
 _PATH = r'/(?:sys|proc)/[\w./:+~-]*'
 _ROW_RE = re.compile(
@@ -176,12 +177,12 @@ def _short_log(text, terms=(), keep=frozenset()):
 
 
 def _study(row):
-    """What the shape of a line says of every line like it: (where its host
-    stands, where the digits that must be the same, whether it goes on with the
-    line above, whether it leads nowhere). () for what is no line of a log."""
+    """What the shape of a line says of every line like it: (what takes its host
+    and the digits that must be the same out of it, whether it goes on with the
+    line above, whether it leads nowhere). None for what is no line of a log."""
     m = _TIMED_RE.match('\n' + row + '\n')
     if not m:
-        return ()
+        return None
     said, at = m.group(5), m.start(5) - 1
     free = [(0, m.end(1) - 1)]
     if m.group(4):
@@ -190,12 +191,19 @@ def _study(row):
         start, stop = n.span(n.lastindex)
         if said.endswith(_COUNTED, 0, start) or not _NAMED_RE.search(said, max(0, start - 30), start):
             free.append((at + start, at + stop))
+    host = slice(m.start(2) - 1, m.end(2) - 1)
     same = []
     for (_, start), (stop, _) in zip(free, free[1:] + [(len(row), 0)]):
         digits = [d.start() for d in re.finditer('[0-9]', row[start:stop])]
         if digits:
             same.append(slice(start + digits[0], start + digits[-1] + 1))
-    return slice(m.start(2) - 1, m.end(2) - 1), same, bool(_BELOW_RE.match(said)), not _LEADS_RE.search(said[-30:])
+    # of one place itemgetter makes no tuple
+    return itemgetter(host, *same or [host]), bool(_BELOW_RE.match(said)), not _LEADS_RE.search(said[-30:])
+
+
+# {shape of a line: what _study() says of it}: the pieces of a log share theirs
+_shapes = {}
+_MAX_SHAPES = 1 << 14
 
 
 @lru_cache(1 << 16)
@@ -218,64 +226,71 @@ def _short_rows(text, terms=()):
     if len(text) < _LOG_WORTH or any('\n' in term for term in terms):
         return None
     try:
-        shape, odd = text.encode('latin-1'), False
-    except UnicodeEncodeError:
-        shape, odd = text.encode('latin-1', 'replace'), True
+        shape, shapes, odd = text.encode('latin-1'), _shapes, False
+    except UnicodeEncodeError:              # a ? can be any character: such a shape is this text's own
+        shape, shapes, odd = text.encode('latin-1', 'replace'), {}, True
+    shape = shape.translate(_NO_DIGITS)
+    if b'00:00:00' not in shape:
+        return None
+    rows, forms = text.split('\n'), shape.split(b'\n')
+    ends = list(accumulate(map(len, rows)))         # without the line ends
     read = _lines_with(terms, text)
-    shapes, seen, hosts = {}, {}, {}
+    hosts, known = {}, set()                # known: three lines make a host known
+    seen = defaultdict(dict)
     cuts, firsts = [], []                   # firsts: where the line begins that one repeats
-    start, above, plain, waits = 0, None, False, None
-    for row, form in zip(text.split('\n'), shape.translate(_NO_DIGITS).split(b'\n')):
-        says = shapes.get(form)
-        if says is None:
+    above, plain, waits, last = None, False, None, -1
+    for i, (row, form) in enumerate(zip(rows, forms)):
+        try:
+            says = shapes[form]
+        except KeyError:
             says = shapes[form] = _study(row)
-        if waits is not None:
-            if says and start:              # the line in front of another text is read
-                if cuts and cuts[-1][1] == waits:
-                    cuts[-1][1] = start - 1
-                    firsts[-1].append(first)
-                else:
-                    cuts.append([waits, start - 1])
-                    firsts.append([first])
-            waits = None
-        if says and start:
-            host, same, below, nowhere = says
-            key = (form, *[row[part] for part in same]) if same else form
-            if read and start in read or odd and b'?' in form:
-                key = row
-            line = (above, key) if below else key
-            above = key
-            first = seen.get(line)
-            host = row[host]
-            if first is None:
-                seen[line] = start
-            elif plain and hosts[host] > 2:
-                waits = start - 1
-            if waits is None:
-                hosts[host] = hosts.get(host, 0) + 1        # three lines make a host known
-            plain = nowhere
-        else:
-            plain = False
-        start += len(row) + 1
+        if says is None or not i:
+            plain, waits = False, None
+            continue
+        if waits is not None:               # the line in front of another text is read
+            if last != i - 2:
+                cuts.append(i - 1)
+                firsts.append([])
+            firsts[-1].append(waits)
+            last, waits = i - 1, None
+        pick, below, nowhere = says
+        key = pick(row)
+        host = key[0]
+        if read and ends[i - 1] + i in read or odd and b'?' in form:
+            key = row
+        line = (above, key) if below else key
+        above = pick, key
+        alike = seen[pick]
+        first = alike.get(line)
+        if first is None:
+            alike[line] = ends[i - 1] + i
+        elif plain and host in known:
+            waits = first
+        if waits is None and host not in known:
+            hosts[host] = hosts.get(host, 0) + 1
+            if hosts[host] > 2:
+                known.add(host)
+        plain = nowhere
+    if len(shapes) > _MAX_SHAPES:
+        shapes.clear()
+    cuts = [[ends[i - 1] + i - 1, ends[i + len(run) - 1] + i + len(run) - 1] for i, run in zip(cuts, firsts)]
     if sum(b - a for a, b in cuts) < len(text) >> 3:
         return None
     return Rows(text, cuts, firsts)
 
 
 def _plan(before, after):
-    """after, which was made of before, as [text, place of a number in before,
-    text, ...]: so a line with other numbers is made. None: one was changed."""
+    """What was changed in before, as [(start, end, what stands there now, what
+    did before)]: so a line with other numbers is made. None: a number was changed."""
     old, new = ([m.span(m.lastindex) for m in _NUMBER_RE.finditer(row)] for row in (before, after))
     if [before[a:b] for a, b in old] != [after[a:b] for a, b in new]:
         return None
-    plans = []
-    for row, places in ((before, old), (after, new)):
-        plan, end = [], 0
-        for (a, b), (c, d) in zip(old, places):
-            plan += row[end:c], slice(a, b)
-            end = d
-        plans.append(plan + [row[end:]])
-    return plans
+    plan, end, stop = [], 0, 0
+    for (a, b), (c, d) in zip(old + [(len(before),) * 2], new + [(len(after),) * 2]):
+        if before[end:a] != after[stop:c]:
+            plan.append((end, a, after[stop:c], before[end:a]))
+        end, stop = b, d
+    return plan
 
 
 class Listing:
@@ -458,10 +473,13 @@ class Rows(Listing):
                     if first in plans:
                         if plans[first] is None:
                             return None
-                        old, new = ([rows[i][part] if type(part) is slice else part for part in plan] for plan in plans[first])
-                        if ''.join(old) != rows[i]:         # more than its numbers is not the same
-                            return None
-                        rows[i] = ''.join(new)
+                        row, end, made = rows[i], 0, []
+                        for a, b, new, was in plans[first]:
+                            if row[a:b] != was:             # more than its numbers is not the same
+                                return None
+                            made += row[end:a], new
+                            end = b
+                        rows[i] = ''.join(made) + row[end:]
                 run = '\n'.join(rows)
             out += run, after
         return ''.join(out)

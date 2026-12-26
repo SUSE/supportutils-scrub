@@ -819,6 +819,6 @@ def test_what_can_only_be_a_password_behind_p_of_any_script(quote):
 
 @pytest.mark.parametrize("line", [
     "run.sh -p '8080:80' x", "run.sh -p '/Srv/data1' x", "run.sh -p 'Release2026' x", "run.sh -p Web07@Host1 x",
-    "ps -p '1234' x", "$token = lc($Token7);", "x: if (lc($token) eq 1)", "run.sh -p Web07@Host1/x y", 'mkdir -p "$Dir1/@x" x', "nft -p 'Tcp7 @all' x", "run.sh -p '${Pw1}@x' x", "run.sh -p 'Pw7@x' x"])
+    "ps -p '1234' x", "$token = lc($Token7);", "x: if (lc($token) eq 1)", "run.sh -p Web07@Host1/x y", "run.sh --no-p Winter7@2026 x", 'mkdir -p "$Dir1/@x" x', "nft -p 'Tcp7 @all' x", "run.sh -p '${Pw1}@x' x", "run.sh -p 'Pw7@x' x"])
 def test_another_value_behind_p_of_a_script(line):
     assert PasswordScrubber().scrub(line) == line

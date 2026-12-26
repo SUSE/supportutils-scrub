@@ -2,7 +2,7 @@
 
 import re
 from bisect import bisect_right
-from itertools import islice
+from itertools import chain, islice
 
 from supportutils_scrub import fastsub, listings
 from supportutils_scrub.domain_scrubber import (
@@ -828,7 +828,7 @@ class Names:
             self.place(name)
         settings = self.loose or not log or base in _LOGS_AND_SETTINGS
         found = hosts_in_settings(text) if settings else hosts_in_commands(text)
-        for name, _ in [*found, *typed]:
+        for name in dict.fromkeys(name for name, _ in chain(found, typed)):
             if not _is_file_name(name):
                 self.place(name)
 
@@ -876,9 +876,7 @@ class Names:
             self.own_names(base, text)
         for m in fastsub.giter(_DC_RE, text):
             self.place(_dc_to_domain(m.group(1)))
-        for name in _named_in_places(text):
-            self.place(name)
-        for name in _named_in_settings(text):
+        for name in dict.fromkeys(chain(_named_in_places(text), _named_in_settings(text))):
             self.place(name)
         for rx in _PEERS.values() if self.loose else filter(None, [_PEERS.get(base)]):
             for m in rx.finditer(text):

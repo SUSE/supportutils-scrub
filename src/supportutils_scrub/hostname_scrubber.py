@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 from supportutils_scrub.scrubber import Scrubber, dash_forms
-from supportutils_scrub.fastsub import LETTERS, WordList, gsub, key
+from supportutils_scrub.fastsub import LETTERS, WordList, giter, gsub, key
 from supportutils_scrub.domain_scrubber import CUT_NAME_RE, is_preserved_domain
 from supportutils_scrub.username_scrubber import ROLE_WORDS, UsernameScrubber
 
@@ -50,7 +50,7 @@ _INSTALLER = frozenset("alpine arch builder centos computer debian devel example
 _ACTIONS = {"starting", "started", "stopping", "stopped", "restarting", "reloading", "running", "killing", "killed"}
 _TIME_ZONES = frozenset("UTC GMT CET CEST MEZ MESZ EET EEST WET WEST BST IST MSK EST EDT CST CDT MST MDT PST PDT "
                         "JST KST HKT SGT AEST AEDT".split())
-_JOURNAL_HOST_RE = re.compile(r'\b_HOSTNAME["\']?[ \t]*[=:][ \t]*["\']?' + _LOG_HOST)
+_JOURNAL_HOST_RE = re.compile(r'_HOSTNAME(?<!\w_HOSTNAME)["\']?[ \t]*[=:][ \t]*["\']?' + _LOG_HOST)
 _SET_HOST_RE = re.compile(r'(?:Hostname set|Set hostname) to <' + _LOG_HOST + '>')
 
 
@@ -203,6 +203,16 @@ def preserved_hostnames(config=None):
         extra = getattr(config, "hostname_preserve", "") or ""
     names = {n.strip().lower() for n in extra.split(",") if n.strip()}
     return {n.lower() for n in WELL_KNOWN_HOSTNAMES} | names
+
+
+# What a cluster writes about its nodes, see cluster_names()
+_CIB_NODE_RE = re.compile(r'<node\b[^>]{0,999}\buname="([^"]+)"')
+_NODE_STATUS = (re.compile(r'(?m)^[ \t]*\*\s*Node\s+(\w[\w.-]*)\s*:'), re.compile(r'(?m)^[ \t]*Node\s+(\w[\w.-]*)\s+\(\d+\)'))
+_MEMBERS_RE = re.compile(r'(?m)^[ \t]*(?:\*[ \t]*)?(?:(?:Guest|Remote)?(?:Online|OFFLINE)|Standby)\s*:\s*\[([^\]]{0,4000})\]')
+_SBD_SLOT_RE = re.compile(r'(?m)^\d+\t([\w.-]+)\t(?:clear|test|reset|off|exit|crashdump)\b')
+_HANA_VHOST_RE = re.compile(r'\bhana_\w{3}_vhost(?:" value="|\s*[:=]\s*"?)([\w.-]+)')
+_FENCED_RE = re.compile(r'\bpcmk_host_(?:list|map)(?:=|"[^>\n]{0,99}?\bvalue=)(?:"([^"\n]*)|([\w.,:;-]+))')
+_CRMSH_NODE_RE = re.compile(r'(?m)^node (?:\d+: ([\w.-]+)|([\w.-]+)(?=:| \\$))(?::\w+)?(?=[ \t]*\\?$)')
 
 
 class HostnameScrubber(Scrubber):
@@ -367,35 +377,30 @@ class HostnameScrubber(Scrubber):
         for name in re.sub(r'(?m)^#.*', '', text).split() if members else ():
             take(name)
         # the CIB's own node table
-        for m in re.finditer(r'<node\b[^>]{0,999}\buname="([^"]+)"', text):
+        for m in giter(_CIB_NODE_RE, text):
             take(m.group(1))
         # status output. The bullet is required: the same tool prints "Node
         # List:" and "Node Attributes:" as section headings, and a pattern
         # reading "Node <word>:" harvested List and Attributes from a real
         # capture. The parenthesised form carries a node id instead.
-        for m in re.finditer(r"^[ \t]*\*\s*Node\s+(\w[\w.-]*)\s*:",
-                             text, re.MULTILINE):
-            take(m.group(1))
-        for m in re.finditer(r"^[ \t]*Node\s+(\w[\w.-]*)\s+\(\d+\)",
-                             text, re.MULTILINE):
-            take(m.group(1))
+        for rx in _NODE_STATUS:
+            for m in giter(rx, text):
+                take(m.group(1))
         # bracketed membership lines, bulleted in current output and bare in
         # older versions
-        for m in re.finditer(r"^[ \t]*(?:\*[ \t]*)?(?:(?:Guest|Remote)?(?:Online|OFFLINE)|Standby)\s*:\s*"
-                             r"\[([^\]]{0,4000})\]", text, re.MULTILINE):
+        for m in giter(_MEMBERS_RE, text):
             # erpguest@web01: where a guest runs
             for word in re.split(r'[\s@]+', m.group(1)):
                 take(word)
         # who had a slot on the sbd device; the virtual host of an SAP HANA node
-        for m in re.finditer(r"^\d+\t([\w.-]+)\t(?:clear|test|reset|off|exit|crashdump)\b"
-                             r'|\bhana_\w{3}_vhost(?:" value="|\s*[:=]\s*"?)([\w.-]+)', text, re.MULTILINE):
-            take(m.group(1) or m.group(2))
+        for m in sorted([*giter(_SBD_SLOT_RE, text), *giter(_HANA_VHOST_RE, text)], key=lambda m: m.start()):
+            take(m.group(1))
         # the nodes a fencing device reaches, and its names for them
-        for m in re.finditer(r'\bpcmk_host_(?:list|map)(?:=|"[^>\n]{0,99}?\bvalue=)(?:"([^"\n]*)|([\w.,:;-]+))', text):
+        for m in giter(_FENCED_RE, text):
             for word in re.split(r'[\s,:;]+', m.group(1) or m.group(2)):
                 take(word)
         # crmsh's own way to write them
-        for m in re.finditer(r'^node (?:\d+: ([\w.-]+)|([\w.-]+)(?=:| \\$))(?::\w+)?(?=[ \t]*\\?$)', text, re.MULTILINE):
+        for m in giter(_CRMSH_NODE_RE, text):
             take(m.group(1) or m.group(2))
         # corosync nodelist, scoped: `name:` outside it means many things
         end = 0

@@ -478,7 +478,7 @@ def _counts(low):
 
 # Once so many literals were looked for in one text, a list of its words says
 # faster of most others that they are not in it.
-_MANY = 8
+_MANY = 20
 _MAX_WORDS = 1 << 18
 _LETTERS = bytes(c if 97 <= c <= 122 else 32 for c in range(256))
 _MARKS = '0123456789!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~'

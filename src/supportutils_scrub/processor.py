@@ -513,7 +513,6 @@ def drop_codes(text):
 # The audit system writes a value that holds a blank, a zero byte or a quote
 # in upper-case hex (proctitle=, sudo's cmd=, an argument of EXECVE), and a
 # socket address (saddr=) always.
-_AUDIT_RE = re.compile(r'audit')
 _AUDIT_HEX_RE = re.compile(r'=((?:[0-9A-F]{2}){4,})(?![0-9A-Za-z])')
 _ENCODED_FOR_RE = re.compile(r'[^!#-~]')
 # the family is little endian or, on s390x, big endian
@@ -527,7 +526,11 @@ _FROM_LINE = str.maketrans('\t\v', '\0\n')
 
 def _audit_spans(text):
     """The lines of text that are audit records."""
-    return fastsub.line_spans(text, (m.start() for m in _AUDIT_RE.finditer(text)))
+    found, at = [], text.find('audit')
+    while at != -1:
+        found.append(at)
+        at = text.find('audit', at + 5)
+    return fastsub.line_spans(text, found)
 
 
 def _audit_says(code):

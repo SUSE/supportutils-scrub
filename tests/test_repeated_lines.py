@@ -233,3 +233,32 @@ def test_random_logs_with_numbers(tmp_path, monkeypatch):
         lines = [rnd.choice(['app[%d]: ', 'app: ', 'sshd[%d]: ']) + ' '.join(rnd.choice(words) for _ in range(rnd.randrange(2, 9))) for _ in range(40)]
         (tmp_path / str(turn)).mkdir()
         _same(tmp_path / str(turn), monkeypatch, _numbered_log(lines * 5, seed=turn, times=900))
+
+
+def test_a_shape_is_remembered_but_not_for_another_character():
+    # both are a ? in the shape: the blanks begin a row that goes with the line above, the signs do not
+    text = '\n'.join(f'Dec 26 10:{n // 60:02}:{n % 60:02} web01 {"up" if n % 2 else "down"}\nDec 26 10:00:00 web01 a:%s{"b" * 40}'
+                     for n in range(900)) + '\n'
+    signs, blanks = text.replace('%s', '\u20ac\u20ac'), text.replace('%s', '\u2003\u2003')
+    listings._shapes.clear()
+    alone = listings.shorten(signs, numbers=True).text
+    listings._shapes.clear()
+    assert listings.shorten(blanks, numbers=True).text.count('\n') > alone.count('\n')
+    assert listings.shorten(signs, numbers=True).text == alone
+
+
+def test_the_remembered_shapes_do_not_pile_up(monkeypatch):
+    monkeypatch.setattr(listings, '_MAX_SHAPES', 10)
+    text = _log([], iso=True)
+    words = '\n'.join(re.sub('[0-9]', '', f'{n:b}'.replace('1', 'x').replace('0', 'y')) for n in range(200))
+    assert listings.shorten(text + words + '\n', numbers=True) and len(listings._shapes) <= 10
+
+
+def test_a_line_that_differs_where_the_first_was_changed_is_read():
+    lines = ['Dec 26 10:00:00 web01 app: rx 1', 'Dec 26 10:00:01 web01 app: rx 2', 'end']
+    ends = [len(lines[0]), len(lines[0]) + 1 + len(lines[1])]
+    rows = listings.Rows('\n'.join(lines), [ends], [[0]])
+    changed = rows.text.replace('web01', 'host-1')
+    assert rows.restore(changed, None) == '\n'.join(lines).replace('web01', 'host-1')
+    rows = listings.Rows('\n'.join(lines).replace('01 web01', '01 web02'), [ends], [[0]])
+    assert rows.restore(changed, None) is None

@@ -77,7 +77,8 @@ _STAMP = r'(?:20\d\d-\d\d-\d\d[T ]|[A-Z][a-z]{2} [ \d]\d )\d\d:\d\d:\d\d'
 _ROW = (r'(?:[\w.\\-]{1,99}@[\w.-]{1,99}[ :]|[\w.-]{1,99}:~|\[[\w.\\-]{1,99}[@\]]|\d{1,5} (?:MD5|SHA\d*|AES\w*|M)\s'
         r'|(?![\da-f]{2,4}:[\da-f]{2}[:.])[^\s:"\'<]{1,99}:[^\s:]{1,99}:[^\s:]|[\w.@-]{1,99} : (?:[A-Z]{3,5}|PKCS\d+) )')
 _LEAD_RE = re.compile(
-    r'\n(?=[^\n])(?:(?!/(?:sys|proc|dev|devices)/)(?=[\w./+@-]{1,999}[:-])(?:(?:(?:\.{0,2}/|[\w.+@-]{1,99}/)[^\s:]{1,999}?|[\w.+@-]{1,99}\.(?:conf|cfg|cnf|ini|ya?ml|xml|json|txt|log|out|sh|env)'
+    # most lines are those of a log, which have no lead, unless it is a container's
+    r'\n(?=[^\n])(?!' + _STAMP + r'(?:[.,]\d{1,9})?(?:Z|[+-]\d\d:?\d\d)? (?!std(?:out|err) ))(?:(?!/(?:sys|proc|dev|devices)/)(?=[\w./+@-]{1,999}[:-])(?:(?:(?:\.{0,2}/|[\w.+@-]{1,99}/)[^\s:]{1,999}?|[\w.+@-]{1,99}\.(?:conf|cfg|cnf|ini|ya?ml|xml|json|txt|log|out|sh|env)'
     r'|passwd|shadow|hosts|fstab|sudoers|exports)(?::(?:\d{1,9}:)?|-\d{1,9}-)|[\w.+@-]{1,255}?(?::(?:\d{1,9}:)?|-(?:\d{1,9}-)?)(?=' + _STAMP + '))'
     r'|[ \t]{0,20}(?![ \t])(?:\d{1,9}(?:\t|:(?!\d\d(?! (?:MD5|SHA|AES|M ))))|(?:\d{1,9}[-: \t][ \t]{0,20}(?![ \t]))?(?<=[-: \t])(?=' + _STAMP + r'|(?<=[ \t])' + _ROW + '))'
     r'|\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:\d\d) std(?:out|err) [FP] '                         # of a container

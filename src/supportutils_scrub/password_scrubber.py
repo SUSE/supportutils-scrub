@@ -1150,7 +1150,7 @@ def _behind_leads(text):
 
 # behind -p of a script no table knows: with a sign, a digit and both kinds of letters, but not user@host
 _ANY_SCRIPT_RE = re.compile(
-    r'(?<=[ \t]-p )(["\']?)(?=[^\s"\']*\d)(?=[^\s"\']*[a-z])(?=[^\s"\']*[A-Z])(?=[^\s"\']*[@#!%&*?+^~])'
+    r'-p (?<=[ \t]-p )(["\']?)(?=[^\s"\']*\d)(?=[^\s"\']*[a-z])(?=[^\s"\']*[A-Z])(?=[^\s"\']*[@#!%&*?+^~])'
     r'(?!(?<!["\'])[\w.-]+@[A-Za-z])([\w@#!%&*?+^~.-]{8,64})\1(?![^\s"\';)])')
 
 
