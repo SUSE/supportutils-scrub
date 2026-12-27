@@ -233,6 +233,8 @@ def _short_rows(text, terms=()):
     if b'00:00:00' not in shape:
         return None
     rows, forms = text.split('\n'), shape.split(b'\n')
+    if sum(map(len, set(forms))) > len(text) - (len(text) >> 3):    # a line repeats one of its shape
+        return None
     ends = list(accumulate(map(len, rows)))         # without the line ends
     read = _lines_with(terms, text)
     hosts, known = {}, set()                # known: three lines make a host known

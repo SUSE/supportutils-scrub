@@ -262,3 +262,17 @@ def test_a_line_that_differs_where_the_first_was_changed_is_read():
     assert rows.restore(changed, None) == '\n'.join(lines).replace('web01', 'host-1')
     rows = listings.Rows('\n'.join(lines).replace('01 web01', '01 web02'), [ends], [[0]])
     assert rows.restore(changed, None) is None
+
+
+def test_no_line_is_studied_where_too_few_can_repeat(monkeypatch):
+    """A log of nothing but new lines is read at the speed of any other text."""
+    rnd = random.Random(7)
+    word = lambda: ''.join(rnd.choice('abcdefghijklmnop') for _ in range(9))
+    new = ['Dec 20 09:%02d:11 web01 app[%d]: %s %s %s' % (n % 60, n, word(), word(), word()) for n in range(3000)]
+    same = ['Dec 20 09:%02d:11 web01 app[%d]: session %d opened' % (n % 60, n + 1000, n + 1000) for n in range(700)]
+    studied = []
+    study = listings._study
+    monkeypatch.setattr(listings, '_study', lambda row: studied.append(row) or study(row))
+    monkeypatch.setattr(listings, '_shapes', {})
+    assert listings._short_rows('\n'.join(new) + '\n') is None and not studied
+    assert listings._short_rows('\n'.join(new + same) + '\n') is not None and studied
