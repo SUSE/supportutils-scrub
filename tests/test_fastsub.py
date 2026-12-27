@@ -82,8 +82,8 @@ LINES = [
     'mail from john.doe@corp.example.com.', 'unit x@y.service', 'root@localhost', 'A.B@Example.COM',
     'CN=John Smith,OU=People,DC=corp,DC=example,DC=com', 'cn=admin+ou=ops, dc=corp, dc=example',
     # SAP
-    '/usr/sap/SEP/D00/work', 'rsc_SAPHana_SEP_HDB00', 'SAPSEP_00', 'sepadm 1234', 'SEP_ASCS01',
-    'SAPSYSTEMNAME = SEP', '/sapmnt/SEP/profile', 'DAA_SMDA98_host', '/usr/sap/DAA/SMDA98',
+    '/usr/sap/QX4/D00/work', 'rsc_SAPHana_QX4_HDB00', 'SAPQX4_00', 'qx4adm 1234', 'QX4_ASCS01',
+    'SAPSYSTEMNAME = QX4', '/sapmnt/QX4/profile', 'DAA_SMDA98_host', '/usr/sap/DAA/SMDA98',
     # addresses
     'addr 10.1.2.3 up', 'net 192.168.1.0/24 dev', 'dns 8.8.8.8.', 'range 1.2.3.4-1.2.3.9/24',
     'version 1.2.3.4', '4.3.2.1.in-addr.arpa', '3.2.1.IN-ADDR.ARPA', 'kernel 5.14.21.150400.24',

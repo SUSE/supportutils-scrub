@@ -1,10 +1,10 @@
 # sid_scrubber.py
 #
-# Scrubs SAP System IDs (SIDs) -- e.g. "SEP" -- from supportconfig / crm_report
+# Scrubs SAP System IDs (SIDs) -- e.g. "QX4" -- from supportconfig / crm_report
 # data. A SID leaks pervasively: as the bare token, in /usr/sap/<SID>, /sapmnt/<SID>,
 # SAP<SID> env/profile names, pacemaker resources (rsc_SAP_<SID>_D00) and the
 # <sid>adm system user. supportutils-scrub historically did not scrub it, so a real
-# customer SID survived into "scrubbed" output (found on SFSC01846075: SEP in 56+ files).
+# customer SID survived into "scrubbed" output.
 #
 # Safety: a SID is only 3 chars, so scrubbing every 3-letter uppercase token would be
 # catastrophic. We therefore DISCOVER SIDs only from strong, SAP-specific contexts and
@@ -173,8 +173,8 @@ class SIDScrubber(Scrubber):
     def scrub(self, text: str) -> str:
         # One pass, so a fake that is also a real SID (PRD -> HA1 next to a
         # real HA1) is never rewritten a second time. Underscore counts as a
-        # boundary, so the standalone branch catches SEP, SEP_D00,
-        # /usr/sap/SEP and rsc_SAP_SEP_D00. An agent maps to itself.
+        # boundary, so the standalone branch catches QX4, QX4_D00,
+        # /usr/sap/QX4 and rsc_SAP_QX4_D00. An agent maps to itself.
         sids = [s for s, fake in self.sid_dict.items() if fake != s]
         if not sids:
             return text
