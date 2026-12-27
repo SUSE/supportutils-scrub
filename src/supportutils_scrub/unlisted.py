@@ -16,7 +16,7 @@ from supportutils_scrub.learn import (
     _MOUNTED_RE, _NO_DOMAIN, PERSON, Names, _in_front, _line_before, apart, as_commands, as_lines, etc_path,
     hosts_in_places, hosts_in_settings,
 )
-from supportutils_scrub.password_scrubber import _is_placeholder
+from supportutils_scrub.password_scrubber import _is_placeholder, login_pairs
 from supportutils_scrub.processor import join_trace_rows
 from supportutils_scrub.scrubber import AT, bare_lines, is_pseudonym
 from supportutils_scrub.trie_re import build_trie_pattern
@@ -174,6 +174,32 @@ _SECRETS = tuple(map(re.compile, (
     r'(?i:passw(?:or)?d|passphrase|secret|psk|community)["\']?[ \t]+["\']?' + _PLAIN)))
 # A number, a cache of Kerberos.
 _NO_SECRET_RE = re.compile(r'0x[\da-fA-F]{1,16}$|(?:KEYRING|persistent):|[\w@.-]+\.(?:service|socket|path|target|timer|mount|slice|scope|device)$')
+# What is no password behind a login: a group, a row of passwd, a SELinux context, a port, a time or an
+# address, a host. Behind the option of a container (and of chown) stands the group, whatever it is called.
+_GROUP_RE = re.compile(r'(?:adm|asm(?:admin|dba|oper)|audio|cdrom|dialout|disk|floppy|haclient|input|kmem|kvm|libvirt|lock|maildrop|modem|nogroup|oinstall|oper'
+                       r'|plugdev|postdrop|render|sgx|shadow|ssh_keys|systemd-(?:coredump|journal)|tape|trusted|tty|utmp|video)\Z'
+                       r'|.\Z|[x*!]?:\d|\w+_r:|-?\d{1,5}\Z|(?=[^:.]*[:.])[\da-fA-F:.TZ+-]+\Z|(?:[a-z\d-]+\.)+[a-z]{2,}\Z|(?:pts/|tty)\d')
+_OWNER_RE = re.compile(r'(?<![\w.-])(?:podman|docker|nerdctl|buildah|crictl|runc|crun|kubectl|chown)(?=["\'\s])')
+_USER_OPTION_RE = re.compile(r'(?<![\w-])--?user["\'\s=]*\Z')
+_COMMAND_END_RE = re.compile(r'[|;&]|(?<![\\,])\n(?![ \t]*-[ \t])')
+# the commas of a list, the a0= of an audit record, the dash of an item in YAML
+_LISTED_RE = re.compile(r',(?=[\s"\'])|\ba\d+=|(?<=\n)[ \t]*-(?=[ \t])')
+_RUN_RE = re.compile(r'\s["\']?(?:run|exec|create)(?=["\'\s])["\']?')
+_WORD = r'\s+(?!["\']?-)(?:[^\s"\']|"[^"]*"|\'[^\']*\')+'
+# the image stands right behind "run", the program behind another word that is no option
+_INSIDE_RE = re.compile(r'\A' + _WORD + r'(?=\s)|' + _WORD + _WORD + r'(?=\s)')
+_PORT_RE = re.compile(r':\d{1,5}\Z')
+
+
+def _of_container(lead):
+    """True when lead ends with the --user of a container or of chown, not with that of the program in it."""
+    command = _LISTED_RE.sub(' ', _COMMAND_END_RE.split(lead)[-1].replace('\\', ''))
+    if not _USER_OPTION_RE.search(command, max(0, len(command) - 99)) or not _OWNER_RE.search(command):
+        return False
+    run = _RUN_RE.search(command)
+    return not (run and _INSIDE_RE.search(command[run.end():]))
+
+
 # The hosts of a rule in sudoers and what follows them; "log file = /x" is Samba's.
 _HOSTS = r'[\w./-]+(?![\w./-])(?:[ \t]*,[ \t]*[\w./-]+)*'
 _SUDO = r'[ \t]*=[ \t]*(?:\([^()\n]*\)[ \t]+[A-Z!/]|(?:NO)?(?:PASSWD|EXEC|SETENV|LOG_\w+|MAIL|FOLLOW|INTERCEPT):|ALL\b|(?:(?<=\d=)|(?<=\d = ))/)'
@@ -496,6 +522,11 @@ def unlisted_names(path, text, known, alike=(), persons=(), repeats=None):
     for rx in _SECRETS:
         for m in fastsub.giter(rx, text):
             add(SECRET, m.group(1), m.start(1))
+    for (first, last), (start, end), certain in login_pairs(text):
+        login, word = text[first:last].lower(), _PORT_RE.sub('', text[start:end])
+        if not (certain or word.lower() == login or word.lower() in _ORDINARY or login.isdigit() and word.isdigit()
+                or _GROUP_RE.match(word) or _of_container(text[max(0, first - 999):first])):
+            add(SECRET, word, start)
     for m in fastsub.giter(_LOGIN_AT_RE, text):
         add(USER, m.group(1), m.start(1))
         add(DOMAIN if re.match('[A-Z]+$', m.group(2)) else HOST, m.group(2), m.start(2))

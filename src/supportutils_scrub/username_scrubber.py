@@ -222,10 +222,10 @@ _LOGIN_LINES = (
 )
 # Too loose for a configuration file, where user= names a service account.
 _LOGIN_LOG_LINES = (
-    # (ruser= alone may be what a scanner tried)
+    # (ruser= alone may be what a scanner tried, "http-passwd= http-user= ignore-length" is a list of wget's options)
     (("user", "logname"),
-     r"(?:user(?<![A-Za-z]user)\s*=\s*'?|logname(?<![A-Za-z]logname)\s*=\s*'?|user(?<![\w.]user)_?name=['\"]?"
-     r"|ruser=(?<![A-Za-z]ruser=)(?=\S{1,99} rhost=\S* +user=))<login>"),
+     r"(?:user(?<![A-Za-z]user)\s*=(?!(?:(?<=d= http-user=)|(?<=d= proxy-user=)) )\s*'?|logname(?<![A-Za-z]logname)\s*=\s*'?|user(?<![\w.]user)_?name=['\"]?"
+     r"|ruser=(?<![A-Za-z]ruser=)(?=\S{1,99} rhost=\S* +user=))(?!\w+_u:\w+_r:)<login>"),
     # useradd and groupadd write acct= for the account of a package
     (('acct="',),
      r'\bacct="([^"()?]+)"(?! exe="/usr/s?bin/(?:user(?:add|del)|group(?:add|mod|del))")'),

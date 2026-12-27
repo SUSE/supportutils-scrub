@@ -49,6 +49,11 @@ _LOCALE_RE = re.compile(
     r'[a-z]{2,3}(?:_[A-Z]{2})?@(?:quot|boldquot|latin|cyrillic|euro|valencia'
     r'|ijekavian|ijekavianlatin|shaw|saaho|iqtelif|devanagari)\.g?[mp]o$')
 _JOURNAL_RE = re.compile(r'[0-9a-f]{32}-')
+# hdbdaemon@30000.pid, uyuni-server@0.service-0.ctr
+_INSTANCE_RE = re.compile(r'\d+\.(?:pid|(?:service|socket|timer|target|mount|slice|scope|path|device)(?:-\d+)?\.(?:pid|ctr))\Z')
+# the extensions a package brings, which are named like an address
+_EXTENSIONS_RE = re.compile(
+    r'(?<![\w.~/-])/?usr/(?:lib(?:64)?/firefox/browser/features/(?=[^\s/]{1,200}\.xpi(?![\w.-]))|share/gnome-shell/extensions/(?=[^\s/]{1,200}/))')
 # modinfo pads its field names to 16 columns
 _MODINFO_AUTHOR_RE = re.compile(r'author: {9}\S')
 _INTREE_RE = re.compile(r'\nintree: +Y\n')
@@ -84,7 +89,9 @@ def _in_tree_module_author(text, line_start):
 def is_public_address(text, start, email):
     """True for an address at text[start] that is no one's private data."""
     domain = email.partition('@')[2].lower()
-    if domain in _NOT_MAILBOX_DOMAINS or _LOCALE_RE.match(email) or _JOURNAL_RE.match(domain):
+    if domain in _NOT_MAILBOX_DOMAINS or _LOCALE_RE.match(email) or _JOURNAL_RE.match(domain) or _INSTANCE_RE.match(domain):
+        return True
+    if text[start - 1:start] == '/' and any(m.end() == start for m in _EXTENSIONS_RE.finditer(text, max(0, start - 50), start + 256)):
         return True
     return _in_tree_module_author(text, text.rfind('\n', max(0, start - _RECORD_WINDOW), start) + 1)
 

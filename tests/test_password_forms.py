@@ -77,6 +77,55 @@ def test_names_and_notations(line):
     _gone(line % PW)
 
 
+@pytest.mark.parametrize("line", [
+    "db user=jdoe:%s", "db user=user1:%s", "username=jdoe:%s port=1", 'db_user = "jdoe:%s"', "x --user=jdoe:%s h1", "x --user jdoe:%s h1",
+    'x --user "jdoe:%s" h1', "x --username 'jdoe:%s'", 'login="jdoe:%s"', "DB_USER=jdoe:%s", "user=CORP\\jdoe:%s", "user=jdoe@example.com:%s",
+    "user=$DB_USER:%s", "user=4711:%s", "GET /x?user=jdoe:%s&y=1 HTTP/1.1", "(user=jdoe:%s)", "user=jdoe:%s, host=h1", "user=jdoe:%s: refused",
+    r'"x": "db user=\"jdoe:%s\""', '["x", "--user", "jdoe:%s"]', '["x", "--user=jdoe:%s"]', "user=jdoe:%s\r\nnext", 'a0="x" a1="--user" a2="jdoe:%s"', "etc/x.conf:12:user=jdoe:%s"])
+def test_a_password_behind_the_login(line):
+    for pw in PW, "geheim7!x", "Winter-2026", "p@ss2Word", "9f86d081884c7d659a2f":
+        assert _gone(line % pw, pw) == line % "scrubbed_pass_1"
+    assert _gone('x --user "jdoe:Geheim 77x" h1', "77x") == 'x --user "jdoe:scrubbed_pass_1" h1'
+
+
+@pytest.mark.parametrize("line", [
+    "command:\n- app\n- --user\n- jdoe:%s\n- x", 'args:\n  - "--user"\n  - "jdoe:%s"\n', "- '--db-user'\r\n- 'jdoe:%s'\r\n", "app --user \\\n  jdoe:%s \\\n  h1",
+    '"Cmd": [\n  "x",\n  "--user",\n  "jdoe:%s"\n]', "[x, --user, jdoe:%s]", "a0=x a1=--user a2=jdoe:%s"])
+def test_a_password_behind_the_login_in_the_next_word(line):
+    for pw in PW, "geheim7!x", "9f86d081884c7d659a2f":
+        assert _gone(line % pw, pw) == line % "scrubbed_pass_1"
+
+
+@pytest.mark.parametrize("line", [
+    'user="Jane Doe:%s"', 'db user="CORP\\Jane Doe:%s" h1', "x --user 'Jane van Doe:%s'", r'"x": "db user=\"Jane Doe:%s\""', 'args:\n- --user\n- "Jane Doe:%s"',
+    "x --user 'jdoe':'%s' h1", 'x --user "jdoe":"%s"', "x --user 'jdoe':%s h1", "x --user jdoe:'%s'", 'login="jdoe":"%s"', '"x --user \'Jane Doe\':\'%s\' h1"'])
+def test_a_password_behind_a_quoted_login(line):
+    for pw in PW, "geheim7!x", "Qx7vB2mK9pLdW4":
+        assert _gone(line % pw, pw) == line % "scrubbed_pass_1"
+    assert _gone('user="Jane Doe 10:%s"' % PW) == 'user="Jane Doe 10:scrubbed_pass_1"'
+    # the quote ends the string there
+    assert _scrub('print("user=jdoe:"+name, "Geheim77x")') == 'print("user=jdoe:"+name, "Geheim77x")'
+
+
+#: What else stands behind such a colon, and what may be a password but may be a group as well
+NO_LOGINS = [
+    "user=root:root", "chown --user=root:root /x", "podman run --user=1000:1000 x", "docker run --user nginx:nginx x", "user=wwwrun:www",
+    "user=jdoe:x:1000", "user=jdoe:x:1000:100:Jane Doe2:/home/jdoe:/bin/bash", "user=jdoe:5432", "user=jdoe:db1.example.com:5432", "user=jdoe:192.0.2.7",
+    "user=system_u:system_r:unconfined_t:s0-s0:c0.c1023", "user=12:30:45", "x user=2026-12-27T10:32:11Z", "--user 0:12.34", "user=fe80::1", "user=00:53:00:Ab:Cd:77",
+    "user=root::rwx", "user=Foo::Bar77x", "user=http://Web77x/", "user=jdoe:/home/Jdoe77x", "user=C:\\Users\\Jdoe77x", "user=jdoe:$DB_PASS", "user=%s:%s", "--user=$(id -u):$(id -g)",
+    "user=arn:aws:iam::123456789012:user/Jdoe77x", 'user="system:serviceaccount:kube-system:x"', "user=sha256:9f86d081884c7d659a2f", "x user=${USER:-Jdoe77x}", "user=jdoe:****", "--user=jdoe: Geheim77x",
+    "user=mailto:jdoe@example.com", "systemctl --user status x:Unit77x", "the user jdoe:Geheim77x", "users=jdoe:Geheim77x",
+    '{"flag":"--user","value":"Geheim77x"}', '"user=" + name + " on x:Geheim77x"', 'user=" at x:Geheim77x"', 'user="Jane Doe" pid:Geheim77x', 'user="Jane\nDoe:Geheim77x"', 'user="Jane Doe: Geheim77x"',
+    "- a db-user\n- jdoe:Geheim77x", "needs --user\n- jdoe:Geheim77x", "--user\njdoe:Geheim77x", "--user \\ jdoe:Geheim77x", "- --users\n- jdoe:Geheim77x", "- --user\n- http://Web77x/", 'x="--user" db="jdoe:Geheim77x"', "set ftp:anon-user, ftp:Geheim77x",
+    'user="Jane Doe 10:32 Mon"', 'last_login="Mon 9:32 Uhr"']
+IN_DOUBT = ["sommerwind", "Sommerwind", "geheim77x", "Geheim.Haus77.Xy", "Geheim/77x", "123456"]
+
+
+@pytest.mark.parametrize("line", NO_LOGINS + ["user=jdoe:" + word for word in IN_DOUBT])
+def test_a_word_behind_the_login_that_is_no_password(line):
+    assert _scrub(line) == line
+
+
 @pytest.mark.parametrize("line,rest", [
     ('ldap_default_authtok = %s', 'ldap_default_authtok = scrubbed_pass_1'),
     ('password=%s,uid=1000', 'password=scrubbed_pass_1,uid=1000'),
@@ -441,6 +490,9 @@ def test_the_keys_of_snmp_users():
     ("x password=%s %%d tries", "Sommerwind:"), ("x password=%s 0x%%x", "Sommerwind:"), ('psk = "%s"', "%d Geheim99xQ zz"), ("password: %s", "%i Geheim88"),
     ("psk = %s", "%d geheim"), ("psk = %s", "0x%x Geheim99xQ"), ('psk = "%s"', "0x%x id=%d Geheim99xQ"), ("password=%s", "%pGeheim"), ("password=%s", "%p4geheim"),
     ("password=%s", "%c%geheim"), ("password=%s", "(%xgeheim"),
+    ("live.password=%s", "linux1"), ("password=%s", "linux"), ("x.live.password=%s", "linux"), ("live.password: %s", "linux"), ("live.root_password=%s", "linux"),
+    ("password=%s", "proxy-user="), ("password= %s", "geheim="), ("password= %s", "my-geheim=="), ("_password: %s", "str = Geheim77x"), ("_password: %s", "str = password77"), ("password: %s", "str geheim"),
+    ("root_password: '%s'", "s"), ("#<Users::Password: %s>", "@value=geheim"), ("password=%s", "@value=nile"),
     ("isql -v -L300 MYDSN sa %s", "geheim"), ("isql -L300 -v MYDSN sa %s", "geheim"), ("isql -b -L MYDSN sa %s", "geheim"),
 ])
 def test_passwords_that_look_like_something_else(line, pw):
@@ -765,6 +817,9 @@ def test_keys_in_a_notation_of_their_own(text):
     '<message type="error">[x|https://updates.example.com/repoindex.xml?cookies=0&amp;credentials=Basesystem_Module_15_SP6_x86_64&quot;: x</message>',
     "&quot;https://updates.example.com/r?cookies=0&amp;amp;credentials=SUSE_x86_64&quot;", "https://updates.example.com/r?cookies=0&amp;credentials=SUSE_x86_64",
     "https://updates.example.com/r%3Fcookies%3D0%26credentials=SUSE_x86_64", r'"https://updates.example.com/r?cookies=0\u0026credentials=SUSE_x86_64"',
+    # an empty value and the next key, the password every live image has, a type in Python, a field of Ruby with nothing in it
+    "proxy-passwd= proxy-user=", "x proxy-passwd= proxy-user=bob", "linux initrd=x live.password=linux quiet", "live.password=linux",
+    "        self._password: str = password", "def f(user, password: str = password, x=1):", "#<Users::Password: @value=nil>",
     "x CMD:ps -P 12 Area:x", "x:isql -w999 (Build, Upgrade)", "recommand:isql -P x",
 ])
 def test_lines_that_stay(line):
@@ -836,7 +891,7 @@ def test_one_long_line_takes_linear_time():
                  "password:\n  ", "- value: a\n  name: password\n", "- [ mysql, -p, ", "passwd <<A\n", "a\\ ", "api key: ",
                  "/H/a/W/a", ";password={", "password]=x&", "password=$(echo a|", "set password for ", "connect a/", 'output "password" {', "assword for ",
                  "--[sqlplus -s ", "app --password " + "," * 150_000, "\\\n -p", "docker run -a" + "\\" * 12 + "b --secret x ", "echo a|", "echo 'a:|' | chpasswd ", "mysqladmin a ", 'value=--a-"password":DHHC-1:00:', '"password=$6$a*) 0xauthorization=["',
-                 "a0=", "\n" + " " * 199_980 + "masterauth ", "\necho" + " -echo" * 5000 + "|passwd" + "\n" * 160_000, "${a/", "0x%x a ", "%d a=%d ", "%d:"):
+                 "a0=", "\n" + " " * 199_980 + "masterauth ", "\necho" + " -echo" * 5000 + "|passwd" + "\n" * 160_000, "${a/", "user=a:", "user=a:b;", "user=a:b@", 'user="a:b', 'user="a:b" ', "--user a:Geheim77x ", "- --user\n- a:Geheim77x\n", "- --user\n", "--user \\\n", "--user " + " " * 999, "--user\", " + "\n" * 999, "'user=\"" + "a " * 99, "user='a':'b", "user='a':'b' ", "--user" + "\\" * 9999, "?user=a:b&", "user =", "login" + " " * 999, "user=a:" + "Ab1!" * 40_000 + ":", "0x%x a ", "%d a=%d ", "%d:"):
         assert takes_linear_time(secret_spans, "password=" + unit * (n // len(unit))), unit
     for unit in ("secret ", "user a password b "):
         assert takes_linear_time(secret_spans, unit * (500_000 // len(unit)), 4), unit

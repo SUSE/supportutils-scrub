@@ -27,7 +27,8 @@ import base64
 import binascii
 import re
 
-from supportutils_scrub.fastsub import fold, gsub
+from supportutils_scrub.fastsub import _edited, fold, gsub
+from supportutils_scrub.password_scrubber import login_pairs
 from supportutils_scrub.scrubber import Scrubber, is_pseudonym
 
 
@@ -267,6 +268,9 @@ class AuthScrubber(Scrubber):
         text = gsub(_CURLRC_RE, lambda s: _CURLRC_LOGIN_RE.sub(self._replace_pair, s.group()), text)
         text = gsub(_CURL_LOGIN_RE, self._replace_login, text)
         text = gsub(_CURL_RE, lambda c: _CURL_USER_RE.sub(self._replace_login, c.group()), text)
+        # as behind curl: the password pass takes the other half
+        text = _edited(text, [(start, end, self._scrub_login(text[start:end]))
+                              for (start, end), _, certain in sorted(login_pairs(text)) if certain and text[start] not in '$%{'])
         text = gsub(_LOGIN_PAIR_RE,
             lambda m: m.group(1) + (self._basic(m.group(2)) if _login_pair(m.group(2)) else m.group(2)), text)
         text = gsub(_COOKIE_RE, lambda c: _COOKIE_PAIR_RE.sub(self._replace_session, c.group()), text)

@@ -19,6 +19,7 @@ from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.unlisted import named_alike, named_in_addresses, unlisted_names
 
 from test_fastsub import takes_linear_time
+from test_password_forms import IN_DOUBT, NO_LOGINS
 
 HOST, USER, SECRET = 'unlisted host name', 'unlisted user name', 'unlisted password'
 DOMAIN, COMPANY = 'unlisted domain', 'unlisted company or contact'
@@ -997,6 +998,53 @@ def test_no_word_that_looks_like_a_password(line):
     assert [k for k in unlisted_names('notes.txt', line + '\n', set()) if k[0] == SECRET] == []
 
 
+@pytest.mark.parametrize('word', IN_DOUBT)
+def test_a_word_behind_the_login_that_may_be_a_password(word):
+    for line in 'db user=user1:%s', 'x --user "user1:%s" h', '["x", "--user", "user1:%s"]', "login='user1:%s'":
+        found = unlisted_names('notes.txt', line % word + '\n', set())
+        assert [k for k in found if k[0] == SECRET] == [(SECRET, word)] or 'login' in line and (SECRET, word) in found, found
+    # behind the option of a container stands the group
+    for line in 'podman run -d --user user1:%s x', '["docker", "run", "--user", "user1:%s", "x"]', 'chown --user=user1:%s /x':
+        assert [k for k in unlisted_names('notes.txt', line % word + '\n', set()) if k[0] == SECRET] == []
+    for line in 'podman ps; x --user user1:%s', 'podman ps | x --user user1:%s':
+        assert [k for k in unlisted_names('notes.txt', line % word + '\n', set()) if k[0] == SECRET] == [(SECRET, word)]
+
+
+@pytest.mark.parametrize('line', [
+    'Dec 27 10:32:11 h1 podman[7]: db user=user1:%s failed', 'Dec 27 10:32:11 h1 podman[7]: x --user user1:%s', 'Dec 27 10:32:11 h1 podman: x --user user1:%s',
+    'podman run x db_user=user1:%s', 'docker run x wget --user user1:%s', 'docker run --rm -v /a:/b x wget --user user1:%s', '["docker", "exec", "x", "wget", "--user", "user1:%s"]',
+    'ls /var/lib/docker/x --user user1:%s', '- docker\n- run\n- x\n- wget\n- --user\n- user1:%s'])
+def test_a_word_behind_the_login_of_another_program_than_the_container(line):
+    found = unlisted_names('notes.txt', line % 'sommerwind' + '\n', set())
+    assert [k for k in found if k[0] == SECRET] == [(SECRET, 'sommerwind')]
+
+
+@pytest.mark.parametrize('line', [
+    '/usr/bin/docker run -d -v /a:/b --name x -e "A=b c d" --user user1:%s x', 'podman --root /x run --label a,b --user "user1:%s" x', 'docker exec -it --user=user1:%s x sh',
+    'docker run -d \\\n  --name x \\\n  --user user1:%s \\\n  x', 'a0="docker" a1="run" a2="-v" a3="/a:/b" a4="--user" a5="user1:%s" a6="x"', '"Cmd": [\n  "docker",\n  "run",\n  "--user",\n  "user1:%s"\n]',
+    '- podman\n- run\n- --user\n- user1:%s\n- x', '"x": "[\\"docker\\", \\"run\\", \\"--user\\", \\"user1:%s\\"]"', 'Dec 27 10:32:11 h1 sudo[7]: bob : COMMAND=/usr/bin/podman run --user user1:%s x'])
+def test_the_group_behind_the_option_of_a_container(line):
+    assert [k for k in unlisted_names('notes.txt', line % 'sommerwind' + '\n', set()) if k[0] == SECRET] == []
+
+
+@pytest.mark.parametrize('group','''nogroup haclient asmadmin asmdba asmoper maildrop postdrop systemd-journal systemd-coredump trusted dialout input
+                                   render kmem cdrom ssh_keys sgx lock modem'''.split())
+def test_a_group_of_the_system_is_no_password(group):
+    for line in 'x --user nobody:%s', 'user=nobody:%s':
+        assert [k for k in unlisted_names('notes.txt', line % group + '\n', set()) if k[0] == SECRET] == []
+        assert (SECRET, group + '7x') in unlisted_names('notes.txt', line % (group + '7x') + '\n', set())
+
+
+def test_a_password_behind_the_login_is_reported_once(tmp_path):
+    assert _names(_verify(tmp_path, {'a.txt': 'db user=user1:Qx7vB2mK9pLd\n'})) == [('password value', 'db user=user1:Qx7vB2mK9pLd')]
+
+
+@pytest.mark.parametrize('line', NO_LOGINS + [
+    'user=user1:scrubbed_pass_2', 'user=user1:users', 'user=oracle:dba', 'user=oracle:oinstall', 'user=user1:host-1:5432', 'user=user1:host-1.sub_0.dom1.aaa', 'user=user1:pts/0'])
+def test_a_word_behind_the_login_that_is_known_is_none(line):
+    assert [k for k in unlisted_names('notes.txt', line + '\n', set()) if k[0] == SECRET] == []
+
+
 def test_a_password_that_the_patterns_know_is_reported_once(tmp_path):
     found = _verify(tmp_path, {'a.txt': '{"password": "Qx7vB2mK9pLd"}\nx --password Qx7vB2mK9pLe y\nmysql -u root -pQx7vB2mK9pLf db\n'
                                         'secret: Qx7vB2mK9pLg\nthe password is Qx7vB2mK9pLh\n'})
@@ -1161,8 +1209,9 @@ def test_a_file_of_etc_without_the_heading_of_supportconfig(tmp_path):
 @pytest.mark.parametrize('line', ['iqn.2020-01.' * 10000, '3fff:' * 20000, 'user_name=' + 'a' * 120000, '\nsearch' + ' ' * 40000 + '!',
                                   'erp-' * 30000, 'eyJ' * 40000, 'a@b' + '-c' * 60000, 'a@b-%c$' * 20000, '</fontconfig>' * 9000, '\n# /usr/lib/systemd/x' * 6000, 'name="password" ' * 8000, '(USER=' * 15000,
                                   'orig_to=<' * 20000, 'UID=' * 30000, ' '.join('AKIA%016d' % i for i in range(30000)), '5m' * 90000,
-                                  ''.join('Authorization: Basic %s x\n' % b64encode(b'max%d:geheim' % i).decode() for i in range(8000))],
-                         ids=['iqn', 'address', 'login', 'search', 'host', 'token', 'unit', 'units', 'fonts', 'headings', 'tag', 'oracle', 'mail', 'db2', 'keys', 'colour', 'credentials'])
+                                  ''.join('Authorization: Basic %s x\n' % b64encode(b'max%d:geheim' % i).decode() for i in range(8000)),
+                                  'podman --user a:bc ' * 8000, 'podman run "a ' * 9000 + '--user a:bc', "docker run a' --user a:bcd " * 5000, 'podman, ' * 20 + '- --user\n- a:bcd\n' * 6000, 'x user=a:b' + ':' * 120000 + '_', 'x user=a:' + 'b.' * 60000 + '1', '/usr/share/gnome-shell/extensions/a@b.cd' * 4000],
+                         ids=['iqn', 'address', 'login', 'search', 'host', 'token', 'unit', 'units', 'fonts', 'headings', 'tag', 'oracle', 'mail', 'db2', 'keys', 'colour', 'credentials', 'groups', 'runs', 'quotes', 'items', 'colons', 'dots', 'extensions'])
 def test_one_long_line_takes_linear_time(tmp_path, line):
     assert takes_linear_time(
         lambda text: _verify(tmp_path, {'messages.txt': LOG + text + '\n'}, {'hostname': {'erp-web02': 'host-1'}}), line)
@@ -1238,6 +1287,13 @@ def test_the_name_of_a_template_unit_is_no_login(line):
     ('# jdoesmith@db21 did this', {'jdoesmith', 'db21'}), ('ENV{SYSTEMD_WANTS}+="x@%k.service", RUN+="/usr/bin/ssh jdoesmith@db21"', {'jdoesmith', 'db21'})])
 def test_a_login_beside_a_unit_is_one(line, names):
     assert {name for _, name in _found(line + '\n')} == names
+
+
+def test_the_options_of_wget_in_a_completion_name_no_login():
+    line = 'http-passwd= http-user= ignore-length \\\n proxy-passwd= proxy-user= random-wait \\\n'
+    assert unlisted_names('x.txt', line, set()) == {}
+    for real in 'http-passwd= http-user=jdoesmith', 'http-user= jdoesmith', 'http-passwd=x http-user= jdoesmith':
+        assert (USER, 'jdoesmith') in unlisted_names('x.txt', real + '\n', set())
 
 
 def test_the_account_in_a_unit_that_a_package_brings():

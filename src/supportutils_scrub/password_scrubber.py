@@ -426,7 +426,7 @@ _NO_VALUE_RE = re.compile(
     r'[xX]{3,}|\[?[-*.]+\]?|[^\w\s]{1,2}|[|>][-+\d]{1,2}|\[(?:[a-z_ .-]+|[A-Z_ .-]+)\];?|</.*|0x[0-9a-fA-F]{0,2}'
     r'|\{(?:\d|\$?\w*(?:password|passwd|secret|token))\}|\(\d+(?: bit.*)?|Array|[\w\\]+ Object'
     r'|([%@]?)(?:[A-Z]{1,20}_){0,5}(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|PARAMETER|(?:SECRET_?|API_?)KEY)(?:\1|\])'
-    r'|(?:XXX-)?REDACTED(?:-XXX)?|DATA\+OMITTED|\\f[BIPR]')
+    r'|(?:XXX-)?REDACTED(?:-XXX)?|DATA\+OMITTED|\\f[BIPR]|@\w+=nil>?')
 #: 0x%04x, [%d:%d], %pK, %pI4 of the kernel
 _FORMAT = (
     r'[(\[{]*(?:(?:0[xX])?%[-+#0-9.*]*(?:hh?|ll?|[jzt])?(?:[diouxXcsefg]|p(?:[iI][46S][a-z]{0,4}|OF[a-zA-Z]?|[SsBb][bR]|M[FR]|mR|[ku]s|a[dp]'
@@ -440,6 +440,10 @@ _FORMAT_RE = re.compile(
     r'|' + _FORMAT + r'(?:[ \t]+' + _NEXT_FORMAT + r')*)(?:\\(?:[nrt]|0\d\d)?|["\'\s])*\Z')
 #: psk = addr: 0x%x, where the value may end with the label
 _LABELLED_RE = re.compile(_ADDR + _FORMAT + r'(?:[\s"\'\\]|\Z)')
+#: "proxy-passwd= proxy-user=", the password that every live image has, "password: str = password" of Python
+_UNSET_RE = re.compile(
+    r'(?<=\w=[ \t])[a-z]+(?:[_-][a-z]+)+=(?!=)|(?<=live\.password=)(?<![\w.-]live\.password=)linux(?![^\s"\'])'
+    r'|(?<=: )str[ \t]*=[ \t]*(?:[a-z_]*_)?(?:' + _SECRET_NAMES + r')(?=[ \t\r]*(?:[,)#\n]|\Z))')
 #: The address of a token (some print 0x twice), or a number on a board; a key has more digits
 _ADDRESS_RE = re.compile(r'(?:0[xX]){1,2}[0-9a-fA-F]{1,16}[.,;:)\]}]*(?:[\s"\'\\]|\Z)')
 _NOT_SECRET = frozenset((
@@ -464,8 +468,8 @@ def _is_placeholder(value):
 
 
 def is_reference(text, pos):
-    """True when what stands at text[pos] names the place a secret comes from, or is a format with its label."""
-    return _REFERENCE_RE.match(text, pos) is not None or _LABELLED_RE.match(text, pos) is not None
+    """True when what stands at text[pos] names the place a secret comes from, is a format with its label or no value."""
+    return any(rx.match(text, pos) for rx in (_REFERENCE_RE, _LABELLED_RE, _UNSET_RE))
 
 
 def is_no_token(value):
@@ -1098,6 +1102,52 @@ def _option_value(text, m, eol, part, head):
     return span
 
 
+#: user=bob:x, --user bob:x, "--user", "bob:x", looked for in a lowercase copy: `re` then jumps to the first word
+_BOB = (r'(?P<quote>\\*["\'])?(?P<login>(?=\S)(?(quote)[^\r\n:"\'=/,;<>()\[\]|&]{1,99}|[^\s:"\'=/,;<>()\[\]|&]{1,99}))'
+        r'(?P<shut>(?P=quote))?:(?=[^\s:/\\]|(?<=["\']:)\\)(?!(?:(?<= \d:)|(?<= \d\d:))\d\d\b)')
+_LOGIN_RES = (
+    re.compile(r'user(?=[=\s_n"\'\\,-])(?:[_-]?name)?(?:[ \t]*=[ \t]*|(?:(?<=-user)|(?<=-username))'
+               r'(?:' + _NEXT_ARG_RE.pattern + r'|(?<=, --user),[ \t]+|' + _YAML_NEXT_RE.pattern + r')(?:a\d+=)?)' + _BOB),
+    re.compile(r'login[ \t]*=[ \t]*' + _BOB))
+#: the option has its item of a YAML list to itself
+_OPTION_ITEM_RE = re.compile(r'-[ \t]+["\']?--?(?:\w+-)*\Z')
+#: a kind of address, a digest, an account of Kubernetes, ${USER:-root}
+_NO_LOGIN_RE = re.compile(r'(?:https?|ldaps?|file|mailto|urn|arn|sha\d+|md5|system|\$\{\w+)\Z')
+_KINDS = tuple(map(re.compile, ('[a-z]', '[A-Z]', r'\d', r'[!#$%&*+?@^~]')))
+#: a host, an address, or several words
+_PARTS_RE = re.compile(r'.*[:/\\=]|(?:.*@)?(?:[\w-]+\.)+[A-Za-z]{2,}\Z')
+
+
+def login_pairs(text):
+    """(span of the login, span of the word behind it, whether that is a password for certain) of each user=bob:x.
+    In doubt it is a group, a port, a host or the rest of a SELinux context."""
+    low = fold(text) or text
+    for rx in _LOGIN_RES:
+        done = eol = -1
+        for m in rx.finditer(low):
+            if m.start() < done or _NO_LOGIN_RE.match(m.group('login')):
+                continue
+            if (m.group('shut') and ',' in text[m.start():m.start('login')]        # {"x":"--user","name":"x"}
+                    or _YAML_NEXT_RE.search(text, m.start(), m.end()) and not _OPTION_ITEM_RE.search(text, max(0, m.start() - 40), m.start())):
+                continue
+            pos, quote = m.end(), '' if m.group('shut') else m.group('quote')
+            if eol < pos:
+                eol = text.find('\n', pos)
+                if eol < 0:
+                    eol = len(text)
+            begin = max(0, pos - _BACK)
+            head = text[max(begin, text.rfind('\n', begin, pos)):pos]
+            own = None if quote else _QUOTE_RE.match(text, pos, eol)
+            if own and head.count(own.group(1)) % 2 == 0:
+                pos, quote = own.end(), own.group(1)
+            end = _string_end(text, pos, quote, eol, head) if quote else _token_end(
+                text, pos, eol, head, '&' if m.start() and text[m.start() - 1] in '?&' else '')
+            done, value = end, text[pos:end].rstrip('.:')
+            if value and not _is_placeholder(value):
+                yield m.span('login'), (pos, pos + len(value)), looks_random(value) or (
+                    len(value) > 5 and sum(kind.search(value) is not None for kind in _KINDS) > 2 and not _PARTS_RE.match(value))
+
+
 def _listed(text):
     """Secrets that a directive, a statement or their own notation shows."""
     for rx in (_ROW_RE, _BLANK_SECRET_RE, _ROUTER_RE, _ARGUMENT_RE, _ARGUMENT2_RE, _PIPED_RE, _HERE_RE, _TWICE_RE, _TYPED_RE, _PRINTED_RE, _CALL_RE, _PLACE_RE,
@@ -1133,6 +1183,7 @@ def _listed(text):
                 span = _argument(text, second.end(), eol, '')
                 if not _is_placeholder(text[span[0]:span[1]]):
                     yield span
+    yield from (span for _, span, certain in login_pairs(text) if certain)
     for m in giter(_XML_PAIR_RE, text):
         span = _element(text, m.group(1), m.end())
         if span and _SECRET_END_RE.search(text[max(0, m.start() - 40):m.start()].lower()) \

@@ -181,6 +181,34 @@ def test_a_version_or_a_unit_is_no_address():
     assert EmailScrubber().scrub(text) == text
 
 
+@pytest.mark.parametrize("path", [
+    "/var/lib/hdb/QX4/hdbdaemon@30000.pid", "/run/uyuni-server@0.service-0.ctr", "rm x@1.socket.pid;", "/run/x@0.service-0.ctr-id",
+    "/usr/lib64/firefox/browser/features/pictureinpicture@mozilla.org.xpi", "x /usr/lib/firefox/browser/features/formautofill@mozilla.org.xpi",
+    "/usr/share/gnome-shell/extensions/window-list@gnome-shell-extensions.gcampax.github.com/metadata.json",
+    "-rw-r--r-- root/root 12 usr/share/gnome-shell/extensions/window-list@gnome-shell-extensions.gcampax.github.com/x.js"])
+def test_a_file_name_is_no_address(path, tmp_path):
+    from supportutils_scrub.verify import verify_scrubbed_folder
+    assert EmailScrubber().scrub(path) == path
+    (tmp_path / "rpm.txt").write_text(path + "\n")
+    assert not verify_scrubbed_folder(str(tmp_path), {}, check_identity=False, jobs=1)
+
+
+@pytest.mark.parametrize("path", [
+    "/home/%s/.ssh", "/var/spool/mail/%s", "/home/jdoe/.local/share/gnome-shell/extensions/%s/x.js", "/home/jdoe/usr/share/gnome-shell/extensions/%s/x.js",
+    "/usr/share/gnome-shell/%s/x.js", "/usr/share/gnome-shell/extensions/x/%s", "/usr/lib64/firefox/browser/features/%s",
+    "/usr/lib64/firefox/browser/features/x.xpi mailto:%s", "/srv/firefox/browser/features/%s.xpi", "/srv/%s.pid"])
+def test_an_address_in_a_path_is_one(path):
+    out = EmailScrubber().scrub(path % "jdoe@example.com")
+    assert "example.com" not in out and out.startswith(path.partition("%")[0] + "email_1@scrubbed.local")
+
+
+def test_an_address_in_the_name_of_an_archive_is_one():
+    assert EmailScrubber().scrub("/srv/backup/jdoe@example.com.tar.gz") == "/srv/backup/email_1@scrubbed.local"
+    # a domain of digits, and what a unit is not called
+    for address in "jdoe@163.com", "jdoe@4711.example.com", "jdoe@30000.example.pid", "jdoe@0.service-0.example.com":
+        assert EmailScrubber().scrub("to " + address) == "to email_1@scrubbed.local"
+
+
 def test_an_address_in_a_regular_expression(tmp_path):
     from supportutils_scrub.verify import verify_scrubbed_folder
     text = ('jane.roe@crm.example.net\n/^jane\\.roe@crm\\.example\\.net$/ OK\n"/bob@crm\\\\.example\\\\.net/"\n'

@@ -352,6 +352,26 @@ def test_the_login_behind_curls_option_is_replaced(line):
         assert _make().scrub(line % login) == line % "SCRUBBED_LOGIN_1"
 
 
+@pytest.mark.parametrize("line", ["db user=%s:Geheim77x", "x --user %s:Geheim77x h1", 'login="%s:Geheim77x"', '["x", "--user", "%s:Geheim77x"]', "username='%s:Geheim 77x'",
+                                  'a0="x" a1="--user" a2="%s:Geheim77x"', "a0=x a1=--user a2=%s:Geheim77x", '"Cmd": [\n  "x",\n  "--user",\n  "%s:Geheim77x"\n]', "[x, --user, %s:Geheim77x]",
+                                  "- --user\n- %s:Geheim77x", "x --user \\\n %s:Geheim77x", "x --user '%s':'Geheim77x'"])
+def test_the_login_in_front_of_a_password_is_replaced(line):
+    for login in ("support", "CORP\\bob", "BOB", "4711", "bob@example.com"):
+        assert _make().scrub(line % login) == line % "SCRUBBED_LOGIN_1"
+    for login in ("SCRUBBED_LOGIN_1", "user1", "$USER"):
+        assert _make().scrub(line % login) == line % login
+
+
+@pytest.mark.parametrize("line", ["user=root:root", "x --user nginx:nginx", "user=bob:x:1000", "user=system_u:system_r:x_t:s0", "user=bob:sommerwind"])
+def test_the_login_in_front_of_another_word_stays(line):
+    assert _make().scrub(line) == line
+
+
+def test_a_login_of_two_words_is_replaced():
+    for line in 'user="%s:Geheim77x"', 'curl --user "%s:Geheim77x"', "x --user '%s':'Geheim77x'":
+        assert _make().scrub(line % "Jane Doe") == line % "SCRUBBED_LOGIN_1"
+
+
 def test_the_login_curl_reports_is_replaced():
     line = "== Info: Proxy auth using Basic with user 'bob'"
     assert _make().scrub(line) == line.replace("bob", "SCRUBBED_LOGIN_1")

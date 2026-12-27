@@ -46,6 +46,27 @@ def scrubbed(tmp_path, files, name="case", **kw):
     return {f: (tmp_path / (name + "_scrubbed") / f).read_bytes().decode() for f in files}
 
 
+def test_a_password_behind_the_login_end_to_end(tmp_path):
+    """The secret stayed behind the pseudonym of the login, and --verify said nothing."""
+    text = ("Dec 27 10:32:11 h1 app[7]: db user=jdoesmith:Geheim77x\nDec 27 10:32:12 h1 app[7]: user=system_u:system_r:unconfined_t:s0 ok\n"
+            "x --user jdoesmith:Geheim77x h\nproxy-passwd= proxy-user=\n/var/lib/hdb/QX4/hdbdaemon@30000.pid\n"
+            "/usr/lib64/firefox/browser/features/pictureinpicture@mozilla.org.xpi\n"
+            "/usr/share/gnome-shell/extensions/window-list@gnome-shell-extensions.gcampax.github.com/metadata.json\n")
+    out = scrubbed(tmp_path, {"messages.txt": text, "etc.txt": "db_user=ajroe:Geheim88y\n",
+                                   "pod.txt": "command:\n- app\n- --user\n- jdoesmith:Geheim77x\n- x\napp --user \\\n  ajroe:Geheim88y\n"
+                                              'a0="x" a1="--user" a2="jdoesmith:Geheim77x"\nx --user "Jane Doe:Geheim99z"\n'})
+    log, conf = out["messages.txt"], out["etc.txt"]
+    for name in "jdoesmith", "ajroe", "Geheim", "Jane":
+        assert name not in log + conf + out["pod.txt"]
+    assert log.count("scrubbed_pass_") == 2 and "user=system_u:system_r:" in log
+    assert log.endswith(text.partition(" h\n")[2])
+    assert not verify_scrubbed_folder(str(tmp_path / "case_scrubbed"), {}, check_identity=False, jobs=1)
+    doubt = scrubbed(tmp_path, {"messages.txt": "Dec 27 10:32:11 h1 app[7]: db user=jdoesmith:sommerwind\n"}, "doubt")
+    assert "sommerwind" in doubt["messages.txt"]
+    found = verify_scrubbed_folder(str(tmp_path / "doubt_scrubbed"), {}, check_identity=False, jobs=1)
+    assert [(f["category"], f["value"]) for f in found] == [("unlisted password", "sommerwind")]
+
+
 def secrets(mapping):
     return {**mapping.get("cloud_token", {}), **mapping.get("auth", {}), **mapping["password"]}
 
