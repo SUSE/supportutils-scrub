@@ -133,6 +133,7 @@ def _live(fd, args, config, mappings, keyword_scrubber):
         known.users, known.samba = (list(dict.fromkeys(names)) for names in (known.users, known.samba))
         if processor:                           # their other spellings are replaced as well
             processor['ip'].see()
+            processor['ipv6'].see()
             processor['mac'].see(found.macs)
         if processor is None or not said <= heard:
             if processor:

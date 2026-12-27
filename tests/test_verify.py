@@ -60,6 +60,16 @@ class TestVersionContext:
         m = next(_IP_RE.finditer(line))
         assert _looks_like_version_context(line, m.start())
 
+    @pytest.mark.parametrize("line, known, unknown", [
+        ("BIOS 9.12.1.2 09/13/2023", 1, 0), ("fw 9.12.1.2 bc 7.16.6.0", 1, 0), ("fw 9.12.1.2", 1, 1), ("Firmware 9.12.1.2 port 22", 1, 1), ("Firmware 9.12.1.2 -> x", 1, 1),
+        ("dmi:bvnVendor:bvr9.12.1.2:bd09/13/2023:", 0, 0),
+    ])
+    def test_a_firmware_version_is_reported_when_the_run_knew_the_address(self, tmp_path, line, known, unknown):
+        (tmp_path / "a.txt").write_text(line + "\n")
+        for ips, count in ({"9.12.1.2": "198.16.0.2"}, known), ({}, unknown):
+            found = verify_scrubbed_folder(str(tmp_path), {"ip": ips}, check_identity=False, jobs=1)
+            assert {f["value"] for f in found} == ({"9.12.1.2"} if count else set()), found
+
     def test_plain_ip_not_version(self):
         line = "gateway 8.8.8.8"
         m = next(_IP_RE.finditer(line))

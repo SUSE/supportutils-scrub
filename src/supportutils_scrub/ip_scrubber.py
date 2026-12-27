@@ -4,7 +4,7 @@ import re
 from ipaddress import IPv4Address, IPv4Network, ip_network
 from itertools import chain
 from supportutils_scrub.fastsub import _edited, giter, iter_at, line_spans
-from supportutils_scrub.scrubber import AFTER_ESCAPE, Scrubber, hex_zeros
+from supportutils_scrub.scrubber import AFTER_ESCAPE, FAKE_RE, Scrubber, hex_zeros
 
 OCTET = r'(?:25[0-5]|2[0-4]\d|1\d{2}|[1-9]?\d)'
 QUAD = rf'{OCTET}\.{OCTET}\.{OCTET}\.{OCTET}'
@@ -123,22 +123,37 @@ SPECIALS.update(str(IPv4Network((0, p)).netmask) for p in range(8, 33))
 
 # "...version: " context before a dotted number means it's a version, not an IP,
 # also as a udev attribute (ATTR{bios_version}=="2.4.1.0"), dmidecode's
-# "Firmware Revision: ", what a driver says of itself, MQ's VRMF(9.2.0.5) and
-# the home of a database.
+# "Firmware Revision: ", what a driver says of itself, MQ's VRMF(9.2.0.5), the
+# home of a database and the bvr3.5.2.1 of a modalias.
 _VERSION_CTX_RE = re.compile(
-    r'(?:\b|_)(?:ver(?:sion)?|rev(?:ision)?|build|release|vrmf\(|product/|scsi driver'
+    r'(?:\b|_)(?:ver(?:sion)?|rev(?:ision)?|build|release|vrmf\(|product/|scsi driver|bvr'
     r'|(?:core module|ethernet driver) \w+)\}?[\s:="\']*$', re.IGNORECASE)
+# "BIOS 2.4.1.7", "Firmware 9.12.1.2", "fw 7.13.21.0 bc 7.16.6.0". An address may
+# stand there too (a firewall is called fw), and most versions begin with less
+# than 20: in doubt it is one.
+_FIRMWARE_CTX_RE = re.compile(
+    r'\b(?:(?:bios|firmware)|(?:fw|version:?)\s+\d[\d.]* bc|(fw))\s+$', re.IGNORECASE)
+_SMALL_QUAD_RE = re.compile(
+    rf'(?!10\.)1?\d(?:\.{OCTET}){{3}}'
+    r'(?!\d|[-:/]\d|[ \t,]+(?:(?:[ds]?port|from|to|dst|netmask|via)\b|-?>))', re.IGNORECASE)
 # and what says quickly that there is no such word
-_VERSION_WORD_RE = re.compile('ver|rev|build|release|vrmf|product|module')
+_VERSION_WORD_RE = re.compile('ver|rev|build|release|vrmf|product|module|bvr|bios|firmware|fw')
 # ( 2.5.4.4 NAME ( 'sn' 'surname' ): the number of a type in an LDAP schema
 _OID_RE = re.compile(r'[\d.]+ (?:NAME|DESC) ')
 
 
-def is_version(text, start):
-    """Whether the four numbers at text[start] are a version, or an OID."""
+def is_version(text, start, known=lambda ip: False):
+    """Whether the four numbers at text[start] are a version, or an OID.
+    known: whether the run knows an address, which is none behind "Firmware"."""
     before = text[max(0, start - 30):start].rpartition('\n')[2]
-    return bool(_VERSION_WORD_RE.search(before.lower()) and _VERSION_CTX_RE.search(before.rstrip())
-                or _OID_RE.match(text, start))
+    if _VERSION_WORD_RE.search(before.lower()):
+        if _VERSION_CTX_RE.search(before.rstrip()):
+            return True
+        word = _FIRMWARE_CTX_RE.search(before)
+        m = _SMALL_QUAD_RE.match(text, start) if word else None
+        if m and not known(m.group()) and (not word.group(1) or text.startswith(' bc ', m.end())):
+            return True
+    return bool(_OID_RE.match(text, start))
 
 
 # --- the kernel's /proc/net tables -------------------------------------------
@@ -156,10 +171,12 @@ def is_version(text, start):
 PROC_SOCK_RE = re.compile(
     r'^ *\d+: ([0-9A-F]{32}|[0-9A-F]{8}):[0-9A-F]{4} ([0-9A-F]{32}|[0-9A-F]{8}):[0-9A-F]{4}'
     r' [0-9A-F]{2} [0-9A-F]{8}:[0-9A-F]{8} ', re.M)
-# route: "%s\t%08X\t%08X\t%04X\t%d\t%u\t%d\t%08X\t..." Destination, Gateway, Mask
+# route: "%s\t%08X\t%08X\t%04X\t%d\t%u\t%d\t%08X\t..." Destination, Gateway, Mask.
+# A log has more in front of it, and rsyslog and JSON write a tab in their own way.
 PROC_ROUTE_RE = re.compile(
-    r'^\S+\t([0-9A-F]{8})\t([0-9A-F]{8})\t[0-9A-F]{4}\t-?\d+\t\d+\t-?\d+\t([0-9A-F]{8})\t',
-    re.M)
+    r'\t([0-9A-F]{8})\t([0-9A-F]{8})\t[0-9A-F]{4}\t-?\d+\t\d+\t-?\d+\t([0-9A-F]{8})\t'
+    .replace(r'\t', r'(?:\t|#011|\\t)'))
+ROUTE_HINTS = tuple(re.compile(tab + '[0-9A-F]{8}' + tab) for tab in (r'\t', '#011', r'\\t'))
 # The other tables (net/ipv4/ipmr.c, igmp.c, net/netfilter/ipvs/ip_vs_ctl.c,
 # ip_vs_conn.c). Every group of a pattern is a host address; a multicast
 # group column, a netmask or a firewall mark is never a group.
@@ -219,7 +236,7 @@ _PROC_V4_HINTS = (re.compile(
     r'|-> [0-9A-F]{8}:)'                                      # ip_vs real server
     r'|[0-9A-F]{8} [0-9A-F]{8} '                              # ip_mr_cache
     r'|(?:TCP|UDP|SCTP|ICMP|IP)\S* +(?:[0-9A-F]{8}[: ]|[0-9a-f]{4}:))'),  # ip_vs, ip_vs_conn
-    re.compile(r'\t[0-9A-F]{8}\t'), re.compile(r'\nReference ID    : '))
+    re.compile(r'\nReference ID    : '), *ROUTE_HINTS)
 # ::ffff:a.b.c.d in a tcp6 row, little- and big-endian: the IPv4 word follows
 _MAPPED = {True: '0000000000000000FFFF0000', False: '00000000000000000000FFFF'}
 # PXE asks for a file named after its address, then after less and less of it
@@ -276,6 +293,20 @@ def _contiguous(mask):
     return inv & (inv + 1) == 0
 
 
+def _shown_orders(text):
+    """Whether little-endian, as each row says that shows it."""
+    spans = proc_spans(text, _PROC_V4_HINTS)
+    votes = set()
+    for m in proc_rows(PROC_SOCK_RE, text, spans):
+        votes.update(_LOOPBACK_HEX[t] for t in m.group(1, 2) if t in _LOOPBACK_HEX)
+    for m in proc_rows(PROC_ROUTE_RE, text, spans):
+        mask = int(m.group(3), 16)
+        swapped = int.from_bytes(mask.to_bytes(4, 'little'), 'big')
+        if _contiguous(mask) != _contiguous(swapped):
+            votes.add(_contiguous(swapped))
+    return votes
+
+
 def proc_net_little(text, config):
     """Whether the /proc/net rows in text were written little-endian.
 
@@ -288,16 +319,17 @@ def proc_net_little(text, config):
     known = getattr(config, 'proc_net_byte_order', None)
     if known in ('little', 'big'):
         return known == 'little'
-    spans = proc_spans(text, _PROC_V4_HINTS)
-    votes = set()
-    for m in proc_rows(PROC_SOCK_RE, text, spans):
-        votes.update(_LOOPBACK_HEX[t] for t in m.group(1, 2) if t in _LOOPBACK_HEX)
-    for m in proc_rows(PROC_ROUTE_RE, text, spans):
-        mask = int(m.group(3), 16)
-        swapped = int.from_bytes(mask.to_bytes(4, 'little'), 'big')
-        if _contiguous(mask) != _contiguous(swapped):
-            votes.add(_contiguous(swapped))
-    return votes != {False}
+    return _shown_orders(text) != {False}
+
+
+def _undashed(dashed, known):
+    """(address, backwards) of 203-0-113-7, or None: it is one when an address
+    of its network was seen."""
+    octets = dashed.split('-')
+    for back in (False, True):
+        ip = '.'.join(octets[::-1] if back else octets)
+        if known(ip.rpartition('.')[0]) and not ip.startswith(('0.', '127.', '255.')):
+            return ip, back
 
 
 class IPScrubber(Scrubber):
@@ -316,7 +348,7 @@ class IPScrubber(Scrubber):
             'linklocal':   IPv4Network(self.config.pool_169_254),
         }
         self._seen = getattr(config, 'seen_addresses', ())
-        self._nets = None               # their first three octets
+        self.see()
         self._exhausted_pools = set()   # (category, prefixlen)
         self._pool_cursor = {}
         for key in self.category_pools:
@@ -506,6 +538,13 @@ class IPScrubber(Scrubber):
                 chosen.append(str(net))
         self._learn_cidrs(sorted(chosen, key=lambda c: int(c.rsplit('/', 1)[1])))
 
+    def learn_named(self):
+        """The networks of the addresses the texts name, before the first is
+        replaced, too: the same whichever text comes first, whatever --jobs is."""
+        self._learn_cidrs(self._discover_cidrs('', (), (
+            (ip, self._inferred_prefix(ip)) for ip in self.named()
+            if '/' not in ip and self._map_in_subnets(ip) is None)))
+
     def _discover_cidrs(self, text, starts, extra=()):
         """'ip/pfx' of the subnets text writes, then of extra (ip, pfx)."""
         starts = [p for p in starts if '/' in text[p + 7:p + 16]]
@@ -559,6 +598,9 @@ class IPScrubber(Scrubber):
                 return str(IPv4Address(int(fake_net.network_address) + off))
         return None
 
+    def _inferred_prefix(self, ip_str):
+        return max(self.config.default_infer_prefixlen, self.category_pools[self._classify_ip(ip_str)].prefixlen)
+
     def _scrub_token(self, ip_str, pfx_str):
         suffix = f"/{pfx_str}" if pfx_str else ""
         cached = self.ip_dict.get(ip_str)
@@ -576,13 +618,11 @@ class IPScrubber(Scrubber):
             return ip_str + suffix
 
         fake = self._map_in_subnets(ip_str)
-        pool = self.category_pools[self._classify_ip(ip_str)]
         if fake is None:
-            pfx = max(self.config.default_infer_prefixlen, pool.prefixlen)
-            self._learn_cidrs([f"{ip_str}/{pfx}"])
+            self._learn_cidrs([f"{ip_str}/{self._inferred_prefix(ip_str)}"])
             fake = self._map_in_subnets(ip_str)
         if fake is None or fake in (self._taken or ()):
-            fake = self._fallback_fake(ip_str, pool)
+            fake = self._fallback_fake(ip_str, self.category_pools[self._classify_ip(ip_str)])
         self.ip_dict[ip_str] = fake
         if self._taken is not None:
             self._taken.add(fake)
@@ -612,19 +652,27 @@ class IPScrubber(Scrubber):
         return fake         # one that two share when none is left
 
     @staticmethod
-    def _iter_matches(text, starts):
+    def _iter_matches(text, starts, known=lambda ip: False):
         """CIDR_RE matches that are addresses, not versions. Shared by scrub
         and discover so both make identical decisions."""
         for m in iter_at(CIDR_RE, text, starts):
-            if not is_version(text, m.start()):
+            if not is_version(text, m.start(), known):
                 yield m
 
     @staticmethod
     def addresses(text):
         """The addresses in text, and address/prefix where it has one, without
-        what may be a version: a dict, for their order."""
-        found = {}
+        what may be a version: a dict, in the order discover() has them. What
+        only the other texts can tell stays as it is written, for named():
+        203-0-113-7, and the hex digits of a row that shows no byte order."""
         starts = _quad_starts(text)
+        nets, fields = IPScrubber._proc_fields(text, None)
+        shown = not fields or _shown_orders(text)
+        found = dict.fromkeys(f"{ip}/{pfx}" for ip, pfx in nets if shown)
+        for start, end, ip, swap, _upper in fields:
+            found[ip if shown or not swap or FAKE_RE.fullmatch(ip) else text[start:end]] = None
+        for _start, _end, ip, _back in IPScrubber._spelled(text, starts):
+            found[ip] = None
         for m in IPScrubber._iter_matches(text, starts):
             ip, ip2, port, pfx = m.group('ip', 'ip2', 'port', 'pfx')
             found[ip or port] = None
@@ -632,8 +680,6 @@ class IPScrubber(Scrubber):
                 found[ip2] = None
             if pfx:
                 found[f"{ip2 or ip}/{pfx}"] = None
-        for _start, _end, ip, _back in IPScrubber._spelled(text, starts):
-            found[ip] = None
         found.pop(None, None)
         return found
 
@@ -641,16 +687,14 @@ class IPScrubber(Scrubber):
     def _spelled(text, starts, known=None):
         """(start, end, address, backwards) of what is written in another way
         than a.b.c.d. known: whether an address of a network, given as its
-        three octets, was seen."""
+        three octets, was seen. Without it one with dashes keeps them."""
         found = []
-        for rx in _DASH_HINTS if known else ():
+        for rx in _DASH_HINTS:
             for m in iter_at(_DASHED_RE, text, _in_front(rx, text)):
-                octets = m.group().split(m.group(1))
-                for back in (False, True):
-                    ip = '.'.join(octets[::-1] if back else octets)
-                    if known(ip.rpartition('.')[0]) and not ip.startswith(('0.', '127.', '255.')):
-                        found.append((*m.span(), ip, back))
-                        break
+                dashed = m.group().replace('_', '-')
+                ip = _undashed(dashed, known) if known else (dashed, False)
+                if ip:
+                    found.append((*m.span(), *ip))
         known = known or (lambda net: False)
         for m in iter_at(_ESCAPED_RE, text, _in_front(_ESCAPED_HINT, text)):
             octets = m.group().split(m.group(1))
@@ -685,26 +729,59 @@ class IPScrubber(Scrubber):
 
     def see(self):
         """More addresses were seen (config.seen_addresses has grown)."""
-        self._nets = None
+        self._named = None      # what named() returns
+        self._nets = ()         # their first three octets
+        self._near = ()         # and those of the addresses in the mapping
+
+    def named(self):
+        """What addresses() found in all the texts, as addresses."""
+        if self._named is None:
+            big = getattr(self.config, 'proc_net_byte_order', None) == 'big'
+            seen = []
+            for ip in self._seen:
+                if '.' not in ip and '-' not in ip:
+                    b = bytes.fromhex(ip)
+                    ip = str(IPv4Address(b if big else b[::-1]))
+                seen.append(ip)
+            self._nets = {ip.rsplit('.', 1)[0] for ip in seen if '-' not in ip}
+            self._near = self._nets.union(ip.rsplit('.', 1)[0] for ip in self.ip_dict)
+            seen = (_undashed(ip, self._nets.__contains__) if '-' in ip else (ip,) for ip in seen)
+            self._named = dict.fromkeys(ip[0] for ip in seen if ip)
+        return self._named
 
     def _known_net(self, net):
-        if self._nets is None:
-            self._nets = {ip.rsplit('.', 1)[0] for ip in self._seen}
+        self.named()
         return net in self._nets
+
+    def knows(self, ip):
+        return ip in self.ip_dict or ip in self.named()
+
+    def near(self, ip):
+        """Whether the run knows ip or another address of its network."""
+        return self.knows(ip) or ip.rpartition('.')[0] in self._near
+
+    def inside(self, ip):
+        """The fake of an address that stands inside another value, or None
+        when the run knows neither it nor its network, or leaves it."""
+        if self.knows(ip):
+            fake = self._scrub_token(ip, None)
+            return fake if fake != ip else None
+        # it goes into no mapping: "Firmware 9.12.1.2" would be an address then
+        return self._map_in_subnets(ip) if self.near(ip) and self._wants(ip) else None
 
     def _replace_match(self, m):
         if m.group('port'):
             return self._scrub_token(m.group('port'), None)
         if not m.group('ip'):
             ip = m.group()
-            known = ip in self.ip_dict or ip in self._seen
-            return self._scrub_token(ip, None) if known else ip
+            return self._scrub_token(ip, None) if self.knows(ip) else ip
         if not m.group('ip2'):
             return self._scrub_token(m.group('ip'), m.group('pfx'))
         return (self._scrub_token(m.group('ip'), None) + '-' +
                 self._scrub_token(m.group('ip2'), m.group('pfx')))
 
-    def _proc_fields(self, text):
+    @staticmethod
+    def _proc_fields(text, config):
         """The IPv4 addresses of the /proc/net rows in text: ([(network,
         prefixlen)] of the route table, [(start, end, address, swapped,
         upper case)] of every field, in text order). Shared by scrub and
@@ -719,8 +796,9 @@ class IPScrubber(Scrubber):
         if not socks and not routes and not refids and not pxe and not any(
                 rows for rows, _m, _u in more):
             return (), ()
-        little = proc_net_little(text, self.config)
-        mapped = _MAPPED[little]
+        little = proc_net_little(text, config)
+        # before the order is known either is one, and no other row looks like it
+        mapped = _MAPPED[little] if config else tuple(_MAPPED.values())
         nets, fields = [], []
 
         def addr(tok, swap):
@@ -778,7 +856,7 @@ class IPScrubber(Scrubber):
     def scrub_text(self, text):
         """Two-pass scrub: learn subnets, then replace IPs subnet-aware."""
         starts = _quad_starts(text)
-        nets, fields = self._proc_fields(text)
+        nets, fields = self._proc_fields(text, self.config)
         spelled = self._spelled(text, starts, self._known_net)
         if not starts and not fields and not spelled:
             return text, self.ip_dict, self.subnet_dict, self.state
@@ -793,7 +871,8 @@ class IPScrubber(Scrubber):
                 edits.append((start, end, sep.join(fake[::-1] if back else fake)))
             text = _edited(text, edits)
             starts = _quad_starts(text)
-        text = _edited(text, [(m.start(), m.end(), self._replace_match(m)) for m in self._iter_matches(text, starts)])
+        text = _edited(text, [(m.start(), m.end(), self._replace_match(m))
+                              for m in self._iter_matches(text, starts, self.knows)])
         return text, self.ip_dict, self.subnet_dict, self.state
 
     def discover(self, text):
@@ -804,7 +883,7 @@ class IPScrubber(Scrubber):
         scrub_text; nothing touches allocation state, so this can run in
         parallel workers and be replayed in the parent."""
         starts = _quad_starts(text)
-        nets, fields = self._proc_fields(text)
+        nets, fields = self._proc_fields(text, self.config)
         spelled = self._spelled(text, starts, self._known_net)
         if not starts and not fields and not spelled:
             return [], []
@@ -822,13 +901,13 @@ class IPScrubber(Scrubber):
             add((ip, None))
         for _start, _end, ip, _back in spelled:
             add((ip, None))
-        for m in self._iter_matches(text, starts):
+        for m in self._iter_matches(text, starts, self.knows):
             if m.group('ip2'):
                 add((m.group('ip'), None))
                 add((m.group('ip2'), m.group('pfx')))
             elif m.group('ip') or m.group('port'):
                 add((m.group('ip') or m.group('port'), m.group('pfx')))
-            elif m.group() in self._seen:
+            elif m.group() in self.named():
                 add((m.group(), None))
         return cidrs, tokens
 

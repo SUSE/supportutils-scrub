@@ -1,7 +1,9 @@
-from ipaddress import IPv6Address, IPv6Network
+import re
+from ipaddress import IPv4Address, IPv6Address, IPv6Interface, IPv6Network
 
 import pytest
-from supportutils_scrub.ipv6_scrubber import IPv6Scrubber
+from supportutils_scrub.ip_scrubber import IPScrubber
+from supportutils_scrub.ipv6_scrubber import IPv6Scrubber, fakes_in
 from supportutils_scrub.mac_scrubber import MACScrubber
 from supportutils_scrub.scrub_config import ScrubConfig
 
@@ -263,3 +265,114 @@ def test_a_mapping_that_shows_a_mac_is_kept_only_when_macs_stay(macs):
     cfg = ScrubConfig(obfuscate_mac=macs)
     old = {'ipv6': {'2a02:db8:77:1:5054:ff:fea1:b2c3': '3fff::5054:ff:fea1:b2c3'}}
     assert bool(IPv6Scrubber(cfg, mappings=old, mac=MACScrubber(cfg, mappings={})).ipv6_map) != macs
+
+
+INNER = "198.51.100.23"
+
+
+def _with_ip(seen=(INNER,), mappings=None, **cfg):
+    cfg = ScrubConfig(**cfg)
+    cfg.seen_addresses = dict.fromkeys(seen)
+    ip = IPScrubber(cfg, mappings=mappings or {})
+    return IPv6Scrubber(cfg, mappings=mappings or {}, ip=ip, mac=MACScrubber(cfg, mappings={})), ip
+
+
+def _written(ip):
+    """ip as an IPv6 address holds it: in decimal groups, in hex."""
+    return ip.replace(".", ":"), "%x:%x" % tuple(int.from_bytes(IPv4Address(ip).packed[i:i + 2], "big") for i in (0, 2))
+
+
+@pytest.mark.parametrize("form", [
+    "2001:db8:70:11:{0}", "2001:db8:70:11::{1}", "::{1}", "64:ff9b::{1}", "::ffff:0:{1}", "fd12:3456:789a::{0}", "fd12:3456:789a::{1}",
+    "fe80::5efe:{1}", "fe80::{0}", "fe80::{1}", "::ffff:{1}"])
+def test_an_ipv4_address_inside_gets_its_fake_there(form):
+    v6, ip = _with_ip()
+    real, fake = form.format(*_written(INNER)), form.format(*_written("198.16.0.23"))
+    out = v6.scrub(f"inet6 {real}/64 scope global\nfrom [{real}]:443\n")
+    assert ip.mapping == {INNER: "198.16.0.23"}
+    text, again = re.fullmatch(r"inet6 (\S+)/64 scope global\nfrom \[(\S+)\]:443\n", out).groups()
+    ip = IPv6Address(text)      # str() of it differs between versions of Python
+    assert ip.packed[8:] == IPv6Address(fake).packed[8:] and text == again
+    assert form.startswith(("2001", "fd")) or ip == IPv6Address(fake)
+    assert v6.scrub(out) == out
+    # nor does another run take it for a new one
+    cfg = ScrubConfig()
+    cfg.taken = set(fakes_in(out))
+    again = IPv6Scrubber(cfg, mappings={}, ip=IPScrubber(cfg, mappings={}), mac=MACScrubber(cfg, mappings={}))
+    assert again.scrub(out) == out
+
+
+@pytest.mark.parametrize("text", [
+    "2001:db8:0:0:1:2:3:4", "2001:db8::198:51:101:24", "2001:db8::c633:6518", "2001:db8::198:51:100:1ab", "2001:db8::198:51:100:23:9"])
+def test_an_ipv4_address_the_run_does_not_know_is_none(text):
+    v6, ip = _with_ip()
+    assert int(IPv6Address(v6.scrub(text))) & 0xffffffffffffffff == int(IPv6Address(text)) & 0xffffffffffffffff
+    assert not ip.mapping
+
+
+def test_what_no_known_address_stands_in_stays():
+    text = "::c633:6518 64:ff9b::102:304 ::1 :: 64:ff9b::/96 10:20:30:40:50:60:70:80 zypp::media 12:51:100:23"
+    v6, _ip = _with_ip()
+    assert v6.scrub(text) == text
+
+
+@pytest.mark.parametrize("seen, text", [
+    ("12.34.56.1", "port_name 50:06:01:60:12:34:56:78 wwn 0x5006016012345678"), ("12.34.56.78", "50:06:01:60:12:34:56:78 20:12:00:34:12:34:56:78"),
+    ("12.34.56.1", "version 1:2:3:4:12:34:56:9"), ("1.0.0.1", "fd00:1::100:5 ::100:5"), ("10.0.0.1", "port_name c0:50:76:09:10:00:00:05")])
+def test_a_wwn_or_a_host_number_holds_no_neighbour(seen, text):
+    for private in False, True:
+        v6, ip = _with_ip([seen], obfuscate_private_ip=private)
+        ip.learn_named()
+        assert v6.scrub(text) == text or private and "fd00" in text
+
+
+def test_an_ipv4_address_that_stays_stays_inside_too():
+    text = "fd12:3456:789a::10:1:2:3 64:ff9b::a01:203"
+    v6, _ip = _with_ip(["10.1.2.3"], obfuscate_private_ip=False)
+    assert v6.scrub(text) == text
+    v6, ip = _with_ip(["10.1.2.3"], obfuscate_private_ip=True)
+    out = v6.scrub(text)
+    assert ip.mapping and "10:1:2:3" not in out and "a01:203" not in out
+    v6, _ip = _with_ip(obfuscate_public_ip=False)
+    assert "198:51:100:23" in v6.scrub("fd12:3456:789a::198:51:100:23")
+
+
+def test_neighbours_stay_neighbours_inside():
+    v6, ip = _with_ip([INNER, "198.51.100.24"])
+    out = v6.scrub("2001:db8:70:11:198:51:100:23 2001:db8:70:11:198:51:100:24 2001:db8:70:11::1").split()
+    nets = {IPv6Address(a).packed[:8] for a in out}
+    assert len(nets) == 1
+    assert [a.split(":")[-4:] for a in out[:2]] == [ip.mapping[r].split(".") for r in (INNER, "198.51.100.24")]
+
+
+def test_a_neighbour_that_stands_nowhere_else_comes_along():
+    v6, ip = _with_ip()
+    nets = [IPv6Interface(a).network for a in v6.scrub(
+        "2001:db8:70:11:198:51:100:23/112 2001:db8:70:11:198:51:100:0/112 2001:db8:70:11:198:51:100:24/112 "
+        "64:ff9b::c633:6400/120 64:ff9b::c633:6417/120").split()]
+    assert nets[0] == nets[1] == nets[2] and nets[0].network_address.packed[8:] == bytes([1, 0x98, 0, 0x16, 0, 0, 0, 0])
+    assert nets[3] == nets[4] == IPv6Network("64:ff9b::c610:0/120")
+    assert set(ip.subnet_dict) == {"198.51.100.0/24"}
+
+
+def test_a_neighbour_outside_the_networks_of_the_run_takes_none():
+    v6, ip = _with_ip([INNER, INNER + "/28"])
+    assert v6.scrub("64:ff9b::c633:6417 64:ff9b::c633:6418 64:ff9b::c633:6464") == "64:ff9b::c610:7 64:ff9b::c610:8 64:ff9b::c633:6464"
+    assert set(ip.subnet_dict) == {"198.51.100.16/28"}
+
+
+def test_the_tables_of_the_kernel_agree():
+    v6, _ip = _with_ip()
+    real = IPv6Address("2001:db8:70:11:198:51:100:23")
+    out = v6.scrub(f"{real}\n{real.packed.hex()} 02 40 00 80     eth0\n").split()
+    assert IPv6Address(out[0]).packed.hex() == out[1] and "0198005101000023" not in out[1]
+
+
+def test_a_mapping_that_shows_an_ipv4_address_is_not_kept():
+    old = {"ip": {INNER: "198.16.0.23"}, "ipv6": {"2001:db8:70:11:198:51:100:23": "3fff::11:198:51:100:23", "2001:db8:70::7": "3fff::7"},
+           "ipv6_subnet": {"2001:db8:70::/48": "3fff::/48"}}
+    old["subnet"] = {"198.51.100.0/24": "198.16.0.0/24"}
+    old["ipv6"]["2001:db8:70:11:198:51:100:24"] = "3fff::11:198:51:100:24"
+    v6, _ip = _with_ip((), old)
+    assert v6.scrub("2001:db8:70:11:198:51:100:23 2001:db8:70::7") == "3fff::11:198:16:0:23 3fff::7"
+    assert v6.scrub("2001:db8:70:11:198:51:100:24") == "3fff::11:198:16:0:24"

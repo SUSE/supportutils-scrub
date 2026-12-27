@@ -5,10 +5,11 @@ Verifies that scrubbing preserves the logical relationships in routing tables,
 firewall rules, subnet definitions, and interface configurations. After
 obfuscation, the network topology must remain analyzable by support engineers.
 """
+import json
 import re
 import os
 import pytest
-from ipaddress import IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address
 
 from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.processor import FileProcessor
@@ -21,6 +22,9 @@ from supportutils_scrub.username_scrubber import UsernameScrubber
 from supportutils_scrub.email_scrubber import EmailScrubber
 from supportutils_scrub.password_scrubber import PasswordScrubber
 from supportutils_scrub.cloud_token_scrubber import CloudTokenScrubber
+from supportutils_scrub.verify import verify_scrubbed_folder
+
+from test_known_secrets import scrubbed
 
 FIXTURES = os.path.join(os.path.dirname(__file__), 'fixtures')
 
@@ -391,3 +395,87 @@ class TestPoolSeparation:
         fp.process_text(text, _FakeLogger(), False)
         fakes = list(fp['ip'].mapping.values())
         assert len(fakes) == len(set(fakes)), "duplicate fake IPs detected"
+
+
+# ────────────────────────────────────────────────────
+#  AN IPV4 ADDRESS INSIDE AN IPV6 ADDRESS
+# ────────────────────────────────────────────────────
+
+LOGINS = "Accepted publickey for root from 203.0.113.9 port 22\ninet 198.51.100.23/24 brd 198.51.100.255 scope global eth0\n"
+SOCKETS = ("   0: 0A0200C0:0016 637100CB:D431 01 00000000:00000000 02:000A7F2B "
+           "00000000     0        0 10037 2 0000000000000000 20 4 30 10 -1\n")
+INSIDE = ("inet6 2001:db8:70:11:198:51:100:23/64 scope global\nnat64 64:ff9b::c633:6417, 64:ff9b::cb00:7109 and ::c000:20a up\n"
+          "2001:db8::1:2:3:4 is none\n")
+
+
+@pytest.mark.parametrize("first, last", [("a.txt", "z.txt"), ("z.txt", "a.txt")])
+def test_an_ipv4_address_inside_an_ipv6_address_of_another_file(tmp_path, first, last):
+    files = {first: LOGINS, "proc.txt": SOCKETS, last: INSIDE}
+    one, four = (scrubbed(tmp_path, files, f"case{jobs}", jobs=jobs) for jobs in (1, 4))
+    assert one == four
+    maps = [json.loads(p.read_text()) for p in (tmp_path / "ds").glob("*_mappings.json")]
+    assert maps[0]["ip"] == maps[-1]["ip"]
+    ips = maps[0]["ip"]
+    host, peer, proc = (ips[ip] for ip in ("198.51.100.23", "203.0.113.9", "192.0.2.10"))
+    lines = one[last].splitlines()[-3:]
+    assert lines[0].split()[1].split("/")[0].split(":")[-4:] == host.split(".")
+    words = lines[1].replace(",", "").split()
+    assert [str(IPv4Address(int(IPv6Address(words[i])) & 0xffffffff)) for i in (1, 2, 4)] == [host, peer, proc]
+    assert lines[2].endswith(":0:1:2:3:4 is none")
+    check = dict(config=ScrubConfig(obfuscate_private_ip=True), jobs=1)
+    out = tmp_path / "case4_scrubbed"
+    assert verify_scrubbed_folder(str(out), maps[0], **check) == []
+    for left in ("inet6 3fff::11:198:51:100:23/64", "nat64 64:ff9b::c633:6417", "::c000:20a up"):
+        (out / last).write_text(left + "\n")
+        assert [f["category"] for f in verify_scrubbed_folder(str(out), maps[0], **check)] == ["IPv4 address in IPv6"], left
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+@pytest.mark.parametrize("first, last", [("a.txt", "z.txt"), ("z.txt", "a.txt")])
+def test_an_address_that_only_a_dashed_name_spells_out(tmp_path, first, last, jobs):
+    files = {first: "nat64 64:ff9b::c633:6417 up\ninet6 2001:db8:70:11:198:51:100:23/64 scope global\n"
+                    "Firmware 9.12.1.2 loaded, syslog-9.12.1.2.log\n1-2-3-4 BIOS 1.2.3.4\n",
+             last: "inet 198.51.100.9/24 brd 198.51.100.255 scope global eth0\nclient 198-51-100-23.static.example.net\n"
+                   "from 9.12.1.5 port 22\nclient 9-12-1-2.static.example.net\n"}
+    out = scrubbed(tmp_path, files, jobs=jobs)
+    [mapping] = [json.loads(p.read_text()) for p in (tmp_path / "ds").glob("*_mappings.json")]
+    host, other = (mapping["ip"][ip] for ip in ("198.51.100.23", "9.12.1.2"))
+    lines = out[first].splitlines()[-4:]
+    assert int(IPv6Address(lines[0].split()[1])) & 0xffffffff == int(IPv4Address(host))
+    assert lines[1].split()[1].split("/")[0].split(":")[-4:] == host.split(".")
+    assert lines[2] == f"Firmware {other} loaded, syslog-{other}.log" and lines[3] == "1-2-3-4 BIOS 1.2.3.4"
+    assert out[last].splitlines()[-3].startswith("client " + host.replace(".", "-"))
+    assert set(mapping["ip"]) == {"198.51.100.9", "198.51.100.255", "198.51.100.23", "9.12.1.5", "9.12.1.2"}
+    assert verify_scrubbed_folder(str(tmp_path / "case_scrubbed"), mapping, config=ScrubConfig(), jobs=1) == []
+
+
+@pytest.mark.parametrize("first, last", [("a.txt", "z.txt"), ("z.txt", "a.txt")])
+def test_a_neighbour_inside_makes_no_address_of_a_version(tmp_path, first, last):
+    files = {first: "nat64 64:ff9b::90c:102 up\nfrom 203.0.113.9 port 22\n", last: "Firmware 9.12.1.2 loaded, tool-9.12.1.2.log\n",
+             "m.txt": "fw 192.0.2.7 bc 7.1.2.3\n198.51.100.7 is up, from 9.12.1.5 port 22 to 192.0.2.7\n"}
+    one, four = (scrubbed(tmp_path, files, f"case{jobs}", jobs=jobs) for jobs in (1, 4))
+    assert one == four and one[last] == files[last] and "90c:102" not in one[first]
+    maps = [json.loads(p.read_text()) for p in (tmp_path / "ds").glob("*_mappings.json")]
+    assert all(m["ip"] == maps[0]["ip"] and "9.12.1.2" not in m["ip"] for m in maps)
+    assert verify_scrubbed_folder(str(tmp_path / "case1_scrubbed"), maps[0], config=ScrubConfig(), jobs=1) == []
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+def test_a_network_that_only_a_regular_expression_names(tmp_path, jobs):
+    files = {"a.txt": "nat64 64:ff9b::cb00:7109 up\n", "b.txt": "allow ^203\\.0\\.113\\.\n"}
+    assert scrubbed(tmp_path, files, jobs=jobs)["a.txt"].endswith("\nnat64 64:ff9b::c610:9 up\n")
+
+
+def test_verify_finds_a_neighbour_inside_an_ipv6_address(tmp_path):
+    def found(line):
+        (tmp_path / "a.txt").write_text(line + "\n")
+        return [f["category"] for f in verify_scrubbed_folder(str(tmp_path), {"ip": {"198.51.100.23": "198.16.0.23"}}, jobs=1)]
+    assert found("inet6 3fff::11:198:51:100:24/64") == found("nat64 64:ff9b::c633:6400/120") == ["IPv4 address in IPv6"]
+    assert found("inet6 3fff::11:198:16:0:24/64 3fff::11:198:51:100:1ab 64:ff9b::c610:18") == []
+    assert found("port_name 50:06:01:60:01:98:00:51 50:06:01:60:198:51:100:24 fe80::c633:6418") == []
+
+
+def test_verify_reads_a_file_with_a_long_number_behind_a_colon(tmp_path):
+    (tmp_path / "a.txt").write_text("digest:" + "3082a1b7" * 9999 + "\ndb user=jdoesmith:sommerwind\n")
+    found = verify_scrubbed_folder(str(tmp_path), {"ip": {"198.51.100.23": "198.16.0.23"}}, jobs=1)
+    assert [f["category"] for f in found] == ["unlisted user name", "unlisted password"]

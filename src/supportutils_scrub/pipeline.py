@@ -897,9 +897,12 @@ def build_chain(seed, config, deterministic=False, include_ldap=True):
                         username_scrubber=username)
 
     mac = MACScrubber(config, mappings=seed, deterministic=deterministic)
+    ip = IPScrubber(config, mappings=seed)
+    ip.learn_named()
     chain = [
-        IPScrubber(config, mappings=seed),
-        IPv6Scrubber(config, mappings=seed, deterministic=deterministic, mac=mac),
+        ip,
+        IPv6Scrubber(config, mappings=seed, deterministic=deterministic, mac=mac,
+                     ip=ip if _CONFIG_GATES['ip'](config) else None),
         mac,
         auth,
         # Email must run before keyword/hostname/domain: once the domain part

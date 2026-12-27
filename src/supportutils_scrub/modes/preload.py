@@ -95,7 +95,7 @@ def run_preload_mode(args, logger):
     # a domain only the last input declares has hosts in the first one
     learn_mappings([], args, mappings, config, found)
     networks = IPScrubber(config, mappings=mappings)
-    networks.replay((), [(ip, None) for ip in found.addresses if '/' not in ip])
+    networks.replay((), [(ip, None) for ip in networks.named() if '/' not in ip])
     mappings.update(subnet=networks.subnet_dict, ip=networks.ip_dict)
     if config.obfuscate_mac:
         cards = MACScrubber(config, mappings=mappings)

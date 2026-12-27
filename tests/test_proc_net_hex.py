@@ -15,6 +15,7 @@ addrconf.c, mcast.c, anycast.c). Addresses are documentation ranges only.
 
 import ipaddress
 import logging
+import json
 import os
 
 import pytest
@@ -28,6 +29,8 @@ from supportutils_scrub.processor import FileProcessor
 from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.verify import verify_scrubbed_folder
 
+from test_fastsub import takes_linear_time
+from test_known_secrets import scrubbed
 from test_parallel_scheduling import _Inline
 
 
@@ -853,3 +856,67 @@ def test_s390x_and_x86_captures_in_one_run_keep_their_own_byte_order(tmp_path, m
     little = (tmp_path / "capture_scrubbed" / "proc.txt").read_text()
     assert _enc(fake, "v4", little=False) + ":0016" in big and "CB00710A" not in big
     assert _enc(fake, "v4") + ":0016" in little and "0A7100CB" not in little
+
+
+ROUTES = ["eth0\t00000000\t017100CB\t0003\t0\t0\t0\t00000000\t0\t0\t0", "eth0\t007100CB\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0"]
+
+
+@pytest.mark.parametrize("lead", ["Dec 20 09:00:11 web01 waagent[1201]: ", "2026-12-20T09:00:11.123456+01:00 web01 waagent[1201]: ",
+                                  "2026-12-20 09:00:11,123 INFO Daemon ", "[  12.345678] ", ""])
+@pytest.mark.parametrize("tab", ["\t", "#011", "\\t"])
+def test_a_route_behind_a_log_prefix(tmp_path, lead, tab):
+    text = "".join(f"{lead}{line}\n" for line in [ROUTE_HEAD, *ROUTES]).replace("\t", tab)
+    for text in (text, PAD + text + PAD):
+        out, fp = _scrub(text, name="messages.txt")
+        gate, net = (_enc(_fake(fp, ip), "v4") for ip in ("203.0.113.1", "203.0.113.0"))
+        assert out == text.replace("017100CB", gate).replace("007100CB", net)
+        assert fp["ip"].subnet_dict == {"203.0.113.0/24": _fake(fp, "203.0.113.0") + "/24"}
+    for name, text, found in ("left", text, {"017100CB"}), ("done", out, set()):
+        (tmp_path / name).mkdir()
+        assert {v for _c, v in _verify(tmp_path / name, text, {"ip": {"203.0.113.1": "198.16.0.1"}})} == found
+
+
+@pytest.mark.parametrize("mask, gate", [("00FFFFFF", "0302010A"), ("FFFFFF00", "0A010203")])
+def test_verify_reports_a_route_no_mapping_knows(tmp_path, mask, gate):
+    row = "Dec 20 09:00:11 localhost waagent[1201]: eth0\t%s\t%s\t0003\t0\t0\t0\t%s\t0\t0\t0\n"
+
+    def found(text):
+        (tmp_path / "messages.txt").write_text(text)
+        return [(f["category"], f["value"], f["line"]) for f in verify_scrubbed_folder(
+            str(tmp_path), {}, config=ScrubConfig(obfuscate_private_ip=True), check_identity=False, jobs=1)]
+    assert found(row % ("00000000", "00000000", mask) + row % ("00000000", gate, "00000000")) == [("unlisted IPv4", gate, 2)]
+    # a pseudonym in either order, where no mask says which it is
+    for fake in ("050010C6", "C6100005"):
+        assert found(row % ("00000000", fake, "00000000")) == []
+
+
+@pytest.mark.parametrize("line", ["app:\t016433C6\t0003\t0\t0\t0\t00000000\t0\n", "a\t00000000\t016433C6\t0003\tx\t0\t0\t00000000\t0\n",
+                                  "eth0 00000000 016433C6 0003 0 0 0 00000000 0\n"])
+def test_what_only_looks_like_a_route_is_left(line):
+    assert _scrub(line, name="messages.txt")[0] == line
+
+
+def test_a_long_line_of_tabs_and_digits_takes_linear_time():
+    s = _chain()["ip"]
+    for text in "\t00000000" * 40_000, "\t00000000\t016433C6\t0003\t0\t0\t0" * 9000, "\t0\t" + "1" * 200_000, "#01100000000" * 30_000, "fw 7.1 bc " * 30_000, "fw 7.1.1.1" + " " * 200_000 + "bc", "1-2-3-4 " * 30_000:
+        assert takes_linear_time(s.scrub, text), text[:20]
+
+
+@pytest.mark.parametrize("jobs", [1, 4])
+@pytest.mark.parametrize("uname, row", [
+    (UNAME_S390X, "eth0\t00000000\tCB007101\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"),
+    (UNAME_X86, "eth0\t00000000\t017100CB\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"),
+    (UNAME_S390X, "   0: 00000000000000000000FFFFCB007101:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 "
+                  "00000000     0        0 10037 1 0000000000000000 100 0 0 10 0\n")])
+def test_a_row_that_does_not_show_its_byte_order_is_known_before(tmp_path, uname, row, jobs):
+    files = {"a.txt": "nat64 64:ff9b::cb00:7101 up\n", "basic-environment.txt": uname + "\n", "proc.txt": "head\n" + row}
+    out = scrubbed(tmp_path, files, jobs=jobs)
+    [mapping] = [json.loads(p.read_text()) for p in (tmp_path / "ds").glob("*_mappings.json")]
+    assert mapping["ip"] == {"203.0.113.1": "198.16.0.1"} and len(mapping["subnet"]) == 1
+    assert "64:ff9b::c610:1 up" in out["a.txt"]
+
+
+def test_a_row_of_an_output_that_does_not_show_its_byte_order(tmp_path):
+    row = "eth0\t00000000\t010010C6\t0003\t0\t0\t0\t00000000\t0\t0\t0\n"
+    text = "# INFO: Sensitive information in this file has been obfuscated by supportutils-scrub.\n# processed by supportutils-scrub\n" + row
+    assert scrubbed(tmp_path, {"proc.txt": text})["proc.txt"].endswith(row)

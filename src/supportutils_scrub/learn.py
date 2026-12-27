@@ -844,7 +844,9 @@ class Names:
         whole, text = text, as_lines(listing.text if listing else text)
         for lines in filter(None, (bare_lines(text)[0], text)):
             self.read_lines(base, lines)
-        addresses = IPScrubber.addresses(text)
+        raw = listing.text if listing else whole
+        # ^203\.0\.113\. is a network, 203.0.113. alone may be a version
+        addresses = IPScrubber.addresses(raw if '\\.' in raw else text)
         done = 'processed by supportutils-scrub' in text[:1000]
         macs = {*macs_behind(text), *(mac.lower().replace('-', ':') for _, mac in macs_in(text))}
         sids, agents = sids_in(text, base, self.loose)

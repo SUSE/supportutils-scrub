@@ -601,6 +601,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         # IPv6 and MAC allocate deterministically in workers (see
         # _build_chain), so they need no pre-pass.
         ip = IPScrubber(config, mappings=frozen_seed)
+        ip.learn_named()
         # Big compressed logs are staged plain and chunked like any big file.
         staged_map = {}          # staged path -> (original, ext, opener)
         work_files = []

@@ -100,6 +100,41 @@ class TestVersionStringFalsePositives:
         assert s.scrub(line) == line
         assert not s.mapping
 
+    @pytest.mark.parametrize("line", [
+        "BIOS 2.4.1.7 09/13/2023", "BIOS Version: 2.4.1.7", "Firmware 9.12.1.2 loaded", "firmware version: 9.12.1.2",
+        "FW version 9.12.1.2", "bnx2x: fw 7.13.21.0 bc 7.16.6.0", "firmware-version: 7.13.21.0 bc 7.16.6.0",
+        "BIOS 2.4.1.7, portable", "Firmware 9.12.1.2 - viable", "BIOS 2.4.1.7\nport 22 is up",
+    ])
+    def test_a_version_behind_its_word(self, line):
+        s = _make(private=True)
+        assert s.scrub(line) == line
+        assert not s.mapping and not s.discover(line)[1] and not IPScrubber.addresses(line)
+
+    @pytest.mark.parametrize("line", [
+        "firmware server 198.51.100.7", "fw 198.51.100.7 port 22", "fw 198.51.100.7", "fw 9.12.1.2 dropped it",
+        "BIOS update from 198.51.100.7", "fw=198.51.100.7", "fw=9.12.1.2 bc 7", "Firmware 198.51.100.7 is down",
+        "firmware 9.12.1.2/24", "firmware 9.12.1.2:443", "firmware 9.12.1.2 port 443", "Firmware 9.12.1.2 to 203.0.113.9",
+        "fw 9.12.1.2 dst 203.0.113.9", "bc 9.12.1.2", "bios: 198.51.100.7",
+        "firmware 9.12.1.2, port 443", "Firmware 9.12.1.2  port 22", "Firmware 9.12.1.2 dport 22", "Firmware 9.12.1.2 sport 22",
+        "Firmware 9.12.1.2 netmask 255.255.255.0", "Firmware 9.12.1.2 -> 203.0.113.9", "Firmware 9.12.1.2 > 203.0.113.9",
+        "Firmware 9.12.1.2 TO 203.0.113.9", "Firmware 9.12.1.2 via 203.0.113.9", "mybios 9.12.1.2", "BIOS 10.1.2.3",
+    ])
+    def test_an_address_behind_such_a_word(self, line):
+        s = _make(private=True)
+        assert "198.51.100.7" not in s.scrub(line) and "9.12.1.2" not in s.scrub(line) and "10.1.2.3" not in s.scrub(line)
+        assert s.mapping
+
+    def test_a_range_behind_such_a_word(self):
+        s = _make()
+        assert s.scrub("firmware 9.12.1.2-9.12.1.9 allowed") == "firmware 198.16.0.2-198.16.0.9 allowed"
+
+    def test_a_version_that_stands_elsewhere_as_an_address(self):
+        other = "Accepted publickey for root from 9.12.1.2 port 22\n"
+        line = "Firmware 9.12.1.2 loaded, dmi:bvnVendor:bvr9.12.1.2:bd09/13/2023:\n"
+        s = _make()
+        s._seen = IPScrubber.addresses(line + other)
+        assert s.scrub(line) == line.replace("9.12.1.2 ", s.mapping["9.12.1.2"] + " ")
+
 
 class TestSubnetAwareness:
     def test_same_subnet_ips_stay_together(self):

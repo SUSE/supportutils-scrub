@@ -23,9 +23,12 @@ from supportutils_scrub.domain_scrubber import DOT_FORMS, is_preserved_domain, _
 from supportutils_scrub.email_scrubber import EMAIL_RE, address, is_public_address, is_url_password
 from supportutils_scrub.hostname_scrubber import is_service, preserved_hostnames
 from supportutils_scrub.ip_scrubber import (
-    BEFORE_DATE, BEHIND_WORD, IN_NAME_RE, IPScrubber, _WITH_PORT, _quad_starts, is_version, swap_words,
+    BEFORE_DATE, BEHIND_WORD, IN_NAME_RE, PROC_ROUTE_RE, ROUTE_HINTS, IPScrubber, _WITH_PORT, _quad_starts,
+    is_version, proc_net_little, proc_rows, proc_spans, swap_words,
 )
-from supportutils_scrub.ipv6_scrubber import WELL_KNOWN, _EUI64_RE, _V6_HINTS, IPv6Scrubber, _address
+from supportutils_scrub.ipv6_scrubber import (
+    CANDIDATE_V6, MULTICAST, WELL_KNOWN, _EUI64_RE, _V6_HINTS, IPv6Scrubber, _address, _split_port, ipv4_in,
+)
 from supportutils_scrub.ldap_dn_scrubber import _is_safe_ad_value
 from supportutils_scrub.learn import apart, name_parts
 from supportutils_scrub.mac_scrubber import GROUP_OF_HOST, MACScrubber, joined_forms, macs_in, no_card
@@ -33,7 +36,7 @@ from supportutils_scrub.password_scrubber import (
     _OPEN_QUOTE_RE, _POINTER_RE, _SMALL_RE, _is_placeholder, _not_a_secret, any_case, closes, is_error_text, is_kept, is_message, is_pam_rule,
     is_no_token, is_reference, names_file, secret_spans,
 )
-from supportutils_scrub.scrubber import AFTER_ESCAPE, AT_SIGNS, dash_forms, in_pseudonym, is_pseudonym
+from supportutils_scrub.scrubber import AFTER_ESCAPE, AT_SIGNS, FAKE_RE, dash_forms, in_pseudonym, is_pseudonym
 from supportutils_scrub.serial_scrubber import spellings, stands_out
 from supportutils_scrub.trie_re import build_trie_pattern
 from supportutils_scrub.unlisted import DOMAIN, HOST, SECRET, USER, named_alike, named_in_addresses, unlisted_names
@@ -168,11 +171,33 @@ def _is_safe_mac(mac_str):
     return normalized.startswith((_FAKE_MAC_OUI, GROUP_OF_HOST)) or no_card(normalized)
 
 
+# what follows the first group of an address, or of a time
+_V6_TAIL_RE = re.compile(r':[0-9A-Fa-f:]{4,}')
+
+
+def _near(ip, ctx):
+    """Whether ip is a real address of the mapping, or of a network of one."""
+    return ip in ctx['ips'] or ip.rpartition('.')[0] in ctx['networks'] and not FAKE_RE.fullmatch(ip)
+
+
+def _may_hold(tail, ctx):
+    """Whether an IPv6 address that ends in tail, maybe with a port, may hold such an address."""
+    groups = [int(g[:5] or '0', 16) for g in tail.split(':')]          # a port has five digits, a checksum thousands
+    return any(_near('%x.%x.%x.%x' % tuple(four), ctx) or _near('%d.%d.%d.%d' % (*divmod(four[2], 256), *divmod(four[3], 256)), ctx)
+               for four in (([0, 0] + groups)[-4:], ([0, 0, 0] + groups)[-5:-1]))
+
+
 def _real_addresses(text, ctx, check_mac):
     """[(position, category, value)] of the addresses that are none of ours,
     without those _IP_RE finds."""
     found = [(pos, 'unlisted MAC', mac) for pos, mac in macs_in(text)
              if not _is_safe_mac(mac)] if check_mac else []
+    if ctx.get('ips') and ctx['check_ipv6'] and \
+            any(_may_hold(tail, ctx) for tail in set(_V6_TAIL_RE.findall(text))):
+        for m in fastsub.iter_spans(CANDIDATE_V6, text, fastsub.hint_spans(text, _V6_HINTS)):
+            ip = _split_port(m)[0] if m.group(1).count(':') > 1 else None
+            if ip and ip not in MULTICAST and any(ipv4_in(ip, ctx['ips'].__contains__, lambda v4: _near(v4, ctx))):
+                found.append((m.start(1), 'IPv4 address in IPv6', m.group(1)))
     if not ctx['check_allowlist']:
         return found
     if ctx['check_ipv6']:
@@ -187,6 +212,15 @@ def _real_addresses(text, ctx, check_mac):
             text, _quad_starts(text), ctx['networks'].__contains__):
         if not ctx['is_safe'](ip):
             found.append((start, 'unlisted IPv4', text[start:end]))
+    routes = proc_rows(PROC_ROUTE_RE, text, proc_spans(text, ROUTE_HINTS))
+    little = bool(routes) and proc_net_little(text, None)
+    for m in routes:
+        for g in (1, 2):
+            b = bytes.fromhex(m.group(g))
+            ip, other = (str(ipaddress.IPv4Address(o)) for o in ((b[::-1], b) if little else (b, b[::-1])))
+            # no row may say which order it is
+            if not ctx['is_safe'](ip) and not FAKE_RE.fullmatch(other):
+                found.append((m.start(g), 'unlisted IPv4', m.group(g)))
     return sorted(found)
 
 
@@ -649,8 +683,8 @@ _ALNUM_L, _ALNUM_R = rf'(?:(?<![A-Za-z0-9])|{AFTER_ESCAPE})', r'(?![A-Za-z0-9])'
 _H8, _H4 = '[0-9A-Fa-f]{8}', '[0-9A-Fa-f]{4}'
 _LINE = r'(?<![^\n])'                        # at a line start
 _HEX8_PLACES = (
-    # before its port (tcp, udp, ..., ip_vs) or a tab (route)
-    r'(?<![0-9A-Za-z])(?=%s(?::%s(?![0-9A-Za-z])|\t))' % (_H8, _H4),
+    # before its port (tcp, udp, ..., ip_vs) or a tab (route), as a log writes it
+    r'(?:(?<![0-9A-Za-z])|(?<=#011)|(?<=\\t))(?=%s(?::%s(?![0-9A-Za-z])|\t|#011|\\t))' % (_H8, _H4),
     # ip_vs_conn(_sync) "%-3s %08X %04X %08X %04X %08X %04X": client,
     # virtual, real server after the protocol; an IPv4 real server of an
     # IPv6 service comes after a %pI6 client and virtual
@@ -1020,7 +1054,7 @@ def _line_findings(line, lineno, ctx, out, text, line_start, addresses, left):
             if line[m.end():m.end() + 13].lower() == '.in-addr.arpa' and \
                     ctx['is_safe']('.'.join(reversed(ip_str.split('.')))):
                 continue
-            if _looks_like_version_context(line, m.start()) or line.startswith('.jar', m.end()) \
+            if _looks_like_version_context(line, m.start(), ctx['ips'].__contains__) or line.startswith('.jar', m.end()) \
                     or _is_release(line, m.start(), m.end()):
                 continue
             add(_R_IP, 'unlisted IPv4', ip_str)
@@ -1143,7 +1177,7 @@ def _scan_piece_by_line(text, ctx, base, pem, check_mac):
             for m in terms.rx.finditer(line):
                 val = m.group(0)
                 label = labels.get(fastsub.key(val) if terms.ci else val)
-                if label == 'IPv4 address' and _looks_like_version_context(line, m.start()) \
+                if label == 'IPv4 address' and _looks_like_version_context(line, m.start(), ctx['ips'].__contains__) \
                         or in_pseudonym(line, *m.span()):
                     continue
                 # a module author mapped where it was written elsewhere
@@ -1200,7 +1234,7 @@ def _scan_piece(text, ctx, base, pem, check_mac):
             val = text[s:e]
             label = labels.get(fastsub.key(val) if terms.ci else val)
             start, lineno = line_of(s)
-            if label == 'IPv4 address' and _looks_like_version_context(text, s) or in_pseudonym(text, s, e):
+            if label == 'IPv4 address' and _looks_like_version_context(text, s, ctx['ips'].__contains__) or in_pseudonym(text, s, e):
                 continue
             if label == 'email address' and is_public_address(text, s, val):
                 continue
@@ -1612,7 +1646,7 @@ def _name_hits(name, ctx):
         for s, e in terms.find(name, low, runs):
             val = name[s:e]
             label = labels.get(fastsub.key(val) if terms.ci else val)
-            if label == 'IPv4 address' and _looks_like_version_context(name, s) or in_pseudonym(name, s, e):
+            if label == 'IPv4 address' and _looks_like_version_context(name, s, ctx['ips'].__contains__) or in_pseudonym(name, s, e):
                 continue
             yield label, val
     if ctx['check_allowlist']:
@@ -1637,6 +1671,7 @@ def _prepare_ctx(ctx):
     ctx['matchers'], ctx['labels'] = _build_matchers(ctx['mappings'])
     ctx['spanning'] = [term for found in (*ctx['mappings'].values(), ctx['identity_lower']) for term in found
                        if '/' in term or ' ' in term or '\n' in term or listings.in_time(term)]
+    ctx['ips'] = set(ctx['mappings'].get('ip', ())).difference(ctx['mappings'].get('ip', {}).values())
     ctx['networks'] = {ip.rsplit('.', 1)[0] for ip in ctx['mappings'].get('ip', ())}
     hosts, domains = ctx['mappings'].get('hostname', ()), ctx['mappings'].get('domain', ())
     ctx['alike'] = named_alike(hosts, domains)

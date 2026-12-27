@@ -369,6 +369,13 @@ def test_a_stream_learns_a_name_it_has_only_seen_before(monkeypatch, tmp_path, c
     assert out.split('\n')[1:3] == ['search dom1.aaa', 'lost dom1.aaa']
 
 
+def test_a_stream_knows_later_what_an_ipv6_address_shows(monkeypatch, tmp_path, capsysbinary):
+    inside = b'inet6 2001:db8:70:11:198:51:100:23/64 scope global\n'
+    out = _stream(monkeypatch, tmp_path, capsysbinary, inside, b'inet 198.51.100.23/24 scope global\n', inside, inside).split('\n')
+    assert out[1] == 'inet 198.16.0.23/24 scope global' and out[2] == out[3] and ':198:16:0:23/64' in out[2]
+    assert _saved(tmp_path)['ipv6']['2001:db8:70:11:198:51:100:23'].endswith(':198:16:0:23')
+
+
 @pytest.mark.parametrize('pieces', [
     ['one\nHEAD\n', 'BODY\n' * 3, 'BODY\n' * 3 + 'END\ntwo\n'],
     ['one\nHEAD\n' + 'BODY\n' * 3 + 'END', '\ntwo\n']])         # server.key without a last newline

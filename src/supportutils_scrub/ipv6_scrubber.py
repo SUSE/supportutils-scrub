@@ -7,8 +7,8 @@ from typing import Dict, Match, Optional
 from supportutils_scrub.det import dhash
 from supportutils_scrub.fastsub import _edited, giter, gsub, hint_spans, sub_spans
 from supportutils_scrub.ip_scrubber import (
-    BEHIND_WORD, PROC_SOCK_RE, _NOT_A_LOG_LINE, proc_net_little, proc_rows, proc_spans, swap_words)
-from supportutils_scrub.scrubber import AFTER_ESCAPE, AFTER_LABEL, Scrubber
+    BEHIND_WORD, PROC_SOCK_RE, QUAD, _NOT_A_LOG_LINE, proc_net_little, proc_rows, proc_spans, swap_words)
+from supportutils_scrub.scrubber import AFTER_ESCAPE, AFTER_LABEL, FAKE_RE, Scrubber
 
 # two dots in a row are none of the address: strongSwan writes here...there
 CANDIDATE_V6 = re.compile(
@@ -46,6 +46,8 @@ SOLICITED   = ipaddress.IPv6Network("ff02::1:ff00:0/104")
 # link-local).
 FAKE_POOL = ipaddress.IPv6Network("3fff::/20")
 GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
+# ::ffff:0:a.b.c.d and the prefix of NAT64 beside the usual ones
+_MAY_HOLD_IPV4 = (GLOBAL_UNICAST, LINK_LOCAL, ULA, ipaddress.IPv6Network("::/64"), ipaddress.IPv6Network("64:ff9b::/32"))
 
 # The /proc/net tables that print an address with %pi6: 32 lowercase hex
 # digits in network order, on every architecture (net/ipv6/ip6_fib.c,
@@ -80,6 +82,8 @@ _EUI64_RE = re.compile(
     r'(?i)(?<=:)(?!0?21a:2bff)[0-9a-f]{1,4}:[0-9a-f]{0,2}ff:fe[0-9a-f]{2}:[0-9a-f]{1,4}(?![0-9a-f:])'
     r'|(?<![0-9a-z])fe80000000000000(?!021a2b)[0-9a-f]{6}fffe[0-9a-f]{6}(?![0-9a-z])')
 
+_QUAD_RE = re.compile(QUAD)
+
 
 def _mac_in(ip):
     """The MAC the lower half of ip was made from (EUI-64), or None."""
@@ -101,6 +105,22 @@ def _shows_its_mac(real, fake):
     return mac is not None and mac == _mac_in(ipaddress.IPv6Address(fake))
 
 
+def ipv4_forms(ip):
+    """What the lower half of ip would be as an IPv4 address: 198.51.100.23 of
+    ...:198:51:100:23 (its digits are decimal ones, else ''), and of ...:c633:6417."""
+    b = ip.packed
+    decimal = '.'.join('%x' % (b[i] << 8 | b[i + 1]) for i in (8, 10, 12, 14))
+    return decimal if _QUAD_RE.fullmatch(decimal) else '', '%d.%d.%d.%d' % tuple(b[12:])
+
+
+def ipv4_in(ip, knows, near):
+    """ipv4_forms(ip), each '' unless the run knows it, or another address of its
+    network. A WWN or a version is no address, and fd00::100:5 may be any host."""
+    decimal, in_hex = ipv4_forms(ip) if any(ip in net for net in _MAY_HOLD_IPV4) else ('', '')
+    host = ip in LINK_LOCAL or ip in ULA or int(ip) >> 32 == 0
+    return decimal if near(decimal) else '', in_hex if (knows if host else near)(in_hex) else ''
+
+
 def _address(token):
     try:
         return ipaddress.IPv6Address(token)
@@ -114,6 +134,10 @@ def fakes_in(text):
         ip = _address(token)
         yield token
         yield ip and _mac_in(ip) or token
+    for token in re.findall(r'\bfe80::[0-9a-f:]+\b', text):
+        ip = _address(token)
+        if ip and any(map(FAKE_RE.fullmatch, ipv4_forms(ip))):
+            yield token
 
 
 def _in_socket_row(m):
@@ -141,14 +165,16 @@ class IPv6Scrubber(Scrubber):
     name = 'ipv6'
 
     def __init__(self, config: Dict, mappings: Optional[Dict] = None, deterministic: bool = False,
-                 mac=None) -> None:
+                 mac=None, ip=None) -> None:
         self.config = config or {}
         self.deterministic = deterministic
         self.mac = mac
+        self.ip = ip
 
         self.ipv6_map: Dict[str, str] = {
             real: fake for real, fake in (mappings or {}).get('ipv6', {}).items()
             if not (mac and mac.config.obfuscate_mac and _shows_its_mac(real, fake))}
+        self.see()
         # Every fake we have emitted. The second sub pass (CANDIDATE_V6) sees
         # the AF_INET6 pass's own "fake:port" output; without this set it
         # would re-scrub our fakes into second-generation fakes and pollute
@@ -172,14 +198,26 @@ class IPv6Scrubber(Scrubber):
     def _should_obfuscate(self) -> bool:
         return self.config.obfuscate_ipv6
 
+    def _shows_ipv4(self, real, fake):
+        known = {v4 for v4 in ipv4_in(ipaddress.IPv6Address(real), self.ip.knows, self.ip.near) if v4 and self.ip._wants(v4)}
+        return bool(known) and not known.isdisjoint(ipv4_forms(ipaddress.IPv6Address(fake)))
+
+    def see(self):
+        """More IPv4 addresses were seen: a fake that shows one was made before,
+        in a stream or by version 1.17 or older."""
+        if self.ip:
+            for real in [real for real, fake in self.ipv6_map.items() if self._shows_ipv4(real, fake)]:
+                del self.ipv6_map[real]
+
     def _keeps_prefix(self, ip):
-        return ip in MULTICAST or (ip in LINK_LOCAL or ip in ULA) \
-            and not getattr(self.config, 'obfuscate_private_ip', True)
+        if ip in LINK_LOCAL or ip in ULA:
+            return not getattr(self.config, 'obfuscate_private_ip', True)
+        return ip not in GLOBAL_UNICAST
 
     def _other_half(self, ip):
         """The lower half of the fake where the real one tells who it is: it
-        holds a MAC, or stands behind the prefix every link has. fe80::1 is
-        any router."""
+        holds a MAC or an IPv4 address of the run, or stands behind the prefix
+        every link has. fe80::1 is any router."""
         if ip in SOLICITED:
             # as MACScrubber does with the group's MAC
             return ip.packed[8:13] + bytes.fromhex(dhash('%02x:%02x:%02x' % tuple(ip.packed[13:]), 3))
@@ -190,6 +228,14 @@ class IPv6Scrubber(Scrubber):
         if fake:
             b = bytes.fromhex(fake.replace(':', ''))
             return bytes([b[0] ^ 2]) + b[1:3] + b'\xff\xfe' + b[3:]
+        if self.ip:
+            decimal, in_hex = ipv4_in(ip, self.ip.knows, self.ip.near)
+            fake = self.ip.inside(decimal)
+            if fake:
+                return bytes.fromhex(''.join(octet.zfill(4) for octet in fake.split('.')))
+            fake = self.ip.inside(in_hex)
+            if fake:
+                return ip.packed[8:12] + ipaddress.IPv4Address(fake).packed
         if ip in LINK_LOCAL and int(ip) & 0xffffffffffffffff > 0xffff:
             return bytes(2) + bytes.fromhex(dhash(str(ip), 6))
         return None
@@ -197,9 +243,7 @@ class IPv6Scrubber(Scrubber):
     def _skip_scope(self, ip: ipaddress.IPv6Address) -> bool:
         if ip in UNSPECIFIED or ip in LOOPBACK or ip in WELL_KNOWN or ip in FAKE_POOL:
             return True
-        if self._keeps_prefix(ip):
-            return self._other_half(ip) is None
-        return not (ip in GLOBAL_UNICAST or ip in LINK_LOCAL or ip in ULA)
+        return self._keeps_prefix(ip) and self._other_half(ip) is None
 
     def _new_fake_net(self, real):
         """A /48 of the pool. With --jobs it is a hash of the real one, so
@@ -239,6 +283,8 @@ class IPv6Scrubber(Scrubber):
         if half and b[8:] == ip.packed[8:]:
             b = b[:8] + half
         fake = str(ipaddress.IPv6Address(b))
+        if '.' in fake:         # so writes Python 3.13 what was ::ffff:c633:6417
+            fake = '::ffff:%x:%x' % (b[12] << 8 | b[13], b[14] << 8 | b[15])
         self.ipv6_map[str(ip)] = fake
         self._fakes.add(fake)
         return fake
@@ -280,7 +326,7 @@ class IPv6Scrubber(Scrubber):
                 swap = little
             b = bytes.fromhex(tok)
             ip = ipaddress.IPv6Address(swap_words(b) if swap else b)
-            # ::ffff:a.b.c.d is outside 2000::/3: the IPv4 scrubber's
+            # ::ffff:a.b.c.d is the IPv4 scrubber's, which came before
             if self._skip_scope(ip) or str(ip) in self._fakes:
                 continue
             b = ipaddress.IPv6Address(self._fake_for(ip)).packed
