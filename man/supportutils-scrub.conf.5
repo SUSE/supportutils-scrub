@@ -66,7 +66,7 @@ Specifies whether MAC addresses should be obfuscated.
 .PD
 .TP
 .B obfuscate_serial
-Specifies whether hardware serial numbers and system UUIDs (from dmidecode output), the serial numbers printed by hwinfo, udevadm, smartctl, nvme, ipmitool, lspci, multipath, the tools of RAID controllers and the kernel log, those of virtual machines and storage targets, the machine ID, and the number of a Windows domain (\fIS\-1\-5\-21\-...\fR) should be obfuscated. An asset tag that may be an ordinary word or number and a serial number like 00000001 are replaced behind their label only, and \fB\-\-verify\fR does not look for them.
+Specifies whether hardware serial numbers and system UUIDs (from dmidecode output), the serial numbers printed by hwinfo, udevadm, smartctl, nvme, ipmitool, lspci, multipath, the tools of RAID controllers and the kernel log, those of virtual machines and storage targets, the machine ID, the ID of a machine at Amazon, Azure or Google and of the networks and disks that belong to it (\fIi\-...\fR, \fIvpc\-...\fR, \fIvol\-...\fR), and the number of a Windows domain (\fIS\-1\-5\-21\-...\fR) should be obfuscated. An asset tag that may be an ordinary word or number and a serial number like 00000001 are replaced behind their label only, and \fB\-\-verify\fR does not look for them.
 .PD 0
 .IP * 2
 \fBValues\fR: \fIyes\fR or \fIno\fR (default: yes)

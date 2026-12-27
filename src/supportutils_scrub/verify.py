@@ -34,7 +34,7 @@ from supportutils_scrub.password_scrubber import (
     is_no_token, is_reference, names_file, secret_spans,
 )
 from supportutils_scrub.scrubber import AFTER_ESCAPE, AT_SIGNS, dash_forms, in_pseudonym, is_pseudonym
-from supportutils_scrub.serial_scrubber import stands_out
+from supportutils_scrub.serial_scrubber import spellings, stands_out
 from supportutils_scrub.trie_re import build_trie_pattern
 from supportutils_scrub.unlisted import DOMAIN, HOST, SECRET, USER, named_alike, named_in_addresses, unlisted_names
 from supportutils_scrub.username_scrubber import UsernameScrubber
@@ -759,6 +759,8 @@ def _collect_terms(mappings: dict):
                 terms.append(real_val[:7] + '+')        # as ps cuts it
             if key in ('hostname', 'domain', 'user', 'keyword'):
                 terms += dash_forms(real_val)
+            if key == 'serial':
+                terms += spellings(real_val)
             how = ('account' if key == 'cloud_token' and is_account(real_val)
                    else 'word_i' if mode == 'secret' and any_case(real_val) else mode)
             for t in terms:

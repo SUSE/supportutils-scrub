@@ -700,6 +700,7 @@ def _learn_paths(found, files, roots):
     found.sids.update(whole.sids)
     found.systems |= whole.systems
     found.agents |= whole.agents
+    found.serials.update(whole.serials)
     found.samba += Names([('', '\n'.join(sorted(f[max(f.find('/var/'), f.find('/run/'), 0):] for f in files)))]).samba
     hosts, parts = {h.lower() for h in found.hosts}, {part for path in folders | files for part in path.split('/')}
     found.add(Names([('', '\n'.join('# ' + apart(part, hosts) for part in sorted(parts)))]))

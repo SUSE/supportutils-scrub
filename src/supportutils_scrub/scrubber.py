@@ -102,8 +102,19 @@ def dash_forms(name):
     return [name.replace('-', dash) for dash in ('\\x2d', '--', '\\x2d\\x2d')] if '-' in name else []
 
 
+# A machine at Amazon and what belongs to it. PSEUDONYM_RE does not know them:
+# it is searched in every text, and SERIAL_3 is found without.
+CLOUD_KINDS = 'i', 'vpc', 'subnet', 'eni', 'sg', 'vol', 'eipalloc', 'rtb', 'igw'
+_KIND_RE = re.compile(r'(?i)\A(?:' + '|'.join(CLOUD_KINDS) + ')-(?=SERIAL_)')
+
+
+def bare(fake):
+    """SERIAL_3 of i-SERIAL_3."""
+    return _KIND_RE.sub('', fake)
+
+
 def is_pseudonym(value: str) -> bool:
-    return PSEUDONYM_RE.fullmatch(value) is not None
+    return PSEUDONYM_RE.fullmatch(bare(value)) is not None
 
 
 # As they stand in a text, and the fake addresses. A longer number than these
