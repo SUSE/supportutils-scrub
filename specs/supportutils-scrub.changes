@@ -1,4 +1,21 @@
 -------------------------------------------------------------------
+Sun Dec 27 02:47:38 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.18
+  + A password written behind the login (user=name:secret, --user
+    name:secret) is replaced; --verify reports a word there that
+    may be one
+  + The IDs of machines, networks and disks in AWS, Azure and
+    Google Cloud are replaced in every file, also in the names of
+    units, devices and folders
+  + An IPv4 address of the run is replaced inside an IPv6 address
+    too, and in a kernel route table that a log repeats
+  + Firmware versions, names of pid files and extensions with an @
+    and empty options (proxy-passwd= proxy-user=) stay; they were
+    taken for addresses, mail and passwords
+  + A log in which hardly a line repeats takes less time
+
+-------------------------------------------------------------------
 Sat Dec 26 23:45:35 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.17
