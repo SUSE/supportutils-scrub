@@ -7,7 +7,7 @@ import pytest
 
 from supportutils_scrub import cli, parallel, pipeline
 from supportutils_scrub.learn import Names
-from supportutils_scrub.processor import SCRUB_CUTS, text_pieces
+from supportutils_scrub.processor import SCRUB_CUTS, _safe_cut, text_pieces
 
 HEAD = '#==[ Command ]======================================#\n# /bin/rpm -qa\n'
 LOG = ''.join('2026-01-01T10:%02d:%02d.1+01:00 web07 app[1]: up %d\n' % (i // 180, i // 3 % 60, i) for i in range(2000))
@@ -57,8 +57,9 @@ def test_a_list_of_paths_is_cut_between_two(tmp_path):
     assert len(parts) > 10 and all(p.startswith('/usr/') for p in parts[1:])
 
 
-def test_an_audit_log_is_cut_between_two_events(tmp_path):
-    parts = _pieces(tmp_path, HEAD + AUDIT, limit=len(AUDIT) * 2)
+def test_an_audit_log_is_cut_for_the_scrub_between_two_events(tmp_path):
+    assert _pieces(tmp_path, HEAD + AUDIT, limit=len(AUDIT) * 2) == [HEAD + AUDIT]
+    parts = _pieces(tmp_path, HEAD + AUDIT, limit=len(AUDIT) * 2, places=SCRUB_CUTS)
     ids = [re.search(r':(\d+)\)', line).group(1) for p in parts for line in (p.split('\n')[2 * p.startswith(HEAD)], p.split('\n')[-2])]
     assert len(parts) > 10 and all(a != b for a, b in zip(ids[1::2], ids[2::2]))
 
@@ -67,6 +68,21 @@ def test_a_list_of_lsof_is_cut_for_the_scrub_and_keeps_its_heading_for_the_login
     assert _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2) == [HEAD + LSOF]
     parts = _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2, places=SCRUB_CUTS)
     assert len(parts) > 10 and all(p.startswith('systemd ') for p in parts[1:])
+
+
+def test_a_login_far_behind_the_first_line_of_an_audit_log_is_learned(tmp_path, monkeypatch):
+    """The first line says that acct= is a login."""
+    monkeypatch.setattr(pipeline, '_LEARN_PIECE', 4000)
+    log = tmp_path / 'collect.log'
+    log.write_text('2026-01-01 10:00:00 audit records of the last week\n' + AUDIT
+                   + "type=USER_AUTH msg=audit(1767261700.000:9999): pid=1 uid=0 msg='op=PAM:authentication acct=\"latecomer8\" res=success'\n")
+    assert 'latecomer8' in Names(pipeline._text_segments([str(log)])).users
+
+
+def test_a_list_of_lsof_in_one_line_takes_linear_time():
+    from test_fastsub import takes_linear_time
+    line = 'Jan  1 10:00:00 web07 salt: ' + 'java 1 root 1u REG 254,1 9 9 /x\\n' * 6000
+    assert takes_linear_time(lambda text: _safe_cut(b'\nx 1 ' + text.encode() + b'\nup\n', 0, SCRUB_CUTS), line, limit=.1)
 
 
 def test_a_table_of_sar_keeps_its_heading(tmp_path):

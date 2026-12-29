@@ -117,11 +117,11 @@ _AUDIT_ROW = rb'(?:node=\S+ )?type=\S+ msg=audit\('
 _AUDIT_CUT_RE = re.compile(rb'\n' + _AUDIT_ROW + rb'([\d.]+:\d+\))[^\n]*\n(?=' + _AUDIT_ROW + rb'(?!\1)[\d.]+:\d+\))')
 _LSOF_ROW = (rb'\S+ +\d+ [^\n]* (?:cwd|rtd|txt|mem|DEL|\d+[a-zA-Z-]{0,2}) +'
              rb'(?:REG|DIR|CHR|BLK|FIFO|IPv[46]|unix|sock|a_inode|netlink|unknown) ')
-_LSOF_CUT_RE = re.compile(rb'\n' + _LSOF_ROW + rb'[^\n]*\n(?=' + _LSOF_ROW + rb')')
+_LSOF_CUT_RE = re.compile(rb'\n(?=' + _LSOF_ROW + rb')[^\n]*\n(?=' + _LSOF_ROW + rb')')
 # (what a text with such a place holds, the place)
-SAFE_CUTS = (b'\n', _SAFE_CUT_RE), (b' msg=audit(', _AUDIT_CUT_RE)
-# only who learns the logins needs the heading of lsof
-SCRUB_CUTS = SAFE_CUTS + ((b' REG ', _LSOF_CUT_RE),)
+SAFE_CUTS = (b'\n', _SAFE_CUT_RE),
+# who learns the logins needs the heading of lsof and the first line of a log
+SCRUB_CUTS = SAFE_CUTS + ((b' msg=audit(', _AUDIT_CUT_RE), (b' REG ', _LSOF_CUT_RE))
 
 
 def _safe_cut(block, start, places):
