@@ -51,7 +51,7 @@ from supportutils_scrub.processor import (
     FileProcessor, BINARY_SA_PATTERN, BINARY_OBJ_PATTERN, _SCRUB_INFO_HEADER,
     compressed_opener, compression_magic_ok,
     looks_binary, is_binary_head, text_probe, _gzip_header_names, written, COMPRESS_LEVEL, open_compressed_out, writes_plain,
-    text_pieces, single_file_compression, stop_if_disk_full,
+    text_pieces, single_file_compression, stop_if_disk_full, SCRUB_CUT_RE,
 )
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 from supportutils_scrub.translator import open_private
@@ -231,7 +231,7 @@ def _scrub_chunk(payload):
 def _chunk_bounds(path, jobs):
     """The (start, end) byte ranges a big file is scrubbed in."""
     target = min(max(_CHUNK_MIN, os.path.getsize(path) // (jobs * 2) + 1), _CHUNK_MAX)
-    return text_pieces(path, target, max(target, _CHUNK_MAX // 2))
+    return text_pieces(path, target, max(target, _CHUNK_MAX // 2), SCRUB_CUT_RE)
 
 
 def _is_chunkable(path):
@@ -494,12 +494,83 @@ def _replace_batch(batch):
     return [(path, processor.process_file(path, logger), processor.hits) for path in batch]
 
 
+def _replace_chunk(payload):
+    """(the part file, or None when nothing in the piece changed, the scrubbers)."""
+    path, idx, start, end = payload
+    processor, logger = _RUN['secrets']
+    with open(path, 'rb') as f:
+        f.seek(start)
+        text = f.read(end - start).decode('utf-8', errors='surrogateescape')
+    processor.hits = set()
+    done = processor._scrub_content(text, os.path.basename(path), logger)
+    if done == text:
+        return None, processor.hits
+    part = f"{path}.scrubpart{idx:05d}"
+    with open(part, 'wb') as f:
+        f.write(done.encode('utf-8', errors='surrogateescape'))
+    return part, processor.hits
+
+
+def _join_chunks(path, bounds, parts):
+    """Write path anew: its pieces, or the part file of those that changed."""
+    if not any(parts):
+        return
+    tmp = path + '.scrubtmp'
+    unfinished.add(tmp)
+    try:
+        with open(path, 'rb') as src, open(tmp, 'wb') as out:
+            header = _SCRUB_INFO_HEADER.encode('utf-8')
+            if src.read(len(header)) != header:
+                out.write(header)
+            for (start, end), part in zip(bounds, parts):
+                if part:
+                    with open(part, 'rb') as f:
+                        shutil.copyfileobj(f, out, _STAGE_BLOCK)
+                    continue
+                src.seek(start)
+                while start < end:
+                    block = src.read(min(_STAGE_BLOCK, end - start))
+                    if not block:
+                        raise OSError("it became shorter")
+                    out.write(block)
+                    start += len(block)
+        shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        remove_unfinished(tmp)
+
+
 def replace_in_parallel(processor, files, jobs, logger):
     """[(path, whether it is done, the scrubbers whose secrets it held)] of a SecretProcessor."""
     _RUN['secrets'] = processor, logger         # Python 3.6 cannot send a logger
-    with ProcessPoolExecutor(max_workers=jobs) as pool:
-        batches = _balanced_batches(files, jobs * _BATCHES_PER_WORKER)
-        return [one for done in pool.map(_replace_batch, batches) for one in done]
+    # it needs no heading: any line end will do
+    big = {path: text_pieces(path, _CHUNK_THRESHOLD, _CHUNK_THRESHOLD)
+           for path in files if not os.path.islink(path) and _is_chunkable(path)}
+    temporary = [f"{path}.scrubpart{i:05d}" for path in big for i in range(len(big[path]))]
+    unfinished.update(temporary)
+    out = []
+    try:
+        with ProcessPoolExecutor(max_workers=jobs) as pool:
+            chunks = {path: [pool.submit(_replace_chunk, (path, i, *b)) for i, b in enumerate(big[path])] for path in big}
+            batches = _balanced_batches([f for f in files if f not in big], jobs * _BATCHES_PER_WORKER)
+            small = [pool.submit(_replace_batch, batch) for batch in batches]
+            for path, futures in chunks.items():
+                hits, ok = set(), True
+                try:
+                    done = [future.result() for future in futures]
+                    hits = set().union(*(names for _, names in done))
+                    _join_chunks(path, big[path], [part for part, _ in done])
+                except Exception as e:
+                    logger.error(f"Error processing file {path}: {e}")
+                    _stop_if_broken(e)
+                    ok = False
+                out.append((path, ok, hits))
+            for future in small:
+                out += future.result()
+    finally:
+        if temporary:
+            remove_unfinished(*temporary)
+    return out
 
 
 def _learn_batch(payload):

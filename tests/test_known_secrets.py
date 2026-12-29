@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from supportutils_scrub import processor
+from supportutils_scrub import parallel, processor
 from supportutils_scrub.modes import archive, folder
 from supportutils_scrub.password_scrubber import looks_random
 from supportutils_scrub.processor import _SCRUB_INFO_HEADER, FileProcessor
@@ -157,6 +157,47 @@ def test_a_big_log_is_read_in_pieces(tmp_path, monkeypatch):
     out = scrubbed(tmp_path, {"a.log": log, "z.txt": f"X_KEY={KEY}\n"})
     assert KEY not in out["a.log"] and out["a.log"].count("\n") == 500 + _SCRUB_INFO_HEADER.count("\n")
     assert len(log) > 3 * 4096 and max(sizes) <= 2 * 4096
+
+
+HEXED = f"app\0{KEY}".encode().hex().upper()
+BIG = {"a.log": f"row caf\u00e9 {KEY}\r\n" * 900 + "up\n" * 9000 + f"type=PROCTITLE msg=audit(1.2:3): proctitle={HEXED}\n" + KEY,
+       "b.log": "up 1\n" * 9000, "web.log": f"2026-01-01T10:00:01 192.0.2.7 {KEY}\n" * 900, "z.txt": f"X_KEY={KEY}\n"}
+
+
+def test_several_processes_share_a_big_log(tmp_path, monkeypatch):
+    alone = scrubbed(tmp_path, BIG, "alone", jobs=1)
+    monkeypatch.setattr(parallel, "_CHUNK_THRESHOLD", 4096)
+    real, log = parallel._replace_chunk, tmp_path / "chunks"
+    log.write_text("")
+
+    def chunk(payload):
+        with open(log, "a") as f:
+            f.write(os.path.basename(payload[0]) + "\n")
+        return real(payload)
+    chunk.__name__ = chunk.__qualname__ = "_replace_chunk"
+    chunk.__module__ = parallel.__name__
+    monkeypatch.setattr(parallel, "_replace_chunk", chunk)
+    shared = scrubbed(tmp_path, BIG, "shared", jobs=4)
+    assert shared == alone and KEY not in "".join(shared.values()) and HEXED not in shared["a.log"]
+    assert shared["b.log"] == BIG["b.log"]
+    assert all(shared[n].count("# INFO") == 1 for n in ("a.log", "web.log"))
+    assert all(log.read_text().count(n) > 5 for n in ("a.log", "b.log", "web.log"))
+    assert sorted(p.name for p in (tmp_path / "shared_scrubbed").iterdir()) == sorted(BIG)
+
+
+def test_a_big_log_with_a_piece_that_fails_does_not_ship(tmp_path, monkeypatch):
+    monkeypatch.setattr(parallel, "_CHUNK_THRESHOLD", 4096)
+    real = processor.SecretProcessor._scrub_content
+
+    def flaky(self, text, basename, logger):
+        if basename == "a.log" and text.endswith(KEY):
+            raise ValueError("no")
+        return real(self, text, basename, logger)
+    monkeypatch.setattr(processor.SecretProcessor, "_scrub_content", flaky)
+    with pytest.raises(SystemExit) as stop:
+        scrubbed(tmp_path, BIG, jobs=4)
+    assert stop.value.code
+    assert sorted(p.name for p in (tmp_path / "case_scrubbed").iterdir()) == sorted(set(BIG) - {"a.log"})
 
 
 @pytest.mark.parametrize("jobs", [1, 4])

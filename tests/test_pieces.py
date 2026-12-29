@@ -7,7 +7,7 @@ import pytest
 
 from supportutils_scrub import cli, parallel, pipeline
 from supportutils_scrub.learn import Names
-from supportutils_scrub.processor import text_pieces
+from supportutils_scrub.processor import SCRUB_CUT_RE, text_pieces
 
 HEAD = '#==[ Command ]======================================#\n# /bin/rpm -qa\n'
 LOG = ''.join('2026-01-01T10:%02d:%02d.1+01:00 web07 app[1]: up %d\n' % (i // 180, i // 3 % 60, i) for i in range(2000))
@@ -16,11 +16,18 @@ SYS = ''.join('-rw-r--r--   1 root root 4096 2026-01-01 10:00 /sys/kernel/x%d\n'
 SAR = '\n'.join('10:00:01        DEV       tps\n' + '10:00:01     dev8-0      0.17\n' * 40 for _ in range(90))
 
 
-def _pieces(tmp_path, text, size=4000, limit=20000):
+AUDIT = ''.join('%stype=%s msg=audit(1767261600.%03d:%d): pid=%d uid=0\n' % (node, kind, i % 1000, i, i)
+                for i in range(900) for node in ['node=web07 ' * (i % 2)] for kind in ('SYSCALL', 'CWD', 'PROCTITLE'))
+LSOF = 'COMMAND     PID   TID TASKCMD          USER   FD      TYPE             DEVICE SIZE/OFF       NODE NAME\n'
+LSOF += ''.join('systemd   %5d                       jdoe%d  %s       REG              254,1    16384        128 /usr/lib/x%d\n'
+                % (i, i % 7, ('cwd', 'mem', '12u', '3r')[i % 4], i) for i in range(900))
+
+
+def _pieces(tmp_path, text, size=4000, limit=20000, **kw):
     path = tmp_path / 'x.txt'
     path.write_bytes(text.encode())
     data = path.read_bytes()
-    ranges = text_pieces(str(path), size, limit)
+    ranges = text_pieces(str(path), size, limit, **kw)
     parts = [data[a:b].decode() for a, b in ranges]
     assert ''.join(parts) == text and len(parts) == len([p for p in parts if p] or [''])
     return parts
@@ -48,6 +55,18 @@ def test_a_list_of_paths_is_cut_between_two(tmp_path):
     paths = ''.join('/usr/sap/ERP/D02/work/dev_w%d\n' % i for i in range(2000))
     parts = _pieces(tmp_path, HEAD + paths)
     assert len(parts) > 10 and all(p.startswith('/usr/') for p in parts[1:])
+
+
+def test_an_audit_log_is_cut_between_two_events(tmp_path):
+    parts = _pieces(tmp_path, HEAD + AUDIT, limit=len(AUDIT) * 2)
+    ids = [re.search(r':(\d+)\)', line).group(1) for p in parts for line in (p.split('\n')[2 * p.startswith(HEAD)], p.split('\n')[-2])]
+    assert len(parts) > 10 and all(a != b for a, b in zip(ids[1::2], ids[2::2]))
+
+
+def test_a_list_of_lsof_is_cut_for_the_scrub_and_keeps_its_heading_for_the_logins(tmp_path):
+    assert _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2) == [HEAD + LSOF]
+    parts = _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2, places=SCRUB_CUT_RE)
+    assert len(parts) > 10 and all(p.startswith('systemd ') for p in parts[1:])
 
 
 def test_a_table_of_sar_keeps_its_heading(tmp_path):
