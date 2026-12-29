@@ -109,29 +109,33 @@ def line_cut(block):
 
 _STAMP = rb'(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d|[A-Z][a-z]{2} [ \d]\d \d\d:\d\d:\d\d )'
 _SYS_ROW = rb'[-bcdlps][-rwxsStT]{9}[^\n]* /(?:sys|proc)/'
-_AUDIT_ROW = rb'(?:node=\S+ )?type=\S+ msg=audit\('
 # In front of a heading of supportconfig, between two seconds of a log, two
-# rows of ls -l /sys or of find /, two tables of sar and two audit events
+# rows of ls -l /sys or of find / and two tables of sar
 _SAFE_CUT_RE = re.compile(rb'\n(?=#==\[ )|\n(' + _STAMP + rb')[^\n]*\n(?!\1)(?=' + _STAMP + rb')|\n'
-                          + _SYS_ROW + rb'[^\n]*\n(?=' + _SYS_ROW + rb')|\n/[^\s:]*\n(?=/[^\s:]*\n)|\n\r?\n(?=\d\d:\d\d:\d\d )|\n'
-                          + _AUDIT_ROW + rb'([\d.]+:\d+\))[^\n]*\n(?=' + _AUDIT_ROW + rb'(?!\2)[\d.]+:\d+\))')
+                          + _SYS_ROW + rb'[^\n]*\n(?=' + _SYS_ROW + rb')|\n/[^\s:]*\n(?=/[^\s:]*\n)|\n\r?\n(?=\d\d:\d\d:\d\d )')
+_AUDIT_ROW = rb'(?:node=\S+ )?type=\S+ msg=audit\('
+_AUDIT_CUT_RE = re.compile(rb'\n' + _AUDIT_ROW + rb'([\d.]+:\d+\))[^\n]*\n(?=' + _AUDIT_ROW + rb'(?!\1)[\d.]+:\d+\))')
 _LSOF_ROW = (rb'\S+ +\d+ [^\n]* (?:cwd|rtd|txt|mem|DEL|\d+[a-zA-Z-]{0,2}) +'
              rb'(?:REG|DIR|CHR|BLK|FIFO|IPv[46]|unix|sock|a_inode|netlink|unknown) ')
-# and between two rows of lsof, whose heading only who learns the logins needs
-SCRUB_CUT_RE = re.compile(_SAFE_CUT_RE.pattern + rb'|\n' + _LSOF_ROW + rb'[^\n]*\n(?=' + _LSOF_ROW + rb')')
+_LSOF_CUT_RE = re.compile(rb'\n' + _LSOF_ROW + rb'[^\n]*\n(?=' + _LSOF_ROW + rb')')
+# (what a text with such a place holds, the place)
+SAFE_CUTS = (b'\n', _SAFE_CUT_RE), (b' msg=audit(', _AUDIT_CUT_RE)
+# only who learns the logins needs the heading of lsof
+SCRUB_CUTS = SAFE_CUTS + ((b' REG ', _LSOF_CUT_RE),)
 
 
 def _safe_cut(block, start, places):
-    """The first of the places from start on where nothing behind it needs
-    what is in front. Not in a private key. 0: nowhere."""
-    for m in places.finditer(block, start):
-        near = max(0, m.end() - 16384)
-        if block.rfind(b'-----BEGIN ', near, m.end()) <= block.rfind(b'-----END ', near, m.end()):
-            return m.end()
+    """A place from start on where nothing behind it needs what is in front.
+    Not in a private key. 0: nowhere."""
+    for word, rx in places:
+        for m in rx.finditer(block, start) if block.find(word, start) >= 0 else ():
+            near = max(0, m.end() - 16384)
+            if block.rfind(b'-----BEGIN ', near, m.end()) <= block.rfind(b'-----END ', near, m.end()):
+                return m.end()
     return 0
 
 
-def text_pieces(path, size, limit, places=_SAFE_CUT_RE):
+def text_pieces(path, size, limit, places=SAFE_CUTS):
     """The (start, end) of the pieces a text is worked on in: of about size
     bytes, and more where a listing goes on, but no more than limit."""
     total = os.path.getsize(path)

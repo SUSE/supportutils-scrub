@@ -51,7 +51,7 @@ from supportutils_scrub.processor import (
     FileProcessor, BINARY_SA_PATTERN, BINARY_OBJ_PATTERN, _SCRUB_INFO_HEADER,
     compressed_opener, compression_magic_ok,
     looks_binary, is_binary_head, text_probe, _gzip_header_names, written, COMPRESS_LEVEL, open_compressed_out, writes_plain,
-    text_pieces, single_file_compression, stop_if_disk_full, SCRUB_CUT_RE,
+    text_pieces, single_file_compression, stop_if_disk_full, SCRUB_CUTS,
 )
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 from supportutils_scrub.translator import open_private
@@ -231,7 +231,7 @@ def _scrub_chunk(payload):
 def _chunk_bounds(path, jobs):
     """The (start, end) byte ranges a big file is scrubbed in."""
     target = min(max(_CHUNK_MIN, os.path.getsize(path) // (jobs * 2) + 1), _CHUNK_MAX)
-    return text_pieces(path, target, max(target, _CHUNK_MAX // 2), SCRUB_CUT_RE)
+    return text_pieces(path, target, max(target, _CHUNK_MAX // 2), SCRUB_CUTS)
 
 
 def _is_chunkable(path):
@@ -543,14 +543,15 @@ def _join_chunks(path, bounds, parts):
 def replace_in_parallel(processor, files, jobs, logger):
     """[(path, whether it is done, the scrubbers whose secrets it held)] of a SecretProcessor."""
     _RUN['secrets'] = processor, logger         # Python 3.6 cannot send a logger
-    # it needs no heading: any line end will do
-    big = {path: text_pieces(path, _CHUNK_THRESHOLD, _CHUNK_THRESHOLD)
-           for path in files if not os.path.islink(path) and _is_chunkable(path)}
-    temporary = [f"{path}.scrubpart{i:05d}" for path in big for i in range(len(big[path]))]
-    unfinished.update(temporary)
-    out = []
+    big = [f for f in files if not os.path.islink(f) and _is_chunkable(f)]
+    temporary, out = [], []
     try:
         with ProcessPoolExecutor(max_workers=jobs) as pool:
+            # it needs no heading: any line end will do
+            size = [_CHUNK_THRESHOLD] * len(big)
+            big = dict(zip(big, pool.map(text_pieces, big, size, size)))
+            temporary += [f"{path}.scrubpart{i:05d}" for path in big for i in range(len(big[path]))]
+            unfinished.update(temporary)
             chunks = {path: [pool.submit(_replace_chunk, (path, i, *b)) for i, b in enumerate(big[path])] for path in big}
             batches = _balanced_batches([f for f in files if f not in big], jobs * _BATCHES_PER_WORKER)
             small = [pool.submit(_replace_batch, batch) for batch in batches]

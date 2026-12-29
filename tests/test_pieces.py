@@ -7,7 +7,7 @@ import pytest
 
 from supportutils_scrub import cli, parallel, pipeline
 from supportutils_scrub.learn import Names
-from supportutils_scrub.processor import SCRUB_CUT_RE, text_pieces
+from supportutils_scrub.processor import SCRUB_CUTS, text_pieces
 
 HEAD = '#==[ Command ]======================================#\n# /bin/rpm -qa\n'
 LOG = ''.join('2026-01-01T10:%02d:%02d.1+01:00 web07 app[1]: up %d\n' % (i // 180, i // 3 % 60, i) for i in range(2000))
@@ -65,7 +65,7 @@ def test_an_audit_log_is_cut_between_two_events(tmp_path):
 
 def test_a_list_of_lsof_is_cut_for_the_scrub_and_keeps_its_heading_for_the_logins(tmp_path):
     assert _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2) == [HEAD + LSOF]
-    parts = _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2, places=SCRUB_CUT_RE)
+    parts = _pieces(tmp_path, HEAD + LSOF, limit=len(LSOF) * 2, places=SCRUB_CUTS)
     assert len(parts) > 10 and all(p.startswith('systemd ') for p in parts[1:])
 
 
