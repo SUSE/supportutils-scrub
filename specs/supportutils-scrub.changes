@@ -1,4 +1,13 @@
 -------------------------------------------------------------------
+Tue Dec 29 12:01:30 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.19
+  + With several processes a big case takes less time, sometimes
+    half: the last pass shares big files between them, and audit
+    logs and lists of lsof are scrubbed in smaller pieces. The
+    output is the same
+
+-------------------------------------------------------------------
 Sun Dec 27 02:47:38 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.18
