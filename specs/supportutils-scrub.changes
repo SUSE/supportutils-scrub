@@ -1,4 +1,26 @@
 -------------------------------------------------------------------
+Wed Dec 30 23:37:31 UTC 2026 - Ronald Pina <rpina@suse.com>
+
+- Update to version 1.20
+  + An audit log that writes the arguments of a command one by one
+    in hex is read like the command itself: passwords, tokens,
+    logins and addresses in them are replaced, and what is left
+    stays hex. A login that only an audit record names is learned
+    from any file
+  + Hosts and domains with any ending (.test, .domain) are learned
+    where only one can stand: in audit records, krb5.conf,
+    sssd.conf, resolv.conf, ssh_config and Apache
+  + Passwords in chap-secrets, pap-secrets, raddb/server,
+    pam_radius_auth.conf, userlist.txt of PgBouncer, monit, GRUB,
+    RabbitMQ, NetworkManager, graylog, rsyslog, valkey and 389
+    Directory Server are replaced, also in a file given alone
+  + A run whose worker process is killed, for lack of memory for
+    example, ends with an error; on Python 3.6 it could wait for
+    ever, and still can when the worker is killed just as the run
+    ends. An interrupted run or --verify leaves nothing unpacked
+    in the temporary folder
+
+-------------------------------------------------------------------
 Tue Dec 29 12:01:30 UTC 2026 - Ronald Pina <rpina@suse.com>
 
 - Update to version 1.19
