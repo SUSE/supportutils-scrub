@@ -97,6 +97,7 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
     # earlier input of this run would)
     config.proc_net_byte_order = None
     file_processor = FileProcessor(config, build_chain(seed, config), decompress=unpacked)
+    file_processor.input_path = os.path.abspath(input_path)
 
     out_base = scrub_name(name, file_processor.scrubbers, config)
     if drop_ext:

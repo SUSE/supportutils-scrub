@@ -73,7 +73,7 @@ _ENCODED_RE = re.compile(r'(?:&quot;|%22|\\u0022)?((?:(?!%2[26]|\\u002[26])[^\s"
 #: PASSWORD 'x' and PASSWORD('x') of a statement
 _QUOTED_LEAD_RE = re.compile(r'(?:[ \t]+|[ \t]*\([ \t]*)(?=["\'])')
 #: password USER x, of GRUB 2
-_GRUB_USER_RE = re.compile(r'[ \t]+(["\']?)(?!-)[\w.@-]+\1[ \t]+(?=\S)')
+_GRUB_USER_RE = re.compile(r'[ \t]+(["\']?)(?!-|(?:mismatch|encryption|type|error|failure|hash|policy|method|algorithm|is|was|for)\b)[\w.@-]+\1[ \t]+(?=\S)')
 #: define('DB_PASSWORD', 'x')
 _DEFINE_RE = re.compile(r'\bdefine\([ \t]*["\']\Z')
 #: YAML's block (|, >- and so on) behind a key, or a line break as Salt writes one
@@ -307,27 +307,30 @@ _ROW_RE = re.compile(
 _FIELD = r'''(?:"[^"\n]*"|'[^'\n]*'|(?![#"'])(?:\\.|[^\s\\])+)'''
 _FROM = r'(?:\*|-|![\w.:/-]+|[\w.:/-]*[\d.][\w.:/-]*)'      # the address a client of pppd may have
 _ALLOW = r'allow[ \t]+["\']?(?![\da-f]{0,4}:[\da-f]{0,4}:)[a-z_][\w.@+-]*["\']?:'
-_COPY = r'(?:\.(?:rpm\w+|bak|old|orig)|~)?'
-#: its path, that path or the line in a text, the row up to the secret, and what ends the rows behind the line
+_COPY = r'(?:\.(?:rpm\w+|bak|old|orig|save|sample|txt|\d{1,2})|~)?'
+#: its path, that path or the line in a text, the row up to the secret, what ends the rows behind the line, and
+#: the row where the path says that nothing else can stand
 _FILES = tuple((re.compile(r'(?i)(?:\A|/)(?:%s)%s\Z' % (name, _COPY)),
                 re.compile(r'(?im)^(?:# /(?:\S*/)?(?:%s)%s[ \t\r]*$%s)' % (name, _COPY, line and '|' + line)), re.compile('(?im)' + row),
-                re.compile(r'(?im)^(?![ \t]*(?:#(?!==\[| /).*)?\r?$|%s)' % row) if row[0] == '^' else None) for name, line, row in (
+                re.compile(r'(?im)^(?![ \t]*(?:#(?!==\[| /).*)?\r?$|%s)' % row) if row[0] == '^' else None,
+                re.compile('(?im)' + (more and more + '|') + row)) for name, line, row, more in (
     (r'(?:chap|pap)-secrets', r'#[ \t]*client[ \t]+server[ \t]+secret\b',
-     r'^[ \t]*(?:{0}[ \t]+{0}[ \t]+(?={0}(?:[ \t]+{1})*[ \t]*(?:(?:--|#).*)?\r?$)|#[# \t]*{0}[ \t]+(?:\*[ \t]+|{0}[ \t]+(?={0}[ \t]+{1}[ \t\r]*$)))'
-     r'(?=\S)(?!@/)'.format(_FIELD, _FROM)),
+     r'^[ \t]*(?:{0}[ \t]+{0}[ \t]+(?={0}(?:[ \t]+{1})*[ \t]*(?:(?:--|#).*)?\r?$)|#[# \t]*{0}[ \t]+(?:\*[ \t]+|{0}[ \t]+(?={0}[ \t]+{1}[ \t\r]*$|\S*\d\S*[ \t\r]*$)))'
+     r'(?=\S)(?!@/)'.format(_FIELD, _FROM), r'^[ \t]*{0}[ \t]+{0}[ \t]+(?=[^\s#])(?!@/)'.format(_FIELD)),
     (r'pam_radius_auth\.conf|raddb/server', r'#[ \t]*server\[:port\]',
-     r'^[ \t]*(?:#[# \t]*(?=\S+[ \t]+\S+[ \t]+\d{1,3}[ \t\r]*$))?[\w.:[\]-]+[ \t]+(?=[^\s#]\S*(?:[ \t]+\d+(?:[ \t]+\S+)?)?[ \t]*(?:#.*)?\r?$)'),
-    (r'userlist\.txt', '', r'^[ \t]*(?:;[ \t]*)?"[^"\n]*"[ \t]+(?="(?!md5(?:[\da-f]{32}|scrubbed_)|SCRAM-SHA-256\$))'),
+     r'^[ \t]*(?:#[# \t]*(?=\S+[ \t]+\S+[ \t]+\d{1,3}[ \t\r]*$))?[\w.:[\]-]+[ \t]+(?=[^\s#]\S*(?:[ \t]+\d+(?:[ \t]+\S+){0,2})?[ \t]*(?:#.*)?\r?$)',
+     r'^[ \t]*[\w.:,[\]-]+[ \t]+(?=[^\s#])'),
+    (r'userlist\.txt', '', r'^[ \t]*(?:;[ \t]*)?"[^"\n]*"[ \t]+(?="(?!md5(?:[\da-f]{32}|scrubbed_)|SCRAM-SHA-256\$))', ''),
     (r'monitrc|monit(?:\.d|/conf\.d)?/[^/\s]+', r'[ \t]*(?:#[ \t]*)?set[ \t]+(?:httpd|mailserver)\b',
-     r'(?<![\w.-])(?:' + _ALLOW + r'(?=[^\s:])|username[ \t]+' + _FIELD + r'[ \t]+password[ \t]+(?=\S))'),
+     r'(?<![\w.-])(?:' + _ALLOW + r'(?=[^\s:])|username[ \t]+' + _FIELD + r'[ \t]+password[ \t]+(?=\S))', ''),
 ))
 _SECTION_END_RE = re.compile(r'\n#(?:==\[| /)')
 #: The same without the name of the file, where the form of the row says it and the value is one for certain
 _BARE_ROWS = tuple(map(re.compile, (
-    r'(?im)^[ \t]*(?:#[ \t]*)?' + _ALLOW + r'(?=[^\s:]\S*(?:[ \t]+(?:read-?only|and))*[ \t]*(?:#|\r?$))',
+    r'(?im)^[ \t]*(?:#[ \t]*)?(?!allow[ \t]+(?:proto(?:col)?|role|group|host|port|type|action|nvme|s3|iam|ec2):)' + _ALLOW + r'(?=[^\s:]\S*(?:[ \t]+(?:read-?only|and))*[ \t]*(?:#|\r?$))',
     r'(?im)^[ \t]*(?:#[ \t]*)?[\w.:[\]-]{1,253}:(?:1812|1645)[ \t]+(?=\S+[ \t]+\d{1,3}[ \t\r]*$)',
     r'(?m)\*[ \t]+(?=[^\s*]\S*[ \t]+' + _FROM + r'[ \t\r]*$)')))        # joe * x *, looked for by its star
-_STAR_LEAD_RE = re.compile(r'[ \t]*(?:#[ \t]*)?' + _FIELD + r'[ \t]+\Z')
+_STAR_LEAD_RE = re.compile(r'[ \t]*(?:#[ \t]*)?(?!(?:[PSD]|K[TDSP])[ \t])' + _FIELD + r'[ \t]+\Z')
 #: the list of PgBouncer, and a line that it does not have
 _ACCOUNTS_RE = _FILES[2][2]
 _NO_ACCOUNTS_RE = re.compile(r'(?m)^(?![ \t]*(?:[#;].*)?\r?$|[ \t]*"[^"\n]*"[ \t]+"[^"\n]*"[ \t\r]*$)')
@@ -337,13 +340,13 @@ _PLAIN_RE = re.compile(r'[A-Za-z]+(?:[_-][A-Za-z]+)*')
 _COMMENT_RE = re.compile(r'[ \t]*[#;%]')
 #: {default_pass, <<"x">>} of RabbitMQ
 _TUPLE_RE = re.compile(
-    r"(?i)\{\s{0,9}'?(?:\w{0,40}_)?(?:pass(?:word|wd|phrase)?|pwd|secret|token)'?\s{0,9},\s{0,9}(?:<<\s{0,9})?(?=\")")
+    r"\{\s{0,9}'?(?!(?:bad|wrong|invalid|unknown|missing|expired|no|test)_)(?:[a-z]\w{0,40}_)?(?:pass(?:word|wd|phrase)?|pwd|secret|token)'?\s{0,9},\s{0,9}(?:<<\s{0,9})?(?=\")")
 #: The PIN of a card in a file of NetworkManager, and as nmcli writes it
 _PIN_RE = re.compile(
     r'(?i)(?<![\w-])(?:gsm|802-1x)(?:\][ \t\r]*\n(?:(?!\[|#==\[)[^\n]*\n){0,99}?[ \t]*(?:#[ \t]*)?pin[ \t]*=[ \t]*(?=\S)'
     r'|\.pin(?:[ \t]*[=:][ \t]*|[ \t]+)(?=\d{4,8}(?!\d)))')
 #: The key of 389 Directory Server, and the lines it goes on in
-_LDIF_KEY_RE = re.compile(r'(?i)(?<![\w.])nsSymmetricKey(?:;[\w-]{1,40}){0,9}::?[ \t]*(?P<val>\S+)')
+_LDIF_KEY_RE = re.compile(r'(?i)(?<![\w.])nsSymmetricKey(?:;[\w-]{1,40}){0,9}::?[ \t]*(?P<val>(?![a-z]{1,9}(?:\s|\Z))\S+)')
 _LDIF_MORE_RE = re.compile(r'[ \t\r]*\n (?P<val>[\w+/=]+)(?=[ \t\r]*(?:\n|\Z))')
 #: What these places hold behind the name of an account
 _PLACE_RE = re.compile(
@@ -1066,7 +1069,7 @@ def _directive(text, m, word, lead, eol, whole, argv):
     """The span of the secret behind "name secret" on a configuration line."""
     name = m.group('name')
     pos = _NEXT_ARG_RE.match(text, m.end('name'), eol).end()
-    if whole and word in _DIRECTIVES and not lead.strip(' \t#$') or name == 'psk' and (
+    if whole and word in _DIRECTIVES and lead.strip(' \t#') == '$' * (word[:6] == 'action' and lead[-1:] == '$') or name == 'psk' and (
             lead.rstrip()[-1:] == ':' or '.' in word and lead[-1:] != '/'):     # /x/cib.AbCpSk is a file
         start, end = _argument(text, pos, eol, lead)
         return None if word[:4] == 'tls-' and is_example(text, start, end) else (start, end)
@@ -1232,22 +1235,26 @@ def is_example(text, start, end):
 def _in_files(text, path=''):
     """Secrets in the rows of _FILES. path: that of the text, when it is a file."""
     found = [(m, False) for rx in _BARE_ROWS for m in giter(rx, text)]
-    for name, above, row, other in _FILES:
+    for name, above, row, other, sure_row in _FILES:
         done = 0
         if path and name.search(path):
-            found += [(m, True) for m in row.finditer(text)]
+            found += [(m, True) for m in sure_row.finditer(text)]
             continue
         for m in giter(above, text):
             if m.start() >= done:
-                end = (_SECTION_END_RE if not other or text.startswith('# /', m.start()) else other).search(text, m.end())
+                named = text.startswith('# /', m.start())
+                end = (_SECTION_END_RE if named or not other else other).search(text, m.end())
                 done = end.start() if end else len(text)
-                found += [(m, True) for m in row.finditer(text, m.start(), done)]
+                found += [(m, True) for m in (sure_row if named else row).finditer(text, m.start(), done)]
     if not _NO_ACCOUNTS_RE.search(text):
         found += [(m, False) for m in _ACCOUNTS_RE.finditer(text)]
+    last = eol = -1
     for m, sure in found:
         pos = m.end()
-        eol = text.find('\n', pos)
-        eol = len(text) if eol < 0 else eol
+        if not last <= pos <= eol:
+            eol = text.find('\n', pos)
+            eol = len(text) if eol < 0 else eol
+        last = pos
         begin = max(0, pos - _BACK)
         lead = text[max(begin, text.rfind('\n', begin, pos) + 1):m.start()]
         if m.re is _BARE_ROWS[2] and not _STAR_LEAD_RE.match(lead):

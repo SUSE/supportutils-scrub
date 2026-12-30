@@ -11,7 +11,7 @@ import ipaddress
 import tarfile
 from supportutils_scrub import fastsub, listings
 from supportutils_scrub.processor import (
-    single_file_compression, compression_magic_ok,
+    single_file_compression, own_path_of, compression_magic_ok,
     looks_binary, is_binary_head, is_archive_name, audit_plain, decode_files, drop_codes, text_probe,
     _ZstdPipe, _ZST_TAR_SUFFIXES,
 )
@@ -415,7 +415,7 @@ def _left_behind(text, path=''):
     """[(start, end)] of what a piece of the file path still holds for the password
     scrubber, and of the values above, wherever they stand."""
     values = [v for v in _credentials(text) if '\n' not in v]
-    return secret_spans(text, path=path.replace('_scrubbed', '')), [m.span() for m in fastsub.giter(
+    return secret_spans(text, path=own_path_of(path)), [m.span() for m in fastsub.giter(
         re.compile(build_trie_pattern(values)), text, fastsub.literals(values))] if values else []
 
 

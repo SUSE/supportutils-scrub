@@ -3,6 +3,7 @@ carrying the output name, so compressed payloads stream through the segment
 machinery instead of being decompressed into one string — a small .xz can
 hide a multi-GB log (28:1 seen in the field)."""
 
+import logging
 import lzma
 import os
 from types import SimpleNamespace
@@ -186,3 +187,19 @@ def test_lone_sap_log_loses_its_sid_like_it_would_inside_a_bundle(tmp_path):
     body = (tmp_path / "sapstartsrv_scrubbed.log").read_text()
     assert "PRD" not in body
     assert "prdadm" not in body
+
+
+@pytest.mark.parametrize('path, row', [
+    ('raddb/server', 'radius1 sommerwind 3\n'), ('monit.d/web', 'allow joe:sommerwind\n'), ('ppp/chap-secrets', 'joe * sommerwind *\n')])
+def test_a_lone_file_is_known_by_its_own_path_and_so_is_the_second_of_its_name(tmp_path, path, row):
+    inputs = [tmp_path / d / path for d in 'ab']
+    for p in inputs:
+        p.parent.mkdir(parents=True)
+        p.write_text(row)
+    args = _args(inputs[0], tmp_path)
+    args.output_dir = str(tmp_path / 'out')
+    outs = [file_mode.scrub_loose_file(str(p), {}, args, ScrubConfig(), None, logging.getLogger(), False)[0] for p in inputs]
+    assert len(set(outs)) == 2
+    for out in outs:
+        with open(out) as f:
+            assert 'sommerwind' not in f.read()

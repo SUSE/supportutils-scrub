@@ -811,6 +811,13 @@ def scrubbed_output_name(path):
     root, ext = os.path.splitext(stem)
     return append_scrubbed(root) + ext + comp_ext
 
+def own_path_of(path):
+    """What path was called before this tool named it: chap-secrets_1_scrubbed.gz is chap-secrets."""
+    path = re.sub(r'\.scrubplain\Z', '', path)
+    comp = single_file_compression(os.path.basename(path))
+    return re.sub(r'(?:_\d+)?_scrubbed', '', path[:-len(comp[0])] if comp else path)
+
+
 _SCRUB_INFO_HEADER = (
     "#" + "-" * 93 + "\n"
     "# INFO: This file was processed by supportutils-scrub to remove sensitive data. Review before sharing.\n"
@@ -860,6 +867,7 @@ class FileProcessor:
         # (basename, seconds, bytes) per file, slowest-first when reported
         self.file_prof = []
         self.hits = set()       # the scrubbers that changed the last file
+        self.input_path = ''    # what the file was called, when a copy of it is scrubbed
 
         for s in self.scrubbers:
             if isinstance(s, KeywordScrubber) and not s.is_loaded():
@@ -872,8 +880,7 @@ class FileProcessor:
         """The rows of some files hold a password that only the name of the file gives away."""
         password = self['password']
         if password:
-            ext = single_file_compression(os.path.basename(path))
-            password.path = (path[:-len(ext[0])] if ext else path).replace('_scrubbed', '')
+            password.path = own_path_of(path)
 
     def format_profile(self, top_files=15):
         """Return a human-readable timing breakdown."""
@@ -913,7 +920,7 @@ class FileProcessor:
         # Tree-walking callers ignore the result and rely on the logged
         # warnings; file mode uses it to refuse shipping a bad lone output.
         self.hits = set()
-        self.tell_path(file_path)
+        self.tell_path(self.input_path or file_path)
         base_name = os.path.basename(file_path)
 
         # A FIFO or device node would block open() forever; a symlink is

@@ -14,8 +14,9 @@ import pytest
 
 from supportutils_scrub import parallel
 from supportutils_scrub.password_scrubber import PasswordScrubber, secret_spans
-from supportutils_scrub.processor import FileProcessor
+from supportutils_scrub.processor import FileProcessor, own_path_of
 from supportutils_scrub.scrub_config import ScrubConfig
+from supportutils_scrub.verify import _left_behind
 
 from test_fastsub import takes_linear_time
 
@@ -1119,3 +1120,40 @@ def test_a_piece_of_a_big_file_is_not_taken_for_the_file_before(tmp_path, monkey
         (tmp_path / name).write_text('joe  *  sommerwind  *\n')
         changed[name] = parallel._scrub_chunk(('', str(tmp_path / name), 0, 0, 22))[3]
     assert changed == {'chap-secrets': True, 'notes': False}
+
+
+@pytest.mark.parametrize("path, row", [
+    ("/etc/ppp/chap-secrets", "joe * %s laptop"), ("/etc/ppp/chap-secrets", 'joe\tisp\t"%s"\tjoespc'), ("/etc/ppp/chap-secrets", "joe * %s pc-joe pc-ann 192.0.2.4"),
+    ("/etc/ppp/chap-secrets.1", "joe * %s laptop"), ("/etc/pam_radius_auth.conf.sample", "radius1 %s 3"),
+    ("/etc/raddb/server", "radius1:1812 %s 3 192.0.2.9 blue"), ("/etc/raddb/server", "radius1:1812 %s 3 192.0.2.9 2001:db8::9"),
+    ("/etc/raddb/server", "radius1 %s 0.5"), ("/etc/raddb/server", "radius1 %s 3s"), ("/etc/raddb/server", "radius1,radius2 %s 3")])
+@pytest.mark.parametrize("pw", ["sommerwind", PW])
+def test_a_row_of_a_known_file_with_any_columns_behind(path, row, pw):
+    assert _scrub("# %s\n%s\n" % (path, row % pw)) == "# %s\n%s\n" % (path, row % "scrubbed_pass_1")
+    assert len(secret_spans(row % pw + "\n", path=path)) == 1
+
+
+def test_an_old_row_in_a_comment():
+    text = "# /etc/ppp/chap-secrets\n# client server secret\n# see the manual\n#joe isp %s\n"
+    assert _scrub(text % PW) == text % "scrubbed_pass_1"
+
+
+@pytest.mark.parametrize("line", [
+    '{error,{invalid_token,"syntax error"}}', '{bad_password,"wrong"}', '{test_pass, "10 of 12"}', '{Opt_pass, "pass=%s"}',
+    "P * sapS4P01 *", "P * SAPprd01 3299", "KT * SAPprd01 3299", "allow proto:TLSv1.3", "allow role:Admin2_x", "allow s3:GetObject2", "allow nvme:Nvme0n1",
+    "password mismatch 0x8009030C", "password encryption scram-SHA-256", "password type EAP-MSCHAPv2", "nsSymmetricKey: not found", "$ rootpw --help"])
+def test_what_only_looks_like_a_row(line):
+    assert _scrub(line + "\n") == line + "\n"
+
+
+def test_one_long_line_in_linear_time():
+    assert takes_linear_time(lambda text: secret_spans(text), "set httpd\n" + "allow a:b " * 40000)
+
+
+@pytest.mark.parametrize("name, called", [
+    ("/x/chap-secrets", "/x/chap-secrets"), ("/x/chap-secrets_1_scrubbed", "/x/chap-secrets"), ("/x/userlist_2_scrubbed.txt.gz", "/x/userlist.txt"),
+    ("/x/chap-secrets.gz.scrubplain", "/x/chap-secrets"), ("/x/monit.d/web_1", "/x/monit.d/web_1")])
+def test_what_a_file_was_called(name, called):
+    assert own_path_of(name) == called
+    if called.endswith("chap-secrets"):
+        assert _left_behind("joe * sommerwind *\n", name)[0]
