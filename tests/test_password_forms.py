@@ -5,12 +5,17 @@ that take the secret as an argument, keys in a notation of their own.
 One table finds them for the scrubber and for --verify, so every line here is
 checked on both sides."""
 
+import gzip
 import json
+import logging
 import shlex
 
 import pytest
 
+from supportutils_scrub import parallel
 from supportutils_scrub.password_scrubber import PasswordScrubber, secret_spans
+from supportutils_scrub.processor import FileProcessor
+from supportutils_scrub.scrub_config import ScrubConfig
 
 from test_fastsub import takes_linear_time
 
@@ -1083,3 +1088,34 @@ def test_the_rows_of_a_file_in_linear_time():
         for path in ("", "/etc/ppp/chap-secrets", "/etc/monitrc", "/etc/raddb/server", "/etc/pgbouncer/userlist.txt"):
             text = "".join((unit * (50_000 // len(unit)), " " * 50_000, (unit + "\n") * (50_000 // len(unit))))
             assert takes_linear_time(lambda text: secret_spans(text, path=path), text), (unit, path)
+
+
+@pytest.mark.parametrize('path, row', [
+    ('etc/ppp/chap-secrets', 'joe  *  %s  *\n'), ('etc/ppp/chap-secrets', 'joe  ppp7  %s\n'), ('etc/raddb/server', '192.0.2.4   %s   3\n'),
+    ('etc/pgbouncer/userlist.txt', '"joe" "%s"\n'), ('etc/monit.d/web', 'allow joe:%s\n'), ('chap-secrets_scrubbed', 'joe  *  %s  *\n')])
+@pytest.mark.parametrize('zipped', [False, True])
+def test_a_file_of_its_own_is_known_by_its_name(tmp_path, path, row, zipped):
+    """An uploaded /etc has no headings; the next file has another name."""
+    fp = FileProcessor(ScrubConfig(), [PasswordScrubber()])
+    file, other = tmp_path / path, tmp_path / 'notes'
+    file.parent.mkdir(parents=True, exist_ok=True)
+    text = (row % 'sommerwind').encode()
+    if zipped:
+        file = file.with_name(file.name + '.gz')
+    file.write_bytes(gzip.compress(text) if zipped else text)
+    other.write_bytes(text)
+    for p in (file, other):
+        assert fp.process_file(str(p), logging.getLogger(), False)
+    assert b'sommerwind' not in (gzip.decompress(file.read_bytes()) if zipped else file.read_bytes())
+    assert other.read_bytes() == text
+
+
+def test_a_piece_of_a_big_file_is_not_taken_for_the_file_before(tmp_path, monkeypatch):
+    fp = FileProcessor(ScrubConfig(), [PasswordScrubber()])
+    monkeypatch.setattr(parallel, '_get_ctx', lambda ctx: (fp, {}, logging.getLogger(), False))
+    monkeypatch.setattr(parallel, '_map_diffs', lambda fp, keys: ({}, None))
+    changed = {}
+    for name in ('chap-secrets', 'notes'):
+        (tmp_path / name).write_text('joe  *  sommerwind  *\n')
+        changed[name] = parallel._scrub_chunk(('', str(tmp_path / name), 0, 0, 22))[3]
+    assert changed == {'chap-secrets': True, 'notes': False}

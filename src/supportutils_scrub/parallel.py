@@ -217,6 +217,7 @@ def _scrub_chunk(payload):
     text = data.decode('utf-8', errors='surrogateescape')
 
     fp.hits = set()
+    fp.tell_path(path)
     scrubbed = fp._scrub_content(text, os.path.basename(path), logger)
 
     part_path = f"{path}.scrubpart{idx:05d}"

@@ -868,6 +868,13 @@ class FileProcessor:
     def __getitem__(self, name):
         return self._by_name.get(name)
 
+    def tell_path(self, path):
+        """The rows of some files hold a password that only the name of the file gives away."""
+        password = self['password']
+        if password:
+            ext = single_file_compression(os.path.basename(path))
+            password.path = (path[:-len(ext[0])] if ext else path).replace('_scrubbed', '')
+
     def format_profile(self, top_files=15):
         """Return a human-readable timing breakdown."""
         if not self.prof:
@@ -906,6 +913,7 @@ class FileProcessor:
         # Tree-walking callers ignore the result and rely on the logged
         # warnings; file mode uses it to refuse shipping a bad lone output.
         self.hits = set()
+        self.tell_path(file_path)
         base_name = os.path.basename(file_path)
 
         # A FIFO or device node would block open() forever; a symlink is
