@@ -11,6 +11,8 @@ from supportutils_scrub.password_scrubber import PasswordScrubber
 from supportutils_scrub.unlisted import CATEGORIES
 from supportutils_scrub.verify import verify_scrubbed_folder
 
+from test_password_forms import FILES, PW, ROWS, SHIPPED
+
 SECRET = "Qx7~vB2mK9pLd4RtZ0aWcE1sYn6Uf8Hj3Gk5"
 
 
@@ -201,3 +203,32 @@ def test_random_bytes_of_a_binary_file_are_no_password(tmp_path):
     (d / "x.bin").write_bytes(b"\0\x01\x02 7Pw=\x1b\x07q\xd3\xa3]Cb\0\0_CMDLINE=sshpass -p hunter2x ssh h\0" * 3)
     f = verify_scrubbed_folder(str(d), {}, check_identity=False, jobs=1)
     assert [(x["value"], x["count"]) for x in f] == [("_CMDLINE=sshpass -p hunter2x", 3)], f
+
+
+@pytest.mark.parametrize("line", [
+    "root_password_sha2 = " + "0a1b2c3d" * 8, "mka-cak=00112233445566778899aabbccddeeff", "[gsm]\npin=73914711", "nsSymmetricKey:: " + PW,
+    "nsSymmetricKey:: scrubbed_pass_1\n " + PW * 3, "password admin " + PW, "$ActionLibdbiPassword " + PW, '{default_pass, <<"%s">>}' % PW,
+    "primaryauth " + PW, "tls-key-file-pass " + PW, "198.51.100.4:1812   %s   3" % PW, "allow admin:" + PW, 'joe  *  "%s"  *' % PW, '"joe" "%s"' % PW,
+    "set mailserver mail.example.com username joe password " + PW])
+def test_a_password_in_a_config_file_is_reported_once(tmp_path, line):
+    f = _findings(tmp_path, "etc.txt", line + "\n")
+    assert [(x["category"], x["line"]) for x in f] == [("password value", line.count("\n") + 1)], f
+
+
+@pytest.mark.parametrize("path, text", FILES + ROWS)
+@pytest.mark.parametrize("alone", [True, False])
+def test_the_rows_of_a_file_are_reported(tmp_path, path, text, alone):
+    word = "Sommerwind"
+    text = text.replace("%s7", "%s77") % word + "\n"
+    name, text = (path.lstrip("/"), text) if alone else ("etc.txt", "#==[ Configuration File ]==#\n# %s\n%s" % (path, text))
+    (tmp_path / "scrubbed" / name).parent.mkdir(parents=True)
+    f = [x for x in _findings(tmp_path, name, text) if x["category"] == "password value"]
+    assert len(f) == 1 and word in f[0]["value"], f
+
+
+@pytest.mark.parametrize("text", SHIPPED)
+def test_what_a_file_is_shipped_with_is_not_reported(tmp_path, text):
+    path = text[2:text.index("\n")].lstrip("/")
+    (tmp_path / "scrubbed" / path).parent.mkdir(parents=True)
+    f = _findings(tmp_path, path, text.partition("\n")[2]) + _findings(tmp_path, "etc.txt", text)
+    assert not [x for x in f if x["category"] == "password value"], f

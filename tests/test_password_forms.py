@@ -912,3 +912,174 @@ def test_what_can_only_be_a_password_behind_p_of_any_script(quote):
     "ps -p '1234' x", "$token = lc($Token7);", "x: if (lc($token) eq 1)", "run.sh -p Web07@Host1/x y", "run.sh --no-p Winter7@2026 x", 'mkdir -p "$Dir1/@x" x', "nft -p 'Tcp7 @all' x", "run.sh -p '${Pw1}@x' x", "run.sh -p 'Pw7@x' x"])
 def test_another_value_behind_p_of_a_script(line):
     assert PasswordScrubber().scrub(line) == line
+
+
+# --- rows without a word for it, which the file they are in explains -------
+
+_KEY = "Qx7vB2mK9pLdRt" * 5
+
+
+@pytest.mark.parametrize("line", [
+    "root_password_sha2 = " + "0a1b2c3d" * 8, "#root_password_sha2=" + "0a1b2c3d" * 8, "password_sha256: " + "0a1b2c3d" * 8,
+    "mka-cak=00112233445566778899aabbccddeeff", "[macsec]\nmka-cak-flags=0\nmka-cak=00112233445566778899aabbccddeeff\nmka-ckn=0011\n",
+    "macsec.mka-cak:       00112233445566778899aabbccddeeff", "  mka_cak=00112233445566778899aabbccddeeff",
+])
+def test_digits_behind_a_name(line):
+    out = _scrub(line)
+    assert "0a1b2c3d" not in out and "00112233" not in out and "scrubbed_pass_1" in out, out
+    assert secret_spans(out) == [] and _scrub(out) == out
+    assert "mka-ckn" not in line or "mka-ckn=0011\n" in out and "flags=0" in out
+
+
+@pytest.mark.parametrize("line", [
+    "password admin %s", "  password admin %s  ", "#password admin %s", "# password admin %s", 'password "admin" "%s"', "password admin '%s'",
+    'set superusers="admin"\npassword admin %s\n', "$ActionLibdbiPassword %s", "#$ActionLibdbiPassword %s", "$ActionLibdbiPassword %s # of the database",
+    '{default_pass, <<"%s">>}', '[{rabbit,[{default_user,<<"joe">>},{default_pass, <<"%s">>},{loopback_users,[]}]}].', '%% {default_pass, <<"%s">>},',
+    '{default_pass,<<"%s">>}', "{ default_pass , << \"%s\" >> }", '{default_pass,\n   <<"%s">>}', '{ssl_options, [{password,  "%s"}]}', "{'password',\"%s\"}",
+    "primaryauth %s", "primaryauth '%s'", "# primaryauth %s", "primaryauth: %s", "tls-key-file-pass %s", 'tls-key-file-pass "%s"', "#tls-key-file-pass %s",
+    "tls-client-key-file-pass %s", "valkey-cli config set primaryauth %s", "redis-cli -h db1 CONFIG SET tls-key-file-pass %s",
+])
+def test_directives_and_tuples(line):
+    _gone(line.replace("%s", PW).replace("%%", "%"))
+
+
+@pytest.mark.parametrize("line", [
+    "primaryauth sommerwind", "tls-key-file-pass sommerwind", "$ActionLibdbiPassword sommerwind", '{default_pass, <<"sommerwind">>}',
+    'set superusers="admin"\n\nmenuentry "x" {\n}\npassword admin sommerwind\n', "set mailserver mail.example.com username joe password sommerwind",
+])
+def test_a_plain_word_where_only_a_password_stands(line):
+    _gone(line, "sommerwind")
+
+
+@pytest.mark.parametrize("line", [
+    "nsSymmetricKey:: %s", "dse.ldif:nsSymmetricKey:: %s", "nsSymmetricKey: %s", "nsSymmetricKey::%s", "nssymmetrickey:: %s"])
+@pytest.mark.parametrize("end", ["\n", "\r\n"])
+def test_a_key_that_goes_on_in_the_next_lines(line, end):
+    rows = ["dn: cn=AES,cn=encrypted attribute keys,cn=database1", line % _KEY[:62], " " + _KEY, " " + _KEY[:20] + "==", "cn: AES", ""]
+    out = _scrub(end.join(rows))
+    assert not any(_KEY[i:i + 12] in out for i in range(14)), out
+    assert out.startswith(rows[0] + end) and out.endswith(end + "cn: AES" + end)
+    assert out.count("\n") == len(rows) - 1 and secret_spans(out) == [] and _scrub(out) == out
+
+
+_MONIT = "set httpd port 2812 and\n    use address localhost  # only from localhost\n"
+FILES = [
+    ("/etc/monitrc", _MONIT + "    allow localhost\n    allow admin:%s\n"),
+    ("/etc/monitrc", _MONIT + "    allow 10.0.0.0/8\n    allow @users\n    #allow admin:%s7 read-only\n"),
+    ("/etc/monitrc", "set httpd port 2812 allow localhost allow admin:%s\n"),
+    ("/etc/monitrc", _MONIT + '    ALLOW "admin":"%s"\n'),
+    ("/etc/monit.d/mail", "set mailserver mail.example.com username joe password %s\n"),
+    ("/etc/monitrc", 'set mailserver mail.example.com port 587\n    username "joe" password "%s"\n    using tls\n'),
+    ("/etc/monitrc", "# set mailserver mail.example.com username joe password %s7 using tlsv12\n"),
+    ("/etc/monitrc", _MONIT + "check host db1 with address 192.0.2.7\n  if failed port 3306 protocol mysql username joe password %s then alert\n"),
+    ("/etc/ppp/chap-secrets", '# client\tserver\tsecret\t\t\tIP addresses\njoe  *  "%s"  *\n'),
+    ("/etc/ppp/chap-secrets", "# Secrets for authentication using CHAP\n# client  server  secret  IP addresses\njoe\tisp\t%s\n"),
+    ("/etc/ppp/pap-secrets", '#client server secret IP addresses\n"joe smith" * \'%s\' 192.0.2.7 192.0.2.8\n'),
+    ("/etc/raddb/server", "# server[:port]\tshared_secret\ttimeout (s)\n198.51.100.4   %s   3\n"),
+    ("/etc/pam_radius_auth.conf", "# server[:port] shared_secret timeout(s) source_ip\nradius1.example.com:1645 %s\n"),
+    ("/etc/pam_radius_auth.conf", "#server[:port] shared_secret timeout(s)\n[2001:db8::7]:1812 %s 3 192.0.2.9\n"),
+]
+
+
+@pytest.mark.parametrize("path, text", FILES)
+@pytest.mark.parametrize("pw", ["sommerwind", PW])
+def test_the_rows_of_a_file(path, text, pw):
+    section = "#==[ Configuration File ]====#\n# %s\n%s\n#==[ Command ]====#\n# /bin/x\n"
+    # what a comment may give as an example is no password
+    if "%s7" in text:
+        text = text.replace("%s7", "%s")
+        pw = pw if pw == PW else pw + "7"
+    out = _gone(section % (path, text % pw), pw)
+    assert out == (section % (path, text)).replace("%s", "scrubbed_pass_1")
+    # in a file of its own the text says what it is
+    assert _scrub(text % pw) == text % "scrubbed_pass_1"
+    assert _scrub(text.replace("\n", "\r\n") % pw) == text.replace("\n", "\r\n") % "scrubbed_pass_1"
+
+
+# with nothing around them but the heading or the name of the file
+ROWS = [
+    ("/etc/ppp/chap-secrets", 'joe  *  "%s"  *'), ("/etc/ppp/chap-secrets", "joe  *  %s  *"), ("/etc/ppp/pap-secrets", "joe\t*\t%s"),
+    ("/etc/ppp/pap-secrets", '"joe"\tisp\t"%s"\t-'), ("/etc/pam_radius_auth.conf", "198.51.100.4:1812   %s   3"),
+    ("/etc/raddb/server", "radius1 %s 3"), ("/etc/pgbouncer/userlist.txt", '"joe" "%s"'), ("/etc/pgbouncer/userlist.txt", '  "joe smith"\t"%s"'),
+    ("/etc/monitrc", "allow admin:%s"), ("/etc/ppp/chap-secrets.rpmsave", "joe * %s *"),
+]
+
+
+@pytest.mark.parametrize("path, row", ROWS)
+@pytest.mark.parametrize("pw", ["Sommerwind", "Winter Wind", PW])
+def test_a_row_that_only_the_name_of_its_file_explains(path, row, pw):
+    if " " in pw and '"%s' not in row:
+        return
+    assert _scrub("# %s\n%s\n" % (path, row % pw)) == "# %s\n%s\n" % (path, row % "scrubbed_pass_1")
+    s = PasswordScrubber()
+    s.path = "/tmp/upload" + path
+    out = s.scrub(row % pw + "\n")
+    assert out == row % "scrubbed_pass_1" + "\n"
+    assert secret_spans(out, path=path) == [] and len(secret_spans(row % pw, path=path)) == 1
+
+
+@pytest.mark.parametrize("line", [
+    "allow admin:%s", "  allow admin:%s read-only  # x", "# allow admin:%s", "allow admin:%s and", "/etc/monitrc:  allow admin:%s",
+    'joe  *  "%s"  *', "joe * %s *", '#joe * "%s" *', "joe\t*\t%s\t192.0.2.0/24", "198.51.100.4:1812   %s   3", "#radius1:1645 %s 3",
+    '"joe" "%s"', '; the users\n"joe" "%s"\n\n"app" "md5' + "00112233445566" * 2 + '7788"',
+])
+def test_a_row_that_its_own_form_explains(line):
+    _gone(line % PW)
+
+
+@pytest.mark.parametrize("text", [
+    "[gsm]\napn=internet\npin=%s\n", "[connection]\nid=x\n\n[gsm]\npin = %s\n\n[ipv4]\nmethod=auto\n", "[gsm]\r\n#pin=%s\r\n",
+    "[802-1x]\neap=tls;\npin=%s\npin-flags=0\n", "gsm.pin:       %s", "nmcli c modify x gsm.pin %s", "gsm.pin=%s"])
+def test_the_pin_of_a_card(text):
+    out = _scrub(text % "7391")
+    assert out == text % "scrubbed_pass_1" and secret_spans(out) == []
+
+
+SHIPPED = [
+    "# /etc/monitrc\n" + _MONIT + "    allow localhost        # allow localhost to connect to the server and\n"
+    "    allow admin:monit      # require user 'admin' with password 'monit'\n    #with ssl {            # enable SSL/TLS\n",
+    "# /etc/monitrc\n# set httpd port 2812 and\n#    allow admin:monit      # require user 'admin' with password 'monit'\n",
+    "# /etc/monitrc\n# set mailserver mail.example.com,  # primary\n#    username linux password secret\n",
+    "# /etc/monitrc\n" + _MONIT + "  allow 10.0.0.0/8\n  allow @users\n  allow md5 /etc/htpasswd user1\n  allow fd00:1:2::7\n  allow 2001:db8::/32\n  allow [::1]\n",
+    "# /etc/ppp/chap-secrets\n# Secrets for authentication using CHAP\n# client\tserver\tsecret\t\t\tIP addresses\n\n",
+    '# /etc/ppp/pap-secrets\n# INBOUND connections\n# Every regular user can use PPP and has to use passwords from /etc/passwd\n*\thostname\t""\t*\n'
+    'guest\thostname\t"*"\t-\n# OUTBOUND connections\n#user * password *\n#\t*\tpassword\n#"hostname" * "password"\njoe * @/etc/ppp/pw *\n',
+    "# /etc/pam_radius_auth.conf\n#  If the port is 0 it is looked up in /etc/services\n# server[:port]\tshared_secret\ttimeout (s)\n127.0.0.1\tsecret\t1\n"
+    "other-server\tother-secret\t3\n#[2001:db8::4]:1812 other-secret 3\n# having localhost in your radius configuration is a Good Thing.\n",
+    "# /etc/redis/redis.conf\n# primaryauth <primary-password>\n# tls-key-file-pass secret\n#\n# tls-client-key-file-pass secret\n",
+    '# /etc/rabbitmq/rabbitmq.config\n%%  {default_user, <<"guest">>},\n%%  {default_pass, <<"guest">>},\n',
+    "# /etc/pgbouncer/userlist.txt\n;\"marko\" \"asdasd\"\n\"app\" \"\"\n",
+]
+
+
+@pytest.mark.parametrize("text", SHIPPED)
+def test_what_a_file_is_shipped_with(text):
+    assert _scrub(text) == text and _scrub(text.partition("\n")[2]) == text.partition("\n")[2]
+
+
+@pytest.mark.parametrize("line", [
+    "password admin is not set", "password for joe", "password reset required", "Password complexity enabled", "password required pam_unix.so",
+    "password sufficient pam_krb5.so", "password optional pam_Krb5Auth.so", "Password expired Thursday24", "password --stdin joe", "password policy violation", "allow from all", "Allow from 192.0.2.0/24", "allow localhost", "allow 10.0.0.0/8",
+    "allow @users", "allow md5 /etc/htpasswd user1", "allow udp:5353", "allow user:bob", "allow role:cve-2026-1234", "allow httpd_t self:process signal;",
+    "allow fd00:1:2::7", "allow db1.example.com:8080", "GET /?pin=7391 HTTP/1.1", "kernel: gpio: pin=7391", "pin=7391", "[gpio]\npin=7391\n",
+    "[gsm]\napn=x\n[gpio]\npin=7391\n", "[gsm]\npin-flags=1\n#==[ Command ]===#\npin=7391\n", "gsm.pin: --", "gsm.pin-flags: 0 (none)",
+    "-rw-r----- 1 root root 412 userlist.txt", "/etc/pgbouncer/userlist.txt", "/etc/ppp/chap-secrets\njoe * Sommerwind *\n",
+    "# /etc/ppp/chap-secrets - File not found\n", "# /etc/ppp/options\njoe * Sommerwind *\n", "* * * * * root /usr/bin/x", "0 * Release2026x * 1", '"joe" "Sommerwind"',
+    '"en_US" "Deutsch"', 'Option "XkbLayout" "de"\n"Driver" "Intel810Dri"\nEndSection\n', "db1:1812 LISTEN 3", "udp 0 0 0.0.0.0:1812 0.0.0.0:*", "{password, Password}", '{"name", "x"}',
+    '{default_user, <<"Falke77xq">>}', '{bypass, "x1"}', "primaryauth is needed", "the primaryauth directive", "tls-key-file-pass <password>",
+    "nsSymmetricKey", "nsSymmetricKey: ", "( 2.16.840.1 NAME 'nsSymmetricKey' DESC 'Netscape defined attribute type' )", "$ActionLibdbiPassword",
+    "username joe password policy", "username joe password reset by root", "set mailserver mail.example.com port 25", "mka-ckn=00112233", "mka-cak-flags=0",
+    "root_password_sha2 =", "# /etc/raddb/server\n\n# /etc/hosts\n192.0.2.7 db1\n", "# /etc/ppp/pap-secrets\n#==[ Command ]==#\na b c\n",
+    "# client  server  secret  IP addresses\n\nEach row of this file names a client.\nIt has three\nmore of them.\n", "# server[:port] shared_secret\nis the first line.\nIt ends\n",
+    "nsSymmetricKey: \ncn: AES", "# client  server  secret  IP addresses",
+])
+def test_rows_and_words_that_stay(line):
+    assert _scrub(line) == line and secret_spans(line) == []
+
+
+def test_the_rows_of_a_file_in_linear_time():
+    for unit in ("allow a:", "allow a:b ", "set httpd ", "set mailserver username a ", "username a password ", "# client server secret ", "# client server secret\na b c d\n", "a * b ", "a:1812 b ",
+                 '"a" "b" ', '"a" "', "{password,", "{pass", "{" * 50, "{'a", "[gsm]", "gsm.pin ", "nsSymmetricKey:: a", "password a ", "\\ ", "# server[:port] "):
+        for path in ("", "/etc/ppp/chap-secrets", "/etc/monitrc", "/etc/raddb/server", "/etc/pgbouncer/userlist.txt"):
+            text = "".join((unit * (50_000 // len(unit)), " " * 50_000, (unit + "\n") * (50_000 // len(unit))))
+            assert takes_linear_time(lambda text: secret_spans(text, path=path), text), (unit, path)

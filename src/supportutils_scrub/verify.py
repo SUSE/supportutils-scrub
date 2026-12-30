@@ -411,11 +411,11 @@ def _credentials(text):
     return values
 
 
-def _left_behind(text):
-    """[(start, end)] of what a piece of text still holds for the password
+def _left_behind(text, path=''):
+    """[(start, end)] of what a piece of the file path still holds for the password
     scrubber, and of the values above, wherever they stand."""
     values = [v for v in _credentials(text) if '\n' not in v]
-    return secret_spans(text), [m.span() for m in fastsub.giter(
+    return secret_spans(text, path=path.replace('_scrubbed', '')), [m.span() for m in fastsub.giter(
         re.compile(build_trie_pattern(values)), text, fastsub.literals(values))] if values else []
 
 
@@ -1164,7 +1164,7 @@ def _scan_piece_by_line(text, ctx, base, pem, check_mac):
     labels = ctx['labels']
     ident = ctx['identity_lower']
     addresses = _real_addresses(text, ctx, check_mac)
-    left = _left_behind(text) if ctx['check_patterns'] else None
+    left = _left_behind(text, ctx.get('path', '')) if ctx['check_patterns'] else None
     lineno = base
     start, size = 0, len(text)
     while start < size:
@@ -1248,7 +1248,7 @@ def _scan_piece(text, ctx, base, pem, check_mac):
     hits.extend(pos for pos, _, _ in addresses)
     left = None
     if ctx['check_patterns']:
-        left = _left_behind(text)
+        left = _left_behind(text, ctx.get('path', ''))
         hits.extend(fastsub._positions(text, (*AT_SIGNS, 'uthorization')))
         hits.extend(fastsub._positions(low, _SECRET_HINTS + ('dc=',)))
         hits.extend(s for s, _ in left[0] + left[1])
@@ -1315,7 +1315,7 @@ class _TextScan:
     """The scan of one text, fed piece by piece."""
 
     def __init__(self, ctx, check_mac, path=''):
-        self.ctx, self.check_mac, self.path = ctx, check_mac, path
+        self.ctx, self.check_mac, self.path = ctx and dict(ctx, path=path), check_mac, path
         self.items = []
         self.names = {}                      # (category, name): [line, how often]
         self.lines = 0
