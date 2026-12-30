@@ -3,11 +3,10 @@ import sys
 import json
 import mmap
 import shutil
-import tempfile
 from datetime import datetime
 
 from supportutils_scrub.main import SCRIPT_VERSION, EXIT_WARNING
-from supportutils_scrub.extractor import remove_unfinished, unfinished
+from supportutils_scrub.extractor import remove_unfinished, temporary_folder
 from supportutils_scrub.processor import (
     FileProcessor, single_file_compression, scrubbed_output_name,
     strip_compression_ext, compression_magic_ok, looks_binary, is_binary_head,
@@ -128,9 +127,7 @@ def scrub_loose_file(input_path, mappings, args, config, keyword_scrubber,
     # compressed payloads go through the streaming segment machinery instead
     # of being read whole. The copy is made in a folder of its own: input
     # bytes never stand under a _scrubbed name in the output folder.
-    tmp = None if in_place else tempfile.mkdtemp(prefix='.scrub-', dir=out_dir)
-    if tmp:
-        unfinished.add(tmp)
+    tmp = None if in_place else temporary_folder('.scrub-', out_dir)
     try:
         path = os.path.join(tmp or out_dir, os.path.basename(output_path))
         if tmp:

@@ -756,3 +756,65 @@ def test_an_encrypted_mapping_that_cannot_be_written_stays_as_it_was(tmp_path):
     before = (tmp_path / "case.json.enc").read_bytes()
     assert run(tmp_path, command=("-c", save), limit=len(before) // 2)[0] == 1
     assert (tmp_path / "case.json.enc").read_bytes() == before
+
+
+def test_a_worker_ends_when_the_signal_comes_while_it_waits(tmp_path):
+    """Python runs a handler only when the main thread goes on, and one that waits for work does not."""
+    (tmp_path / "t.py").write_text("""
+import multiprocessing, signal, sys, threading
+from supportutils_scrub import cli
+def work():
+    threading.Timer(.3, lambda: signal.pthread_kill(threading.get_ident(), signal.SIGTERM)).start()
+    queue.get()
+cli._clean_up_on_signals()
+context = multiprocessing.get_context('fork')
+queue = context.Queue()
+worker = context.Process(target=work)
+worker.start()
+worker.join(10)
+alive = worker.is_alive()
+if alive:
+    worker.terminate()
+    worker.join(1)
+    if worker.is_alive():
+        import os
+        os.kill(worker.pid, signal.SIGKILL)
+sys.exit(alive)
+""")
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    assert subprocess.run([sys.executable, str(tmp_path / "t.py")], env=env, timeout=60).returncode == 0
+
+
+def test_a_temporary_path_is_known_before_it_is_there(tmp_path, monkeypatch):
+    seen, mkdir = [], os.mkdir
+    monkeypatch.setattr(os, "mkdir", lambda path, *mode: seen.append(path in extractor.unfinished) or mkdir(path, *mode))
+    path = extractor.temporary_folder("x-", str(tmp_path))
+    assert seen == [True] and os.stat(path).st_mode & 0o777 == 0o700 and os.path.dirname(path) == str(tmp_path)
+    extractor.remove_unfinished(path)
+    assert not os.path.exists(path) and path not in extractor.unfinished
+    # a path from tempfile is there before anybody can note it
+    for folder, _, files in os.walk(os.path.join(ROOT, "src")):
+        for name in files:
+            if name.endswith(".py"):
+                with open(os.path.join(folder, name), encoding="utf-8") as f:
+                    assert not {"mkstemp(", "mkdtemp("} & set(f.read().replace("tempfile.", " ").replace("(", "( ").split()), name
+
+
+def test_a_run_ends_when_a_worker_is_killed_in_the_middle_of_its_work(tmp_path):
+    """It may have held the lock of the results: on Python 3.6 the run waited for ever."""
+    (tmp_path / "t.py").write_text("""
+import os, signal, sys
+from supportutils_scrub import cli, parallel
+def held(_):
+    pool._result_queue._wlock.acquire()
+    os.kill(os.getpid(), signal.SIGKILL)
+cli._clean_up_on_signals()
+pool = parallel.ProcessPoolExecutor(max_workers=3)
+try:
+    with pool:
+        pool.submit(held, 1).result()
+except RuntimeError as e:
+    sys.exit('was killed' not in str(e))
+""")
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    assert subprocess.run([sys.executable, str(tmp_path / "t.py")], env=env, timeout=30).returncode == 0

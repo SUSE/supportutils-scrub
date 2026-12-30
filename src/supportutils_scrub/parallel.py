@@ -29,6 +29,7 @@
 # a small one is serial and does not use this module.
 
 import concurrent.futures
+import contextlib
 import logging
 import os
 import sys
@@ -37,11 +38,12 @@ import pickle
 import itertools
 import multiprocessing
 import shutil
+import signal
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
-from supportutils_scrub.extractor import remove_unfinished, unfinished
+from supportutils_scrub.extractor import remove_unfinished, temporary_path, unfinished
 from supportutils_scrub.ip_scrubber import IPScrubber
 from supportutils_scrub.learn import Names
 from supportutils_scrub import pipeline
@@ -423,12 +425,23 @@ class ProcessPoolExecutor(concurrent.futures.ProcessPoolExecutor):
             super().__init__(max_workers, mp_context=multiprocessing.get_context('fork'))
 
     def __exit__(self, kind, e, tb):
-        # when a fork fails, nobody would ever end those that were started
+        # When a fork fails, nobody would ever end those that were started. When one
+        # was killed the pool asks the others to end, and waits for each; one that
+        # had just begun does not hear it.
         thread = getattr(self, '_executor_manager_thread', None) or getattr(self, '_queue_management_thread', None)
-        if not (thread and thread.is_alive()):
-            for worker in (self._processes or {}).values():
-                worker.terminate()
+        if self._broken or not (thread and thread.is_alive()):
+            for worker in list((self._processes or {}).values()):
+                with contextlib.suppress(ProcessLookupError):
+                    if worker.is_alive():
+                        os.kill(worker.pid, signal.SIGKILL)
                 worker.join()
+        if self._broken:
+            # Up to Python 3.8 the pool sends its thread a last word, through a
+            # lock that the killed one may have held, and what nobody reads any
+            # more would keep the run from ending.
+            thread.join()
+            thread = self._queue_management_thread = None
+            self._call_queue.cancel_join_thread()
         super().__exit__(kind, e, tb)
         if isinstance(e, BrokenProcessPool):
             raise RuntimeError("a worker process was killed, probably because the memory "
@@ -736,8 +749,7 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         big_set = set(big_files)
         small_files = [p for p in report_files if p not in big_set]
 
-        fd, ctx_path = tempfile.mkstemp(prefix='supportutils-scrub-ctx-', suffix='.pkl')
-        unfinished.add(ctx_path)
+        ctx_path = temporary_path('supportutils-scrub-ctx-', tempfile.gettempdir(), '.pkl')
         # det_key and the other plain values travel too
         merged = {k: dict(v) if isinstance(v, dict) else v for k, v in frozen.items()}
         unscrubbed = []
@@ -745,8 +757,8 @@ def scrub_in_parallel(report_files, frozen_seed, config, jobs, logger,
         file_times = []
         chunk_times = {}  # path -> summed chunk seconds
         try:
-            # mkstemp = mode 0600; the file holds real->fake mappings.
-            with os.fdopen(fd, 'wb') as f:
+            # the file holds real->fake mappings
+            with os.fdopen(os.open(ctx_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as f:
                 pickle.dump((frozen, config, include_ldap, verbose, decompress), f,
                             protocol=pickle.HIGHEST_PROTOCOL)
 

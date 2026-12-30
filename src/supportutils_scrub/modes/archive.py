@@ -4,7 +4,6 @@ import json
 import time
 import shutil
 import pwd
-import tempfile
 from datetime import datetime
 
 from supportutils_scrub.main import (
@@ -16,7 +15,7 @@ from supportutils_scrub.processor import (
 from supportutils_scrub.extractor import (
     extract_supportconfig, create_txz, walk_supportconfig,
     copy_folder_to_scrubbed, strip_archive_ext, is_archive_path,
-    expand_nested_archives, remove_unfinished, unfinished,
+    expand_nested_archives, remove_unfinished, temporary_folder, unfinished,
 )
 from supportutils_scrub.ip_scrubber import IN_NAME_RE
 from supportutils_scrub.pcap_rewrite import _dest_paths, rewrite_pcaps_with_tcprewrite
@@ -92,9 +91,7 @@ class _Tree:
             # In a folder of its own: another archive of this name (each
             # node's hb_report.tar.bz2), in this run or in one beside it,
             # would be unpacked into the same tree.
-            self.base = tempfile.mkdtemp(prefix='supportutils-scrub-',
-                                         dir=extract_base or os.path.dirname(os.path.abspath(src)))
-            unfinished.add(self.base)
+            self.base = temporary_folder('supportutils-scrub-', extract_base or os.path.dirname(os.path.abspath(src)))
             # where extract_supportconfig puts it
             self.work = os.path.join(self.base, append_scrubbed(strip_archive_ext(os.path.basename(src))))
         # False: a folder already named *_scrubbed, scrubbed in place; it is

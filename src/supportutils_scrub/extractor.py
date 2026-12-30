@@ -10,6 +10,7 @@ import logging
 import tarfile
 import subprocess
 import time
+import uuid
 
 from supportutils_scrub.processor import (COMPRESS_LEVEL, append_scrubbed, _zstd_open, stop_if_disk_full,
                                           _TAR_SUFFIXES, _ARCHIVE_NAME_SUFFIXES,
@@ -108,6 +109,19 @@ def extract_supportconfig(supportconfig_path, logger, extract_base=None, failed=
 # What must not stay behind when a run ends early: raw working copies and
 # files with real names. On a signal cli.py removes them.
 unfinished = set()
+
+
+def temporary_path(prefix, folder, suffix=''):
+    """A new path that is in `unfinished` before it exists: a signal may come right behind mkdir."""
+    path = os.path.join(folder, prefix + uuid.uuid4().hex + suffix)
+    unfinished.add(path)
+    return path
+
+
+def temporary_folder(prefix, folder):
+    path = temporary_path(prefix, folder)
+    os.mkdir(path, 0o700)
+    return path
 
 
 def remove_unfinished(*paths):

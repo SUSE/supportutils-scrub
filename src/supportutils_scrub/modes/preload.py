@@ -15,13 +15,12 @@ directory and removed afterwards; a folder is only read.
 
 import os
 import sys
-import tempfile
 
 from supportutils_scrub import det
 from supportutils_scrub.audit import get_secure_tmp_base, save_mappings
 from supportutils_scrub.extractor import (_NESTED_ARCHIVE_SUFFIXES, expand_nested_archives,
                                           extract_supportconfig, is_archive_path,
-                                          remove_unfinished, unfinished, walk_supportconfig)
+                                          remove_unfinished, temporary_folder, walk_supportconfig)
 from supportutils_scrub.ip_scrubber import IPScrubber
 from supportutils_scrub.learn import Names
 from supportutils_scrub.mac_scrubber import MACScrubber
@@ -45,8 +44,7 @@ def _nested_archives(folder, tmp):
 def _learn(path, mappings, args, config, logger, unread):
     """Adds what one input names to the mappings, and returns it."""
     lost = []
-    tmp = tempfile.mkdtemp(prefix='scrub-preload-', dir=get_secure_tmp_base())
-    unfinished.add(tmp)
+    tmp = temporary_folder('scrub-preload-', get_secure_tmp_base())
     try:
         if os.path.isdir(path):
             roots = [path, _nested_archives(path, tmp)]

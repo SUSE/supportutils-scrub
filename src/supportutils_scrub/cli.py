@@ -196,10 +196,14 @@ def _clean_up_on_signals():
         while os.getppid() == owner:
             time.sleep(1)
         os._exit(EXIT_ERROR)
-    # a worker waits for its next task for ever when the run was killed, and
-    # holds the lock on the folder
-    multiprocessing.util.register_after_fork(
-        stop, lambda _: threading.Thread(target=watch, daemon=True).start())
+    def in_worker(_):
+        # Python runs a handler when the main thread goes on. One that just
+        # began to wait for a task would never, and the pool waits for its end.
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        # a worker waits for its next task for ever when the run was killed,
+        # and holds the lock on the folder
+        threading.Thread(target=watch, daemon=True).start()
+    multiprocessing.util.register_after_fork(stop, in_worker)
 
 
 def _inputs(paths):
