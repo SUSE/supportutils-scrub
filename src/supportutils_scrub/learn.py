@@ -443,6 +443,13 @@ _SURE_KEYS = frozenset("""
     dnsdomain domain-name kernel.domainname masquerade_domains mydomain myhostname
     netconfig_dns_static_searchlist relayhost
 """.split())
+# but code, a comment and a sentence stand behind them as well
+_HOST_WORD_RE = re.compile(r'(?:\w+://)?(?:\[[^\s\]]+\]|[!*]?[\w.-]+)(?::\d+)?(?:/\S*)?')
+_OVER_RE = re.compile(r'(?<![\w./-])(?:tcp|udp|https?)/(?=\w)')               # kdc = tcp/web01.example.com
+_COMMENT_RE = re.compile(r'(?:^|\s)[#;]')
+_ATTRIBUTE_RE = re.compile(
+    r'(?:self|cls|this)\.|(?:args?|cfg|conf|config|ctx|data|item|local|module|node|opts?|options|params|parsed|request'
+    r'|settings|values|var)\.[\w-]+\Z')
 _SIGN_RE = re.compile('[=:>]')
 _DIRECTIVE_RE = re.compile(
     r'[ \t]*(?![ \t])(?:(?:option|export|set|send|supersede|prepend|append)[ \t]+)?(?:[\w-]{1,60}[_-])?'
@@ -451,7 +458,7 @@ _VALUE_RE = re.compile(r'(?<![\w.@/\\-])(?:\*?\.)?(' + _NAME + r')\.?(?=[\s:/,;"
 _TEMPLATE_RE = re.compile(r'[{$%#]\{[^{}]*\}')
 _REALM_RE = re.compile(r'[ \t]*[A-Z0-9-]+(?:\.[A-Z0-9-]+)+[ \t]*$')
 # in krb5.conf, up to a line that is none of its rows
-_REALMS_RE = re.compile(r'\[domain_realm\][^\n]*((?:\n[ \t]*(?:(?:;|#(?!==\[| /))[^\n]*|[^\s=#;[]+[ \t]*=[^\n]*)?(?=\n))+)')
+_REALMS_RE = re.compile(r'\[domain_realm\][^\n[]*((?:\n[ \t]*(?:(?:;|#(?!==\[| /))[^\n]*|[^\s=#;[]+[ \t]*=[^\n]*)?(?=\n))+)')
 _REALMS_ROW_RE = re.compile(r'\n[ \t#;]*\.?([\w.-]+)[ \t]*=[ \t]*([\w.-]+)[ \t]*(?=\n|\Z)')
 
 # A Windows domain is one word, and so may be a realm or a search domain.
@@ -655,6 +662,15 @@ def _named_in_places(text):
             yield from (name for name in m.group(1).split() if '.' in name)
 
 
+def _only_hosts(value):
+    """Where value, a list of hosts and domains, ends; 0 when it holds other words."""
+    value = _COMMENT_RE.split(value, 1)[0]
+    for words in map(str.split, re.split('[,;"\']', value)):
+        if not all(_HOST_WORD_RE.fullmatch(w) and (len(words) == 1 or re.search('[.[]', w)) for w in words):
+            return 0
+    return len(value)
+
+
 def _named_in_settings(text):
     """The names in the values of the lines that set a host or a domain. A
     line that starts with a number is a log's, one below a File is Python's."""
@@ -674,9 +690,16 @@ def _named_in_settings(text):
             if not m:
                 continue
             sure = m.group().split()[-1].lower() in ('domain-name', 'domain-search')
-        for name in _VALUE_RE.findall(_TEMPLATE_RE.sub(' ', line[m.end():m.end() + 4000])):
+        value = _TEMPLATE_RE.sub(' ', line[m.end():m.end() + 4000])
+        end = 0
+        if sure:
+            value = _OVER_RE.sub(' ', value)
+            end = _only_hosts(value)
+        for m in _VALUE_RE.finditer(value):
+            name = m.group(1)
             # parsed.hostname is an attribute, .rgw. a pool of Ceph
-            if sure or not _is_file_name(name) and not _KEY_RE.search(name) and '.rgw.' not in '.' + name:
+            if m.end() <= end and not _ATTRIBUTE_RE.match(name) \
+                    or not _is_file_name(name) and not _KEY_RE.search(name) and '.rgw.' not in '.' + name:
                 yield name
 
 

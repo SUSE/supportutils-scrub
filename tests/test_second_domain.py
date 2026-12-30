@@ -502,6 +502,9 @@ INSIDE = [
     "[domain_realm]\n#.acmepart.{} = STORCH.LAN", "[domain_realm]\n .storch.lan = acmepart.{}", "[domain_realm]\n storch = acmepart.{}",
     KRB5 % "kdc = web01.acmepart.{}:88", KRB5 % "admin_server = web01.acmepart.{}", KRB5 % "default_domain = acmepart.{}",
     KRB5 % "master_kdc = web01.acmepart.{}", KRB5 % "kpasswd_server = web01.acmepart.{}",
+    KRB5 % "kdc = tcp/web01.acmepart.{}", KRB5 % "kdc = udp/web01.acmepart.{}:88", KRB5 % "kdc = http/web01.acmepart.{}",
+    KRB5 % "kdc = https://web01.acmepart.{}/KdcProxy", KRB5 % "kdc = [2001:db8::1]:88 web01.acmepart.{}  # see krb5.conf",
+    KRB5 % "default_domain = node.acmepart.{}", "krb5_server = kdc1, web01.acmepart.{} ; the second is new",
     "ad_server = _srv_, web01.acmepart.{}", "krb5_server = web01.acmepart.{}", "krb5_kpasswd = web01.acmepart.{}",
     "ldap_uri = ldaps://a1.storch.lan, ldaps://web01.acmepart.{}:636", "ad_domain = acmepart.{}", "krb5_realm = acmepart.{}",
     "default_domain_suffix = acmepart.{}", "domain_resolution_order = storch.lan, acmepart.{}", "[domain/acmepart.{}]",
@@ -535,13 +538,28 @@ def test_ordinary_words_with_such_an_ending_stay(tmp_path):
              "[logging]", "  kdc = FILE:/var/log/krb5/krb5kdc.log", "  admin_server = FILE:/var/log/krb5/kadmind.log",
              "domain = args.domain", "server = self.server", "x = cfg.default_domain", "search file.domain now", "found",
              '  File "/usr/lib/python3.6/site-packages/x/y.py", line 7, in z', "    default_domain = config.domain",
-             "HostName lookup of file.domain", "#relayhost = [gateway.my.domain]", "ServerName is file.domain"]
+             "HostName lookup of file.domain", "#relayhost = [gateway.my.domain]", "ServerName is file.domain",
+             # a comment, a sentence or code behind a key that holds nothing but hosts
+             'NETCONFIG_DNS_STATIC_SEARCHLIST=""  # goes to resolv.conf', "relayhost = [198.51.100.7]:587  # maps are in transport.db, see main.cf",
+             "krb5_server = kdc1   # siehe krb5.conf", "ad_server = _srv_ ; sssd.conf is managed by salt", "kdc = # krb5.conf",
+             "default_realm: missing in krb5.conf", "kdc = FILE:krb5kdc.log", "Domain-name is in dhcpd.conf",
+             "default_domain = config.domain", "  default_domain = self.domain", "default_domain = self.krb.domain", "default_realm = cfg.realm",
+             "admin_server = conf.server", "default_domain = <%= node.domain %>", "default_domain = node.domain", "kdc = %(krb.server)s",
+             "default_realm = first.realm or second.realm"]
     domains, _tlds, _users, _hosts = learn(tmp_path, {"etc.txt": "\n".join(lines) + "\n"})
     assert domains == {}
 
 
+def test_a_comment_behind_a_host_is_read_as_before(tmp_path):
+    text = "kdc = web01.acmepart.domain  # was db7.storch.lan, see krb5.conf and config.domain\n"
+    domains, _tlds, _users, _hosts = learn(tmp_path, {"etc.txt": text})
+    assert set(domains) == {"acmepart.domain", "storch.lan"}
+
+
 @pytest.mark.parametrize("line", ["hostname=" * 15000, "hostname=" + "a." * 60000, "node=" + "a-" * 60000, "hostname=a.b addr=" * 8000,
                                   "[domain_realm]\n" * 9000, "[domain_realm]" + "\n#" * 50000 + "\n!", "[domain_realm]\n" + "a." * 60000,
-                                  "HostName " + " " * 90000, "\nHostName " + "a." * 60000 + "!", "\noptions " * 12000])
+                                  "HostName " + " " * 90000, "\nHostName " + "a." * 60000 + "!", "\noptions " * 12000,
+                                  ("[domain_realm]\\n .a.corp = A.CORP\\n " + "x" * 160) * 2000 + "\nno row", "[domain_realm] " * 5000 + "\n" + "x" * 100000,
+                                  "kdc = a.b" * 12000, "kdc = tcp/" * 12000, "\nkdc = " + "a" * 100000])
 def test_the_places_of_a_domain_take_linear_time(line):
     assert takes_linear_time(lambda text: Names([("etc.txt", text)]), line)
