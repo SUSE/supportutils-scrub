@@ -218,6 +218,7 @@ type=SYSCALL msg=audit(1.1:3): uid=0 euid=1006 fsuid=0 UID="root" EUID="jdoe" FS
 type=SYSCALL msg=audit(1.1:3): uid=0 euid=0 fsuid=1006 UID="root" EUID="root" FSUID="jdoe"
 type=OBJ_PID msg=audit(1.1:3): opid=7 oauid=1006 ouid=0 ocomm="bash" OAUID="jdoe" OUID="root"
 type=USER_MGMT msg=audit(1.1:3): pid=7 uid=0 auid=0 msg='op=changing name id=1006 exe="/usr/sbin/usermod" res=success' UID="root" AUID="root" ID="jdoe"
+type=USER_LOGIN msg=audit(1.1:3): pid=7 uid=0 msg='op=login acct="jdoe" exe="/usr/sbin/sshd" res=success'
 type=USER_AVC msg=audit(1.1:3): pid=7 uid=0 sauid=1006 hostname=? UID="root" SAUID="jdoe"
 2026-12-22 08:31:00|command|jdoe@host-1|'zypper' 'in' 'vim'|
 app[1]: tar -czf - /srv | ssh jdoe@web07 "cat > /x"

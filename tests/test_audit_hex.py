@@ -8,9 +8,10 @@ import re
 
 import pytest
 
+from supportutils_scrub.learn import Names
 from supportutils_scrub.parallel import _discover_chunk
 from supportutils_scrub.pipeline import build_chain, learn_peers
-from supportutils_scrub.processor import FileProcessor
+from supportutils_scrub.processor import FileProcessor, plain_text
 from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.verify import verify_scrubbed_folder
 
@@ -68,6 +69,88 @@ def test_a_line_without_a_name_stays_as_it_is(line):
 def test_a_secret_with_a_blank_is_taken_whole():
     out = _scrub('type=USER_CMD msg=audit(1.2:3): cmd=' + _hex('mysql --password="Tr0ub4dor Q8z" db'))
     assert _said(out) == ['mysql --password="scrubbed_pass_1" db']
+
+
+ROW = 'type=%s msg=audit(1767000000.123:77): %s'
+MOUNT = 'mount -t cifs //filer02.corp.example.com/data /mnt -o username=jdoe,password=Falke12xq'
+MOUNTED = 'mount -t cifs //host-2.dom1.aaa/data /mnt -o username=user1,password=scrubbed_pass_1'
+
+
+def test_a_command_of_sudo_says_the_same_as_in_plain_text():
+    row = ROW % ('USER_CMD', "pid=9 uid=1207 msg='cwd=\"/home/%s\" cmd=%s terminal=pts/0 res=success'\x1dUID=\"%s\"")
+    text = '#==[ Log File ]===#\n# /var/log/audit/audit.log\nnode=filer02 ' + row % ('jdoe', _hex(MOUNT), 'jdoe') + '\n+ ' + MOUNT + '\n'
+    assert _scrub(text, 'var-log-audit.log') == '#==[ Log File ]===#\n# /var/log/audit/audit.log\nnode=host-2 ' \
+        + row % ('user1', _hex(MOUNTED), 'user1') + '\n+ ' + MOUNTED + '\n'
+
+
+@pytest.mark.parametrize('front,said,clean', [
+    ('a0="mount" a1="-o"', 'username=jdoe,password=Falke12 xq', 'username=user1,password=scrubbed_pass_1'),
+    ('a0="curl" a1="-u"', 'jdoe:Falke12 xq', 'user1:scrubbed_pass_1'), ('a0="sshpass" a1="-p"', 'Falke12 xq', 'scrubbed_pass_1'),
+    ('a0="sshpass" a1="-p"', 'Passwd 123', 'scrubbed_pass_1'),
+    ('a0="sh" a1="-c"', 'mysql --password="Falke12 xq" -h filer02\nid', 'mysql --password="scrubbed_pass_1" -h host-2\nid'),
+    ('a0="sh" a1="-c"', 'echo "it\'s"; ls /home/jdoe', 'echo "it\'s"; ls /home/user1'),
+])
+def test_an_argument_in_hex_is_read_behind_the_words_in_front_of_it(front, said, clean, tmp_path):
+    """The word in front says what it is, and it stays in hex."""
+    row = ROW % ('EXECVE', 'argc=4 ' + front + ' a2=%s a3="x"\n')
+    out = _scrub(row % _hex(said))
+    assert out == row % _hex(clean), _said(out)
+    assert _scrub(out) == out
+    (tmp_path / 'x.txt').write_text(row % _hex(said))
+    assert verify_scrubbed_folder(str(tmp_path), SEED, check_identity=False, jobs=1)
+    (tmp_path / 'x.txt').write_text(out)
+    assert verify_scrubbed_folder(str(tmp_path), SEED, check_identity=False, jobs=1) == []
+
+
+def test_verify_reads_an_argument_without_a_blank(tmp_path):
+    """No blank is left in it when the secret that had one is replaced."""
+    (tmp_path / 'x.txt').write_text(ROW % ('EXECVE', 'argc=3 a0="mount" a1="-o" a2=%s\n' % _hex('username=jdoe,password=scrubbed_pass_1')))
+    assert [x['value'] for x in verify_scrubbed_folder(str(tmp_path), SEED, check_identity=False, jobs=1)] == ['jdoe']
+
+
+@pytest.mark.parametrize('row', [
+    # the numbers of a system call, though these would say "ss jdoe" and "  jdoe  "
+    ROW % ('SYSCALL', 'arch=c000003e syscall=59 success=yes exit=0 a0=7373206A646F6520 a1=20206A646F652020 a2=0 a3=7373206A646F6520 items=2 comm="ssh"'),
+    ROW % ('EXECVE', 'argc=3 a0="ls" a1=%s a2=%s' % (_hex('/srv/my\tdocs\n'), _hex('say "hi"'))),
+    ROW % ('EXECVE', 'argc=3 a0="cat" a1=FFFE20FF a2="7373206A646F6520"'),
+    'crash: argc=2 a0="x" a1=' + _hex('ssh jdoe now'), 'sha=' + _hex('ssh jdoe now'), '0: 0100007F:1F90 7373206A646F6520',
+])
+def test_what_is_no_text_or_says_nothing_stays(row):
+    assert _scrub(row + '\n') == row + '\n'
+
+
+def test_behind_the_numbers_of_a_system_call_the_values_are_read():
+    row = ROW % ('SYSCALL', 'arch=c000003e syscall=59 a0=1 a1=2 a2=3 a3=4 items=2 comm=%s\n')
+    assert _scrub(row % _hex('my jdoe')) == row % _hex('my user1')
+
+
+LOGIN = ROW % ('USER_LOGIN', "pid=1 uid=0 msg='op=login acct=\"latecomer8\" exe=\"/usr/sbin/sshd\" res=success'\n")
+
+
+@pytest.mark.parametrize('text', [LOGIN, 'node=web7 ' + LOGIN, '#==[ Log File ]===#\n# /var/log/audit/audit.log\n' + LOGIN, 'key = value\n' + LOGIN])
+def test_a_login_is_learned_from_any_file_with_audit_records(text):
+    assert Names([('var-log-audit.log', text)]).users == ['latecomer8']
+
+
+@pytest.mark.parametrize('text', [
+    'acct="monitoring"\n', 'type=x acct="monitoring"\n', LOGIN.replace('latecomer8', '(unknown user)'),
+    # the account of a package
+    LOGIN.replace('latecomer8', 'squid').replace('/usr/sbin/sshd', '/usr/sbin/useradd'), LOGIN.replace('latecomer8', 'root'),
+    ROW % ('SERVICE_START', "pid=1 msg='unit=cron comm=\"systemd\"'\n") + 'user=monitoring\n',
+])
+def test_what_is_no_login_in_an_audit_log_is_not_learned(text):
+    assert Names([('var-log-audit.log', text)]).users == []
+
+
+@pytest.mark.parametrize('command', ['curl -u jdoe:Falke12xq https://web7.corp.example.com/', 'ssh latejoe@db7.corp.example.com', 'ssh -l latejoe db7', MOUNT])
+def test_a_command_in_hex_teaches_what_it_does_in_plain_text(command):
+    def learned(text):
+        names = Names([('var-log-audit.log', plain_text(text))])
+        return set(names.users), set(names.hosts), names.domains
+    said = learned('first\n' + command + '\n')
+    assert any(said)
+    assert learned(ROW % ('USER_CMD', 'cmd=%s terminal=pts/0\n' % _hex(command))) == said
+    assert learned(ROW % ('PROCTITLE', 'proctitle=%s\n' % _hex(command.replace(' ', '\0')))) == said
 
 
 def test_a_key_block_does_not_shift_the_commands():

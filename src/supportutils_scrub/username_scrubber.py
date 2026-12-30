@@ -69,6 +69,8 @@ DATE_WORDS = frozenset("jan feb mar apr may jun jul aug sep oct nov dec "
 
 _NOBODY = (r"(?!(?i:public|default|all users|shared|runner|travis|circleci|distiller|vsts|containeradmin"
            r"|you|(?:your_?)?user_?name|your_?(?:name|user))\b)")
+# useradd and groupadd write acct= for the account of a package
+_ACCT = r'acct="([^"()?]+)"(?! exe="/usr/s?bin/(?:user(?:add|del)|group(?:add|mod|del))")'
 # Lines that name a login, as (texts one of which the line holds, pattern).
 # <login> is NAME, DOMAIN\NAME or NAME@REALM. Only a program writes these, so
 # they are looked for in every file. "invalid user X" is left out on purpose:
@@ -174,6 +176,8 @@ _LOGIN_LINES = (
     (('"username"=>',), r'"username"=>"<login>"'),
     # auditd writes these behind a 0x1d
     (('UID="',), r'\b([eos]?|fs|[so]a)uid=\d{4,} (?=[^\n]{0,900}\b(?i:\1)UID="(?P<list>[^\s"]+)")'),
+    # a record of the audit log, whatever the file is called
+    (('acct="',), r'^(?:node=\S+ )?type=\S+ msg=audit\([^\n]*?[ \']' + _ACCT),
     ((' ID="',), r'^(?!type=(?:\w+_GROUP|GRP_))[^\n]{0,900}?[ \']id=\d{4,} [^\n]{0,900} ID="<login>"'),
     (('"uid"=>"',), r'"uid"=>"<login>"'),
     # not a cipher such as aes128-gcm@openssh.com
@@ -226,9 +230,7 @@ _LOGIN_LOG_LINES = (
     (("user", "logname"),
      r"(?:user(?<![A-Za-z]user)\s*=(?!(?:(?<=d= http-user=)|(?<=d= proxy-user=)) )\s*'?|logname(?<![A-Za-z]logname)\s*=\s*'?|user(?<![\w.]user)_?name=['\"]?"
      r"|ruser=(?<![A-Za-z]ruser=)(?=\S{1,99} rhost=\S* +user=))(?!\w+_u:\w+_r:)<login>"),
-    # useradd and groupadd write acct= for the account of a package
-    (('acct="',),
-     r'\bacct="([^"()?]+)"(?! exe="/usr/s?bin/(?:user(?:add|del)|group(?:add|mod|del))")'),
+    (('acct="',), r'\b' + _ACCT),
     (("NCE/USER/", "nce/user/"), r"(?i:NCE/USER)/[^/]+/<login>"),
     (("pam_unix(",), r"pam_unix\([^)]{1,80}\):.{0,200}?\[([A-Za-z0-9._-]+)\]"),
     (("pam_unix(",),

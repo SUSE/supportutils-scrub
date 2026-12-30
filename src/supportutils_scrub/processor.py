@@ -535,13 +535,53 @@ _TO_LINE = str.maketrans('\0\t\n', '\t \v')
 _FROM_LINE = str.maketrans('\t\v', '\0\n')
 
 
-def _audit_spans(text):
-    """The lines of text that are audit records."""
-    found, at = [], text.find('audit')
+# An argument of EXECVE without quotes is in hex, whatever it says. What it is
+# may stand in the one in front of it (-p, -u): the scrubbers read it in quotes
+# like the others. The zero marks what goes back into hex, a second one says
+# that the quotes in it became single ones. The script of sh -c is a command
+# line of its own and read alone; the x keeps it from them.
+_ARG_HEX_RE = re.compile(r' a([1-9]\d*(?:\[\d+\])?=)((?:[0-9A-F]{2})+)(?!\S)')
+_ARG_MARKED_RE = re.compile(r' a0(0?)([1-9]\d*(?:\[\d+\])?=)(?:"([^"\n]*)"|x)')
+
+
+def _lines_with(text, word):
+    found, at = [], text.find(word)
     while at != -1:
         found.append(at)
-        at = text.find('audit', at + 5)
+        at = text.find(word, at + len(word))
     return fastsub.line_spans(text, found)
+
+
+def _audit_hex(text):
+    """The hex values in the audit records of text."""
+    for m in fastsub.iter_spans(_AUDIT_HEX_RE, text, _lines_with(text, 'audit')):
+        # a0= to a3= of a system call are numbers
+        before = text[max(0, m.start() - 150):m.start()].rpartition('\n')[2]
+        if before[-3:-1] != ' a' or ' syscall=' not in before:
+            yield m
+
+
+def _args_plain(text, zero=''):
+    """text with the hex arguments of its EXECVE records in quotes."""
+    def plain(m):
+        if text.endswith(('="-c"', '="-lc"'), 0, m.start()):
+            return ' a' + zero + m.group(1) + zero.replace('0', 'x') + m.group(2)
+        said = bytes.fromhex(m.group(2)).decode('utf-8', 'surrogateescape')
+        if '\v' in said or '"' in said and "'" in said:
+            return m.group()
+        return ' a' + zero * (1 + ('"' in said)) + m.group(1) + '"' + said.replace('"', "'").replace('\n', '\v') + '"'
+    return fastsub.sub_spans(_ARG_HEX_RE, plain, text, [
+        span for span in _lines_with(text, ' argc=') if text.find('audit', *span) != -1])
+
+
+def _args_coded(text):
+    """What _args_plain(text, '0') made of the arguments, in hex again."""
+    def code(m):
+        if m.group(3) is None:
+            return ' a' + m.group(2)
+        said = m.group(3).replace("'", '"') if m.group(1) else m.group(3)
+        return ' a' + m.group(2) + said.replace('\v', '\n').encode('utf-8', 'surrogateescape').hex().upper()
+    return fastsub.sub_spans(_ARG_MARKED_RE, code, text, _lines_with(text, ' argc='))
 
 
 def _audit_says(code):
@@ -569,9 +609,8 @@ def _audit_code(code, said):
 
 def audit_plain(text):
     """text with the hex values of its audit records spelled out."""
-    return fastsub.sub_spans(
-        _AUDIT_HEX_RE, lambda m: '=' + (_audit_says(m.group(1)) or m.group(1)),
-        text, _audit_spans(text))
+    text = _args_plain(text)
+    return fastsub._edited(text, [(*m.span(1), _audit_says(m.group(1)) or m.group(1)) for m in _audit_hex(text)])
 
 
 def plain_text(text):
@@ -1231,7 +1270,9 @@ class FileProcessor:
     def _scrub_content(self, text, basename, logger):
         try:
             text = join_trace_rows(drop_codes(drop_binary_lines(decode_files(text))))
-            text = self._run_chain(text, basename, logger)
+            args = _args_plain(text, '0')
+            done = self._run_chain(args, basename, logger)
+            text = done if args is text else _args_coded(done)
             return _retag(self._scrub_audit_hex(text, basename, logger))
         finally:
             # the lowercase copy the passes shared: tens of MB for a segment
@@ -1240,11 +1281,11 @@ class FileProcessor:
     def _scrub_audit_hex(self, text, basename, logger):
         """The chain over what the audit records say in hex, all distinct
         values at once; only a value it changes is written anew."""
-        spans = _audit_spans(text)
+        found = [(*m.span(1), m.group(1)) for m in _audit_hex(text)]
         said = {}
-        for m in fastsub.iter_spans(_AUDIT_HEX_RE, text, spans):
-            if m.group(1) not in said:
-                said[m.group(1)] = _audit_says(m.group(1))
+        for _, _, code in found:
+            if code not in said:
+                said[code] = _audit_says(code)
         said = {code: line for code, line in said.items() if line}
         if not said:
             return text
@@ -1253,10 +1294,7 @@ class FileProcessor:
         if len(new) != len(old):        # a key block taken as a whole
             new = [self._run_chain(line, basename, logger) for line in old]
         swap = {code: _audit_code(code, b) for code, a, b in zip(said, old, new) if a != b}
-        if not swap:
-            return text
-        return fastsub.sub_spans(
-            _AUDIT_HEX_RE, lambda m: '=' + swap.get(m.group(1), m.group(1)), text, spans)
+        return fastsub._edited(text, [(start, end, swap[code]) for start, end, code in found if code in swap])
 
     def _run_chain(self, text, basename, logger):
         if self.learn_only:         # takes less time than to look for repeats
