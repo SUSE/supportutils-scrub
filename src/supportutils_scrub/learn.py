@@ -151,6 +151,10 @@ _NAMES = _compiled(
     r'\bzone\s+["\']?(?:_[\w-]+\.)?(' + _NAME + r')\.?["\']?(?:\s+(?i:in))?\s*\{',
     r'@(?<=[\w$*]@)([A-Z0-9-]+(?:\.[A-Z0-9-]+)+)(?![\w.-])',
     r'"DnsSearch": \[\s{0,99}"(' + _NAME + r')"', r'\b(?:domain_(?:name|search)|fqdn_fqdn|nis_domain) => \'(' + _NAME + r')\'',
+    r'\n[ \t]*(?:HostName|ServerName)[ \t]+(' + _NAME + r')(?::\d+)?[ \t]*(?=\n)',                      # ssh_config, Apache
+    # of an audit record
+    r'\bhostname=(?:(' + _NAME + r')|[^\s,]{1,300}),? addr=(?:(' + _NAME + r')|[^\s,]{1,300}),? terminal=',
+    r'\bnode=(' + _NAME + r') type=\w{1,40} msg=audit\(',
 )
 # What a daemon writes about other machines.
 _LOG_PLACES = _compiled(
@@ -430,6 +434,15 @@ _KEY_TAILS = frozenset(w[-3:] for w in """
     realm domain name search list kdc server alias host proxy url uri master peer pool remote
     origin destination registry endpoint addr address from_header
 """.split() for w in (w, w + 's', w + 'es'))
+# These hold nothing else, so there config.domain is no attribute and mx.zone no file.
+_SURE_KEYS = frozenset("""
+    kdc master_kdc primary_kdc admin_server kpasswd_server default_domain default_realm
+    ad_domain ad_enabled_domains ad_hostname ad_server ad_backup_server default_domain_suffix dns_discovery_domain
+    domain_resolution_order dyndns_server ipa_domain ipa_hostname ipa_server ipa_backup_server krb5_backup_kpasswd
+    krb5_backup_server krb5_kpasswd krb5_realm krb5_server ldap_krb5_realm ldap_sasl_realm
+    dnsdomain domain-name kernel.domainname masquerade_domains mydomain myhostname
+    netconfig_dns_static_searchlist relayhost
+""".split())
 _SIGN_RE = re.compile('[=:>]')
 _DIRECTIVE_RE = re.compile(
     r'[ \t]*(?![ \t])(?:(?:option|export|set|send|supersede|prepend|append)[ \t]+)?(?:[\w-]{1,60}[_-])?'
@@ -437,6 +450,9 @@ _DIRECTIVE_RE = re.compile(
 _VALUE_RE = re.compile(r'(?<![\w.@/\\-])(?:\*?\.)?(' + _NAME + r')\.?(?=[\s:/,;"\'<>)\[\]{}|]|$)')
 _TEMPLATE_RE = re.compile(r'[{$%#]\{[^{}]*\}')
 _REALM_RE = re.compile(r'[ \t]*[A-Z0-9-]+(?:\.[A-Z0-9-]+)+[ \t]*$')
+# in krb5.conf, up to a line that is none of its rows
+_REALMS_RE = re.compile(r'\[domain_realm\][^\n]*((?:\n[ \t]*(?:(?:;|#(?!==\[| /))[^\n]*|[^\s=#;[]+[ \t]*=[^\n]*)?(?=\n))+)')
+_REALMS_ROW_RE = re.compile(r'\n[ \t#;]*\.?([\w.-]+)[ \t]*=[ \t]*([\w.-]+)[ \t]*(?=\n|\Z)')
 
 # A Windows domain is one word, and so may be a realm or a search domain.
 _ONE_WORD_RE = re.compile(
@@ -451,6 +467,11 @@ _LISTED_WORDS_RE = re.compile(
     r'(?m)^# \S*(?:wbinfo --(?:own-domain|trusted-domains)|/(?:resolv\.conf|defaultdomain|domainname))\n'
     r'((?:(?!#==\[).*\n)*?)(?=\n|#==\[|\Z)')
 _SEARCH_RE = re.compile(r'\n(?:search|domain)((?:[ \t]+[\w-]+(?:\.[\w-]+)+)+)[ \t]*(?=\n)')
+# in resolv.conf
+_SEARCH_LISTS = (
+    re.compile(r'\n(?:search|domain)([ \t][\w. \t-]+)(?=\n(?:nameserver|options)[ \t])'),
+    re.compile(r'\n(?:nameserver|options)[ \t][^\n]{1,300}\n(?:search|domain)([ \t][\w. \t-]+)(?=\n)'),
+)
 _NO_DOMAIN = frozenset("""
     workgroup mygroup samba builtin none null false site localdomain priv intra intern infra mgmt
     development default files implicit_files shadowutils
@@ -626,6 +647,12 @@ def _named_in_places(text):
         yield name
     for name, _ in _in_front(text, [_MOUNTED_RE]):
         yield name
+    for m in fastsub.giter(_REALMS_RE, text):
+        for row in _REALMS_ROW_RE.findall(m.group(1)):
+            yield from (name for name in row if '.' in name)
+    for rx in _SEARCH_LISTS:
+        for m in fastsub.giter(rx, text):
+            yield from (name for name in m.group(1).split() if '.' in name)
 
 
 def _named_in_settings(text):
@@ -637,7 +664,8 @@ def _named_in_settings(text):
             continue
         m = _SIGN_RE.search(line, 0, 121)
         key = line[:m.start()].rstrip('"\' \t0123456789[]').lower() if m else ''
-        if key[-3:] not in _KEY_TAILS or not _KEY_RE.search(key):
+        sure = key.lstrip() in _SURE_KEYS
+        if not sure and (key[-3:] not in _KEY_TAILS or not _KEY_RE.search(key)):
             # .ad.example.com = AD.EXAMPLE.COM
             if '.' in key and _REALM_RE.match(line, m.end()):
                 yield line[m.end():].strip()
@@ -645,9 +673,10 @@ def _named_in_settings(text):
             m = None if _KEY_TAILS.isdisjoint(words) else _DIRECTIVE_RE.match(line)
             if not m:
                 continue
+            sure = m.group().split()[-1].lower() in ('domain-name', 'domain-search')
         for name in _VALUE_RE.findall(_TEMPLATE_RE.sub(' ', line[m.end():m.end() + 4000])):
             # parsed.hostname is an attribute, .rgw. a pool of Ceph
-            if not _is_file_name(name) and not _KEY_RE.search(name) and '.rgw.' not in '.' + name:
+            if sure or not _is_file_name(name) and not _KEY_RE.search(name) and '.rgw.' not in '.' + name:
                 yield name
 
 
@@ -964,11 +993,13 @@ class Names:
         for m in fastsub.giter(_SEARCH_RE, text):
             self.own.update(m.group(1).lower().split())
         for m in fastsub.giter(_LISTED_WORDS_RE, text):
-            for word in re.findall(r'(?m)^(?:(?:search|domain)[ \t]+)?([\w.-]+)[ \t]*$', m.group(1)):
-                if '.' in word:
-                    self.place(word)
-                else:
-                    self.words[word] = True
+            for row in re.findall(r'(?m)^(?:search|domain)((?:[ \t]+[\w.-]+)+)[ \t]*$|^([\w.-]+)[ \t]*$', m.group(1)):
+                words = ' '.join(row).split()
+                for word in words:
+                    if '.' in word:
+                        self.place(word)
+                    elif len(words) == 1:       # one of several is left to --verify
+                        self.words[word] = True
 
     def own_domains(self, hosts):
         """Adds what stands behind the names of the system's hosts: corp.example.com."""

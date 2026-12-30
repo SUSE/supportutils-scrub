@@ -750,6 +750,10 @@ LEFT += [('messages.txt', LOG + 'sudo[1]:  user1 : USER=root ; COMMAND=/usr/sbin
     'usermod -c "Jane Doesmith" user2', 'useradd -m -c Jane Doesmith user2', 'useradd --comment=\'Jane Doesmith\' -m user2')]
 LEFT += [('network.txt', 'search sub_0.dom1.aaa jupiter\nnameserver 198.16.0.53', DOMAIN, 'jupiter'),
          ('network.txt', 'nameserver 127.0.0.53\noptions edns0 trust-ad\nsearch jupiter sub_0.dom1.aaa', DOMAIN, 'jupiter')]
+LEFT += [(fname, line.replace('{}', ending), DOMAIN, 'acmepart.' + ending) for ending in ('prod', 'test', 'domain') for fname, line in (
+    ('audit.log', "type=USER_LOGIN msg=audit(1767000000.123:78): msg='op=login hostname=acmepart.{} addr=? terminal=ssh res=success'"),
+    ('etc.txt', '[domain_realm]\n .acmepart.{} = DOM1.AAA'), ('etc.txt', '  kdc = acmepart.{}'), ('etc.txt', 'ad_server = _srv_, acmepart.{}'),
+    ('network.txt', 'nameserver 198.16.0.53\nsearch dom1.aaa acmepart.{}'))]
 
 
 @pytest.mark.parametrize('fname, line, category, name', LEFT)

@@ -17,6 +17,8 @@ from supportutils_scrub.processor import FileProcessor
 from supportutils_scrub.scrub_config import ScrubConfig
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
 
+from test_fastsub import takes_linear_time
+
 ARGS = Namespace(domain=None, username=None, hostname=None)
 
 
@@ -485,3 +487,61 @@ def test_ordinary_words_in_those_places_stay(tmp_path):
     text = ("+ : ALL EXCEPT root wheel : LOCAL\nx: Invoked with name=a comment=Managed by Ansible uid=1 b=2\n"
             "DATABASE USER:[1] '/' CLIENT USER:[6] 'oracle' USERHOST:[9] 'localhost' x\n")
     assert scrub(tmp_path, text, name="messages.txt").endswith(text)
+
+
+AUDIT = ("type=USER_LOGIN msg=audit(1767000000.123:78): pid=9 uid=0 auid=1207 ses=3 msg='op=login id=1207 "
+         "exe=\"/usr/sbin/sshd\" %s terminal=ssh res=success'")
+KRB5 = "# /etc/krb5.conf\n[realms]\n STORCH.LAN = {\n  %s\n }\n"
+# a host or a domain, whatever it ends in
+INSIDE = [
+    AUDIT % "hostname=web01.acmepart.{} addr=198.51.100.7", AUDIT % "hostname=? addr=web01.acmepart.{}",
+    AUDIT % "hostname=acmepart.{} addr=?", AUDIT.replace("ssh res", "ssh, res") % "hostname=web01.acmepart.{}, addr=?,",
+    "node=web01.acmepart.{} " + AUDIT % "hostname=? addr=?",
+    "[domain_realm]\n .acmepart.{} = STORCH.LAN", "[domain_realm]\n\tacmepart.{}=STORCH.LAN",
+    "[domain_realm]\n # ours\n\n .storch.lan = STORCH.LAN\n web01.acmepart.{} = STORCH\n[logging]",
+    "[domain_realm]\n#.acmepart.{} = STORCH.LAN", "[domain_realm]\n .storch.lan = acmepart.{}", "[domain_realm]\n storch = acmepart.{}",
+    KRB5 % "kdc = web01.acmepart.{}:88", KRB5 % "admin_server = web01.acmepart.{}", KRB5 % "default_domain = acmepart.{}",
+    KRB5 % "master_kdc = web01.acmepart.{}", KRB5 % "kpasswd_server = web01.acmepart.{}",
+    "ad_server = _srv_, web01.acmepart.{}", "krb5_server = web01.acmepart.{}", "krb5_kpasswd = web01.acmepart.{}",
+    "ldap_uri = ldaps://a1.storch.lan, ldaps://web01.acmepart.{}:636", "ad_domain = acmepart.{}", "krb5_realm = acmepart.{}",
+    "default_domain_suffix = acmepart.{}", "domain_resolution_order = storch.lan, acmepart.{}", "[domain/acmepart.{}]",
+    "search storch.lan acmepart.{}\nnameserver 198.51.100.1", "domain acmepart.{}\nnameserver 198.51.100.1",
+    "nameserver 198.51.100.1\nsearch acmepart.{} storch.lan", "# /etc/resolv.conf\n# ours\nsearch storch.lan acmepart.{}", "kernel.domainname = acmepart.{}",
+    "NETCONFIG_DNS_STATIC_SEARCHLIST='storch.lan acmepart.{}'", 'option domain-search "storch.lan", "acmepart.{}";',
+    "relayhost = [web01.acmepart.{}]:587", "myhostname = web01.acmepart.{}",
+    "Host mail\n  HostName web01.acmepart.{}", "<VirtualHost *:80>\n  ServerName acmepart.{}:80",
+]
+
+
+@pytest.mark.parametrize("ending", ["prod", "test", "domain", "example"])
+@pytest.mark.parametrize("line", INSIDE)
+def test_where_only_a_host_or_a_domain_stands_its_ending_does_not_matter(tmp_path, line, ending):
+    files = {"etc.txt": line.replace("{}", ending) + "\n", "app.log": f"db: wait for db7.acmepart.{ending} (ACMEPART.{ending.upper()})\n"}
+    domains, _tlds, users, hosts = learn(tmp_path, files)
+    chain = build_chain(chain_seed({}, hosts, domains, users, {}, {}, None), ScrubConfig())
+    out = [FileProcessor(ScrubConfig(), chain).process_text(text, None, False) for text in files.values()]
+    assert not [text for text in out if "acmepart" in text.lower()], out
+    fake = domains[f"acmepart.{ending}"]
+    assert fake in out[0] and fake.upper() in out[1], out
+
+
+def test_ordinary_words_with_such_an_ending_stay(tmp_path):
+    lines = ["run unit.test, read config.prod and file.domain", "com.acmepart.test.Main org.acmepart.Login1.domain", "up 5.3.test",
+             "x: hostname=unit.test addr=file.domain", "node=config.prod type=x", "x: addr=unit.test terminal=1",
+             AUDIT % "hostname=? addr=?", AUDIT % "hostname=jupiter addr=198.51.100.7", AUDIT % "hostname=0f3c9a7be21d addr=2001:db8::7",
+             AUDIT % "hostname=localhost.localdomain addr=127.0.0.1", AUDIT % "hostname=registry.suse.com addr=?",
+             # a line that is no row of the section ends it
+             "[domain_realm]", " .suse.com = SUSE.COM", "# see config.prod, unit.test = 1 and file.domain", "Up: unit.test", "unit.test = config.prod",
+             "[logging]", "  kdc = FILE:/var/log/krb5/krb5kdc.log", "  admin_server = FILE:/var/log/krb5/kadmind.log",
+             "domain = args.domain", "server = self.server", "x = cfg.default_domain", "search file.domain now", "found",
+             '  File "/usr/lib/python3.6/site-packages/x/y.py", line 7, in z', "    default_domain = config.domain",
+             "HostName lookup of file.domain", "#relayhost = [gateway.my.domain]", "ServerName is file.domain"]
+    domains, _tlds, _users, _hosts = learn(tmp_path, {"etc.txt": "\n".join(lines) + "\n"})
+    assert domains == {}
+
+
+@pytest.mark.parametrize("line", ["hostname=" * 15000, "hostname=" + "a." * 60000, "node=" + "a-" * 60000, "hostname=a.b addr=" * 8000,
+                                  "[domain_realm]\n" * 9000, "[domain_realm]" + "\n#" * 50000 + "\n!", "[domain_realm]\n" + "a." * 60000,
+                                  "HostName " + " " * 90000, "\nHostName " + "a." * 60000 + "!", "\noptions " * 12000])
+def test_the_places_of_a_domain_take_linear_time(line):
+    assert takes_linear_time(lambda text: Names([("etc.txt", text)]), line)

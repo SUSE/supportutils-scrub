@@ -13,7 +13,7 @@ from supportutils_scrub.hostname_scrubber import (
     SERVICE_WORDS, WELL_KNOWN_HOSTNAMES, HostnameScrubber, _NUMBERED_RE, is_host_label, is_service,
 )
 from supportutils_scrub.learn import (
-    _MOUNTED_RE, _NO_DOMAIN, PERSON, Names, _in_front, _line_before, apart, as_commands, as_lines, etc_path,
+    _MOUNTED_RE, _NO_DOMAIN, _SEARCH_LISTS, PERSON, Names, _in_front, _line_before, apart, as_commands, as_lines, etc_path,
     hosts_in_places, hosts_in_settings,
 )
 from supportutils_scrub.password_scrubber import _is_placeholder, login_pairs
@@ -238,10 +238,6 @@ _LOGIN_AT_RE = re.compile(
     r'priority|debug|euro|latin|cyrillic|(?:bold)?quot|valencia|pts|notty|template\d|entry|plt|got|[A-Z]+_[\d_]+'
     r'|(?:if|eth|em|bond|br|team|vlan|wlan|ib|wg|tun|tap)\d+|en[opsx]\w*\d|(?=[a-f]*\d)[0-9a-f]{5,})(?![\w-]))'
     r'([A-Za-z][\w-]*)(?!:(?!/)|[\w@-]|\.\w)')
-_SEARCH_LISTS = (
-    re.compile(r'\n(?:search|domain)([ \t][\w. \t-]+)(?=\n(?:nameserver|options)[ \t])'),
-    re.compile(r'\n(?:nameserver|options)[ \t][^\n]{1,300}\n(?:search|domain)([ \t][\w. \t-]+)(?=\n)'),
-)
 _ORDINARY = {w.lower() for w in WELL_KNOWN_HOSTNAMES | SERVICE_WORDS | ROLE_WORDS
              | UsernameScrubber.COMMON_WORDS | UsernameScrubber.EXCLUDED_USERS} | frozenset("""
     all and any auto bar disabled domain-0 dynamic example except false foo fqdn from groups known
