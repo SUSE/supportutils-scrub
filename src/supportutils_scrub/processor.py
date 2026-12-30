@@ -16,8 +16,9 @@ import time
 import zlib
 from supportutils_scrub import fastsub, listings
 from supportutils_scrub.keyword_scrubber import KeywordScrubber
-from supportutils_scrub.password_scrubber import any_case
+from supportutils_scrub.password_scrubber import _LOOSE_NAMES, _SECRET_NAMES, any_case
 from supportutils_scrub.supportutils_scrub_logger import SupportutilsScrubLogger
+from supportutils_scrub.username_scrubber import UsernameScrubber
 
 
 # sysstat names its data saDD, or saYYYYMMDD when HISTORY is above 28, and
@@ -538,10 +539,18 @@ _FROM_LINE = str.maketrans('\t\v', '\0\n')
 # An argument of EXECVE without quotes is in hex, whatever it says. What it is
 # may stand in the one in front of it (-p, -u): the scrubbers read it in quotes
 # like the others. The zero marks what goes back into hex, a second one says
-# that the quotes in it became single ones. The script of sh -c is a command
-# line of its own and read alone; the x keeps it from them.
+# that the quotes in it became single ones. A script (behind -c or the host of
+# ssh, or with a password= behind a blank) is a command line of its own and
+# read alone; the x keeps it from them.
 _ARG_HEX_RE = re.compile(r' a([1-9]\d*(?:\[\d+\])?=)((?:[0-9A-F]{2})+)(?!\S)')
-_ARG_MARKED_RE = re.compile(r' a0(0?)([1-9]\d*(?:\[\d+\])?=)(?:"([^"\n]*)"|x)')
+_ARG_MARKED_RE = re.compile(r' a0(0?)([1-9]\d*(?:\[\d+\])?=)"([^"\n]*)"')
+_ARG_SCRIPT_RE = re.compile(r' a0([1-9]\d*(?:\[\d+\])?=)(?!")x?')
+_SCRIPT_LEAD_RE = re.compile(
+    r' a\d+="(?:-[A-Za-z]*c|--command)"\Z'
+    # its options, those with a value first
+    r'| a0="(?:[^"\s]*/)?ssh"(?: a\d+="-\w{0,4}[BbcDEeFIiJLlmOoPpQRSWw]" a\d+=(?:"[^"\n-][^"\n]*"|[0-9A-F]+)| a\d+="-[^"\n]*")*'
+    r' a\d+="[^"\n-][^"\n]*"\Z')
+_SCRIPT_RE = re.compile(r'(?i)\A--command=|\s(?=[\w.-]{1,60}=)[\w.-]*?(?:' + _SECRET_NAMES + '|' + _LOOSE_NAMES + r')\w*=')
 
 
 def _lines_with(text, word):
@@ -564,9 +573,9 @@ def _audit_hex(text):
 def _args_plain(text, zero=''):
     """text with the hex arguments of its EXECVE records in quotes."""
     def plain(m):
-        if text.endswith(('="-c"', '="-lc"'), 0, m.start()):
-            return ' a' + zero + m.group(1) + zero.replace('0', 'x') + m.group(2)
         said = bytes.fromhex(m.group(2)).decode('utf-8', 'surrogateescape')
+        if _SCRIPT_LEAD_RE.search(text, max(0, m.start() - 400), m.start()) or _SCRIPT_RE.search(said):
+            return ' a' + zero + m.group(1) + zero.replace('0', 'x') + m.group(2)
         if '\v' in said or '"' in said and "'" in said:
             return m.group()
         return ' a' + zero * (1 + ('"' in said)) + m.group(1) + '"' + said.replace('"', "'").replace('\n', '\v') + '"'
@@ -575,10 +584,8 @@ def _args_plain(text, zero=''):
 
 
 def _args_coded(text):
-    """What _args_plain(text, '0') made of the arguments, in hex again."""
+    """The arguments _args_plain(text, '0') put in quotes, in hex again."""
     def code(m):
-        if m.group(3) is None:
-            return ' a' + m.group(2)
         said = m.group(3).replace("'", '"') if m.group(1) else m.group(3)
         return ' a' + m.group(2) + said.replace('\v', '\n').encode('utf-8', 'surrogateescape').hex().upper()
     return fastsub.sub_spans(_ARG_MARKED_RE, code, text, _lines_with(text, ' argc='))
@@ -609,8 +616,15 @@ def _audit_code(code, said):
 
 def audit_plain(text):
     """text with the hex values of its audit records spelled out."""
+    def plain(m):
+        said = _audit_says(m.group(1))
+        # a login with a blank or an umlaut, in the quotes of the others
+        if said and text.endswith('acct', 0, m.start()) and said.isprintable() and '"' not in said \
+                and not all(map(UsernameScrubber._is_excluded, said.split())):
+            return '"' + said + '"'
+        return said or m.group(1)
     text = _args_plain(text)
-    return fastsub._edited(text, [(*m.span(1), _audit_says(m.group(1)) or m.group(1)) for m in _audit_hex(text)])
+    return fastsub._edited(text, [(*m.span(1), plain(m)) for m in _audit_hex(text)])
 
 
 def plain_text(text):
@@ -1272,8 +1286,11 @@ class FileProcessor:
             text = join_trace_rows(drop_codes(drop_binary_lines(decode_files(text))))
             args = _args_plain(text, '0')
             done = self._run_chain(args, basename, logger)
-            text = done if args is text else _args_coded(done)
-            return _retag(self._scrub_audit_hex(text, basename, logger))
+            if args is text:
+                return _retag(self._scrub_audit_hex(done, basename, logger))
+            # the scripts first: what is in quotes has been read
+            done = fastsub.sub_spans(_ARG_SCRIPT_RE, r' a\1', done, _lines_with(done, ' argc='))
+            return _retag(_args_coded(self._scrub_audit_hex(done, basename, logger)))
         finally:
             # the lowercase copy the passes shared: tens of MB for a segment
             fastsub.forget()

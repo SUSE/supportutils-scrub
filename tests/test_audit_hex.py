@@ -102,6 +102,45 @@ def test_an_argument_in_hex_is_read_behind_the_words_in_front_of_it(front, said,
     assert verify_scrubbed_folder(str(tmp_path), SEED, check_identity=False, jobs=1) == []
 
 
+FIRE = 'mysql --password=Falke12xq -h filer02 shop'
+FIRED = 'mysql --password=scrubbed_pass_1 -h host-2 shop'
+
+
+@pytest.mark.parametrize('front,said,clean', [
+    ('a0="ssh" a1="web7"', FIRE, FIRED), ('a0="/usr/bin/ssh" a1="-qp" a2="22" a3="-i" a4=%s a5="web7"' % _hex('/my key'), 'PGPASSWORD=Falke12xq psql -h filer02', 'PGPASSWORD=scrubbed_pass_1 psql -h host-2'),
+    ('a0="bash" a1="-ec"', FIRE, FIRED), ('a0="su" a1="-" a2="web" a3="--command"', FIRE, FIRED), ('a0="su" a1="web"', '--command=' + FIRE, '--command=' + FIRED),
+    ('a0="tmux" a1="new" a2="-d"', FIRE, FIRED),
+    ('a0="crm" a1="configure"', 'primitive v ocf:x:y params passwd="Falke12xq" node=filer02', 'primitive v ocf:x:y params passwd="scrubbed_pass_1" node=host-2'),
+    # one secret with a blank, not a command
+    ('a0="mysql"', '--password=Falke12 x=q', '--password=scrubbed_pass_1'), ('a0="env"', 'PGPASSWORD=Falke12 xq', 'PGPASSWORD=scrubbed_pass_1'),
+    ('a0="sshpass" a1="-p"', 'Falke12 x=q', 'scrubbed_pass_1'), ('a0="htpasswd" a1="-b" a2="/f" a3="jdoe"', 'Falke12 x=q', 'scrubbed_pass_1'),
+    ('a0="ssh" a1="web7" a2="htpasswd" a3="-b" a4="/f" a5="jdoe"', 'Falke12 xq', 'scrubbed_pass_1'),
+])
+def test_a_command_line_in_an_argument_is_read_like_one(front, said, clean):
+    row = ROW % ('EXECVE', 'argc=9 ' + front.replace('jdoe', '%s') + ' a9=%s\n')
+    who = ('jdoe', 'user1') if 'jdoe' in front else ()
+    out = _scrub(row % (*who[:1], _hex(said)))
+    assert out == row % (*who[1:], _hex(clean)), _said(out)
+
+
+def test_a_secret_that_looks_like_a_command_is_replaced_whole():
+    row = ROW % ('EXECVE', 'argc=3 a0="sshpass" a1="-p" a2=%s\n')
+    assert _scrub(row % _hex('Falke12 password=xq')) == row % 'scrubbed_pass_1'
+
+
+@pytest.mark.parametrize('front', ['a0="ssh" a1="web7"', 'a0="sh" a1="-c"', 'a0="watch"'])
+def test_an_address_in_an_argument_is_replaced_once(front):
+    cfg = ScrubConfig()
+    chain = build_chain(SEED, cfg)
+    said = 'ip route add 198.51.100.0/24 via 192.0.2.1; ping 203.0.113.77'
+    row = ROW % ('EXECVE', 'argc=3 ' + front + ' a2=%s\n')
+    out = FileProcessor(cfg, chain)._scrub_content(said + '\n' + row % _hex(said), 'security-audit.txt', None)
+    plain, coded = out.splitlines(True)
+    assert coded == row % _hex(plain[:-1]) and plain[:-1] != said, _said(coded)
+    ips = next(s for s in chain if s.name == 'ip').mapping
+    assert not set(ips) & set(ips.values())
+
+
 def test_verify_reads_an_argument_without_a_blank(tmp_path):
     """No blank is left in it when the secret that had one is replaced."""
     (tmp_path / 'x.txt').write_text(ROW % ('EXECVE', 'argc=3 a0="mount" a1="-o" a2=%s\n' % _hex('username=jdoe,password=scrubbed_pass_1')))
@@ -140,6 +179,23 @@ def test_a_login_is_learned_from_any_file_with_audit_records(text):
 ])
 def test_what_is_no_login_in_an_audit_log_is_not_learned(text):
     assert Names([('var-log-audit.log', text)]).users == []
+
+
+@pytest.mark.parametrize('login', ['J\u00e4ger12', 'late comer8', 'CORP dom\\jdoe9'])
+def test_a_login_in_hex_is_learned_and_replaced(login, tmp_path):
+    row = LOGIN.replace('"latecomer8"', '%s')
+    users = Names([('var-log-audit.log', plain_text(row % _hex(login)))]).users
+    assert users == Names([('var-log-audit.log', row % ('"%s"' % login))]).users != []
+    cfg, seed = ScrubConfig(), {'user': {login.split('\\')[-1]: 'user7'}}
+    out = FileProcessor(cfg, build_chain(seed, cfg))._scrub_content(row % _hex(login), 'x.log', None)
+    assert _said(out)[0].endswith('user7')
+    (tmp_path / 'x.txt').write_text(row % _hex(login))
+    assert verify_scrubbed_folder(str(tmp_path), seed, check_identity=False, jobs=1)
+
+
+@pytest.mark.parametrize('said', ['(unknown user)', '(invalid user)', 'backup user', 'say "hi" now', 'one\nline', '\x7fELF\x01'])
+def test_what_is_no_login_in_hex_is_not_learned(said):
+    assert Names([('var-log-audit.log', plain_text(LOGIN.replace('"latecomer8"', _hex(said))))]).users == []
 
 
 @pytest.mark.parametrize('command', ['curl -u jdoe:Falke12xq https://web7.corp.example.com/', 'ssh latejoe@db7.corp.example.com', 'ssh -l latejoe db7', MOUNT])
