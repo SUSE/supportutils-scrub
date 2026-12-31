@@ -199,7 +199,8 @@ def _clean_up_on_signals():
     def in_worker(_):
         # Python runs a handler when the main thread goes on. One that just
         # began to wait for a task would never, and the pool waits for its end.
-        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if signal.getsignal(signal.SIGTERM) != signal.SIG_IGN:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
         # a worker waits for its next task for ever when the run was killed,
         # and holds the lock on the folder
         threading.Thread(target=watch, daemon=True).start()

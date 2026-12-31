@@ -429,13 +429,14 @@ class ProcessPoolExecutor(concurrent.futures.ProcessPoolExecutor):
         # was killed the pool asks the others to end, and waits for each; one that
         # had just begun does not hear it.
         thread = getattr(self, '_executor_manager_thread', None) or getattr(self, '_queue_management_thread', None)
-        if self._broken or not (thread and thread.is_alive()):
+        broken = self._broken
+        if broken or not (thread and thread.is_alive()):
             for worker in list((self._processes or {}).values()):
                 with contextlib.suppress(ProcessLookupError):
                     if worker.is_alive():
                         os.kill(worker.pid, signal.SIGKILL)
                 worker.join()
-        if self._broken:
+        if broken:
             # Up to Python 3.8 the pool sends its thread a last word, through a
             # lock that the killed one may have held, and what nobody reads any
             # more would keep the run from ending.

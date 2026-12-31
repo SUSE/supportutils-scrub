@@ -10,7 +10,6 @@ import logging
 import tarfile
 import subprocess
 import time
-import uuid
 
 from supportutils_scrub.processor import (COMPRESS_LEVEL, append_scrubbed, _zstd_open, stop_if_disk_full,
                                           _TAR_SUFFIXES, _ARCHIVE_NAME_SUFFIXES,
@@ -113,7 +112,7 @@ unfinished = set()
 
 def temporary_path(prefix, folder, suffix=''):
     """A new path that is in `unfinished` before it exists: a signal may come right behind mkdir."""
-    path = os.path.join(folder, prefix + uuid.uuid4().hex + suffix)
+    path = os.path.join(folder, prefix + os.urandom(16).hex() + suffix)
     unfinished.add(path)
     return path
 

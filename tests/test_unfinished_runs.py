@@ -818,3 +818,51 @@ except RuntimeError as e:
 """)
     env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
     assert subprocess.run([sys.executable, str(tmp_path / "t.py")], env=env, timeout=30).returncode == 0
+
+
+@pytest.mark.skipif(not shutil.which("zstd"), reason="zstd is not installed")
+def test_an_interrupted_verify_leaves_no_unpacked_file(tmp_path):
+    """A .zst in an archive is written out for zstd, and what is verified may be an original."""
+    text = "".join(LOGIN % ("jdoe%x" % (i * 7919)) for i in range(300000))
+    (tmp_path / "messages").write_text(text)
+    subprocess.run(["zstd", "-q", "--rm", str(tmp_path / "messages")], check=True)
+    (tmp_path / "in").mkdir()
+    with tarfile.open(str(tmp_path / "in" / "logs.tar"), "w") as t:
+        t.add(str(tmp_path / "messages.zst"), "messages.zst")
+    (tmp_path / "tmp").mkdir()
+    (tmp_path / "m.json").write_text(json.dumps({"user": {"jdoe0": "user1"}}))
+    args = "--mappings", tmp_path / "m.json", "--verify-output", tmp_path / "in"
+    p = start(tmp_path, *args, TMPDIR=str(tmp_path / "tmp"))
+    seen = set()
+    end = time.time() + 1.5
+    while p.poll() is None and time.time() < end:
+        seen.update(os.listdir(str(tmp_path / "tmp")))
+        time.sleep(0.002)
+    assert p.poll() is None
+    p.send_signal(signal.SIGTERM)
+    p.communicate(timeout=60)
+    assert p.returncode == 1 and not seen and os.listdir(str(tmp_path / "tmp")) == []
+    (tmp_path / "messages.zst").unlink()
+    (tmp_path / "in" / "logs.tar").unlink()
+    (tmp_path / "messages").write_text("ssh jdoe0@x\n")
+    subprocess.run(["zstd", "-q", "--rm", str(tmp_path / "messages")], check=True)
+    with tarfile.open(str(tmp_path / "in" / "logs.tar"), "w") as t:
+        t.add(str(tmp_path / "messages.zst"), "messages.zst")
+    code, out, err = run(tmp_path, *args)
+    assert code == 3 and "jdoe0" in out + err
+
+
+def test_a_worker_leaves_a_signal_that_the_run_ignores(tmp_path):
+    """kill of the whole group, under trap '' TERM"""
+    (tmp_path / "t.py").write_text("""
+import signal, sys
+from supportutils_scrub import cli, parallel
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+cli._clean_up_on_signals()
+def found():
+    return signal.getsignal(signal.SIGTERM)
+with parallel.ProcessPoolExecutor(max_workers=1) as pool:
+    sys.exit(pool.submit(found).result() != signal.SIG_IGN)
+""")
+    env = dict(os.environ, PYTHONPATH=os.path.join(ROOT, "src"))
+    assert subprocess.run([sys.executable, str(tmp_path / "t.py")], env=env, timeout=30).returncode == 0

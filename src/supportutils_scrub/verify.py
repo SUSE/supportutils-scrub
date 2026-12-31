@@ -1525,10 +1525,10 @@ def _scan_stream(rel, fname, f, ctx, depth):
         comp = single_file_compression(fname)
         if comp and comp[1] is _ZstdPipe:       # zstd(1) wants a file
             import tempfile
-            plain = tempfile.NamedTemporaryFile(prefix='supportutils-scrub-verify-')
+            plain = tempfile.TemporaryFile()    # without a name: it is gone when the process is
             shutil.copyfileobj(f, plain)
-            plain.flush()
-            f = plain.name
+            plain.seek(0)
+            f = plain
         src = comp[1](f, 'rb') if comp else f
         head = text_probe(src.read)
         read = _Prepended(head, src).read

@@ -211,7 +211,8 @@ def text_probe(read):
 class _ZstdPipe:
     """zstd(1) behind the binary file interface the compressed path uses,
     for a Python without compression.zstd. A stream that does not decode
-    raises on the read that reaches its end, like the stdlib openers."""
+    raises on the read that reaches its end, like the stdlib openers.
+    path may be an open file to read from."""
 
     def __init__(self, path, mode='rb'):
         exe = shutil.which('zstd')
@@ -219,8 +220,9 @@ class _ZstdPipe:
             raise OSError("no zstd decompressor here")
         self._reading = 'r' in mode
         if self._reading:
-            self._proc = subprocess.Popen([exe, '-dcq', path], stdout=subprocess.PIPE,
-                                          stderr=subprocess.DEVNULL)
+            given = {'stdin': path} if hasattr(path, 'read') else {}
+            self._proc = subprocess.Popen([exe, '-dcq'] + ([] if given else [path]), stdout=subprocess.PIPE,
+                                          stderr=subprocess.DEVNULL, **given)
             self._f = self._proc.stdout
         else:
             self._proc = subprocess.Popen([exe, '-qf', '-o', path], stdin=subprocess.PIPE,
